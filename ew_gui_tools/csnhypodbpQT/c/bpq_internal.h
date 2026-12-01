@@ -39,6 +39,10 @@ void bpq_mag_draw_axis(cairo_t *cr, int w, int h, const BpqMagCtx *c);
 void        bpq_mww_ball_draw(cairo_t *cr, int w, int h, const BpqMww *m);
 const void *bpq_mww_out_raw(const BpqMww *m);
 
+/* Test/diagnostico: parsea un rundir ya existente y arma sus textos, sin correr
+ * el motor. 1 = hay solucion; 0 = no. */
+int         bpq_mww_load_rundir(BpqMww *m, const char *rundir);
+
 /* Handle crudo de la conexion (lo usa bpq_mww_save; no sale de c/). */
 void *bpq_db_ewguidb(BpqDb *d);
 

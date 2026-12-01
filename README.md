@@ -28,6 +28,10 @@ SeedLink (10.54.217.9:18000)
                                ──► csnrv       (vista regional)
 ```
 
+> Diagrama de bloques completo y versionado (anillos, mensajes `TYPE_*` y cadenas fuera de anillo):
+> [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — fuente `docs/ARCHITECTURE.dot`, invariante
+> `common/tests/test_arch_diagram.sh`.
+
 > `earthworm_picks` (en `ew2openapi.d`) pertenece al módulo obsoleto `ew2openapi` y **no** se usa.
 
 ---

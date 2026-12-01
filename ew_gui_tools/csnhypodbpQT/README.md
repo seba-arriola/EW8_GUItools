@@ -578,37 +578,57 @@ confirm=1 origins=6                      # el snapshot confirmado entra en Origi
   `csnwphase.d` (default 6.0), como la GTK. El `t0` conserva la **fracción de segundo**
   (`fmod(otime, 60)`). Se re-siembra **solo** cuando cambia la identidad
   `(qid, mod, ver, otime, mag)`: así las celdas editadas sobreviven a los repintados.
-- **Tabla**: 31 filas / 11 editables (`csnwphase_params_build` **con los overrides aplicados**: la
-  tabla muestra lo que se va a correr, no la config cruda), **2 columnas** (`parametro | valor`:
-  sin la columna `origen`). Cada celda editable se valida con `mww_field_parse` (rango de
-  `mww_field_limits`, coma decimal, sin restos tipo `12abc`); si el texto no vale se **descarta el
-  campo** (`mww_over_unset`) — nunca queda aplicado un prefijo a medias — y la celda repone el valor
-  vigente. t0 va por `mww_over_set_time` (fecha UTC completa).
+- **Formulario**: 32 filas / 11 editables / 3 derivadas (`csnwphase_params_build` **con los overrides
+  aplicados**: muestra lo que se va a correr, no la config cruda). Solo los campos editables se dibujan
+  con **caja de texto** (`QLineEdit`, object name `mww_edit_<field>`); los fijos y los derivados son
+  etiquetas de texto plano (los derivados, en cursiva y con sufijo ` (derivado)`), así se ve de un
+  golpe qué se puede cambiar antes de ejecutar y qué no. Cada caja se valida con
+  `mww_field_parse` (rango de `mww_field_limits`, coma decimal, sin restos tipo `12abc`); si el texto
+  no vale se **descarta el campo** (`mww_over_unset`) — nunca queda aplicado un prefijo a medias — y
+  la caja repone el valor vigente con borde rojo. t0 va por `mww_over_set_time` (fecha UTC completa).
+  Editar **no** reconstruye el formulario: se actualizan las cajas/etiquetas in situ (foco y scroll
+  intactos) y las filas `derived` (banda, half duration y `ts max` efectivo con `GsTsAuto`) se
+  recalculan en el acto; magnitud y profundidad se muestran con `%.2f` para no mentir en el umbral 7.5.
 - **Corrida** en hilo propio (`BpqMwwWorker`): `csnwphase_input_prep` (ondas del store/SDS + `SAC_PZs`
   + `i_master`/`CMTSOLUTION`) → `csnwphase_run` (`run.sh` + `run.log`) → `csnwphase_parse`. El
   resultado es la única fuente de verdad: si el wrapper sale != 0 pero hay solución, se muestra
   igual. **Todo fallo trae su texto real**: primero el del parser, si no
   `csnhypodbp_mww_first_error(run.log/full_output.txt)`.
-- **UI**: a la **izquierda**, la tabla de parámetros y al pie `Calculate`/`Cancel`; a la derecha, la
-  playera (radiación P por píxel, misma proyección y fórmula que la GTK; se dibuja en cairo sobre
-  `BPQ_SCENE_MWW_BALL`), el resumen y la **salida completa** del motor en un `QScrollArea`. El
-  estado muestra `corriendo csnwphase… N s` con un `QTimer` de 1 s y el total `(N s)` al terminar.
-  `Cancel` **descarta** el resultado en vuelo (el motor no expone cancelación) y la tabla se
+- **UI**: a la **izquierda**, el formulario de parámetros en un `QScrollArea` (`QLabel` de nombre +
+  `QLineEdit` solo en los 11 editables; etiqueta para el resto), la pista de edición y al pie
+  `Calculate`/`Cancel`; a la derecha, un `QSplitter` vertical con **dos paneles**: `Resultado de la
+  fase W` (playera 220×220 —radiación P por píxel, misma proyección y fórmula que la GTK, en
+  `BPQ_SCENE_MWW_BALL`— + filas ordenadas en un `QGridLayout`) y `Salida del motor` (`QPlainTextEdit`
+  de solo lectura, monoespaciado, sin wrap). La salida es `full_output.txt` **completo** (sin el tope
+  de 16 KB); si la corrida no dejó archivos del motor se usa `run.log`, también completo, y el título
+  dice cuál. `bpq_mww_summary` queda como titular de **una línea** para la barra de estado. El estado
+  muestra `corriendo csnwphase… N s` con un `QTimer` de 1 s y el total `(N s)` al terminar.
+  `Cancel` **descarta** el resultado en vuelo (el motor no expone cancelación) y el formulario se
   deshabilita mientras corre: su hilo escribe sobre el `BpqMww`.
 - **Evidencia** (`BPQ_MODE=--mww`; el dry-run y la corrida real):
   ```
-  mww seed=1 rows=31 editable=11 rundir=/tmp/bpq_m6/mww/E933600095_1_20261023_000941
+  mww seed=1 rows=32 editable=11 rundir=/tmp/bpq_m6/mww/E933600095_1_20261023_000941
   mww run=ok dry=0 err="-"
-  mww summary Mw 4.62   M0 1.067e+23 N.m
-  mww summary centroide: -23.800, -67.625  120.5 km   (shift 27.0 s, half-dur 27.0 s)
-  mww summary planos nodales: (354/44/77) y (192/48/102)
-  mww summary estaciones usadas: 1   RMS global: 0
-  mww log_bytes=5815 tensor_ready=1
+  mww result Mw = 4.62
+  mww result M0 [N·m] = 1.067e+23
+  mww result Centroide lat [deg] = -23.8000
+  mww result Centroide lon [deg] = -67.6250
+  mww result Profundidad [km] = 120.5
+  mww result Time shift [s] = 27.0
+  mww result Half duration [s] = 27.0
+  mww result Plano nodal 1 (strike/dip/rake) = 354.0 / 44.0 / 77.0
+  mww result Plano nodal 2 (strike/dip/rake) = 192.0 / 48.0 / 102.0
+  mww result Estaciones usadas = 1
+  mww result RMS global = 0
+  mww result Eigenvalues = …
+  mww result Convergencia = sí
+  mww log_bytes=5815 source=full_output.txt tensor_ready=1
   ```
   El run dir queda con lo que hizo el motor (`i_master`, `CMTSOLUTION`, `WCMTSOLUTION*`,
   `xy_*`/`xyz_*`/`ts_*`, `run.sh`, `run.log`). El dry-run (sin motor) falla en el parseo pero reporta
-  el motivo real (`sin xy_WCMTSOLUTION/WCMTSOLUTION ni LOG/*.log en …`) y deja `run.log` en el cuadro
-  de la derecha (`full_output.txt` si existe; si no, `run.log`), nunca un "sin resultado" mudo.
+  el motivo real (`sin xy_WCMTSOLUTION/WCMTSOLUTION ni LOG/*.log en …`) y deja `run.log` en el panel
+  de la derecha (`full_output.txt` si el motor dejó archivos; si no, `run.log`), nunca un
+  "sin resultado" mudo.
 - **6.4 hecho (guardado al confirmar)**: `bpq_mww_save(db, sol, mod, algorithm, …)` replica
   `csnhypodbp_mww_persist` de la GTK: compone `event`/`origin` (`upsert_event` +
   `upsert_origin_if_absent`, así no pisa la fila del pipeline), sube `magnitude(Mww)` +
@@ -892,6 +912,7 @@ BPQ_MODE=--magdrag csnhypodbpQT csnhypodbp.d                            # drag d
 BPQ_WIN_SIZE=1600x900 BPQ_MODE=--dump csnhypodbpQT csnhypodbp.d         # tamaño de ventana en tests
 BPQ_MAG_TAB=Mww BPQ_MODE=--dump csnhypodbpQT csnhypodbp.d               # pagina Mww de magnitudes
 BPQ_MODE=--input BPQ_INPUT_TARGET=magtab BPQ_INPUT_TOGGLE=PB02 ...      # casilla de la tabla de mags
+BPQ_INPUT_TARGET=mww BPQ_MWW_FIELD=5 BPQ_MWW_TEXT=7.5 ...               # caja de un parametro Mww
 BPQ_MODE=--magcalc BPQ_MAG_DRY=1 BPQ_MAG_OFF=PB02 ...                    # peticion sin lanzar csnmags
 BPQ_SHOT_LOCATE=1 BPQ_MODE=--shot BPQ_SHOT=/tmp/x.png csnhypodbpQT ...  # captura con candidata
 BPQ_SHOT_MOUSE=1  BPQ_MODE=--shot BPQ_SHOT=/tmp/x.png csnhypodbpQT ...  # captura tras zoom+pick
@@ -902,7 +923,8 @@ BPQ_SHOT_MOUSE=1  BPQ_MODE=--shot BPQ_SHOT=/tmp/x.png csnhypodbpQT ...  # captur
 release no bloquee la franja de la estación siguiente. `--dump` publica además
 `table events/origins` (`total/viewport/gap`) y `tablecols` (`mins`/`sizes`) para verificar el
 reparto del ancho sin mirar la pantalla, `magstack tabs=traza,Mww current=… table/bar/axis=0|1`
-(visibilidad de la página) y `mww table cols=2 rows=31 editable=11` (panel Mww).
+(visibilidad de la página) y `mww params rows=32 editable=11 entries=11 derived=3 result=…
+output=plaintext bytes=… source=…` (formulario Mww: `entries` cuenta las cajas de texto).
 `BPQ_INPUT_DRAG=fx,fy,dx` manda un arrastre real sobre las trazas (60 px no panea; 4 px sigue
 siendo clic por el `clickSlop`); `BPQ_INPUT_TOGGLE_REPEAT=2` repite el clic de `magtab` en el mismo
 proceso (desmarcar y volver a marcar). `tests/test_magreq.sh` comprueba con

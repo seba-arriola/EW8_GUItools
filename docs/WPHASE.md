@@ -175,7 +175,8 @@ desviaciones deliberadas**:
   sola fuente. Son editables el **t0 (UTC)**, **lat**, **lon**, **profundidad**, **magnitud
   semilla**, **ventana de ondas** (pre/post), **screening RMS**, **screening ratio** y el
   **cribado de estaciones `DMIN`/`DMAX`** (dos filas, cada una con su caja, pegadas al final de
-  los editables); la **banda de inversión** es derivada de la magnitud (se recalcula al editarla)
+  los editables); la **banda de inversión**, la **half duration** y el **ts max efectivo**
+  (`GsTsAuto`) son derivados de la magnitud (se recalculan al editarla)
   y el resto es informativo. El rango y el parseo de cada caja viven en el núcleo puro
   (`mww_field_limits`/`mww_field_parse`, `csnhypodbp_mww_over.{h,c}`): un texto inválido o fuera
   de rango **no** se aplica, la celda se marca en rojo y ese campo vuelve al valor de la
@@ -202,13 +203,24 @@ desviaciones deliberadas**:
   separados por 4 px. Cualquier fallo (preparación,
   ondas o motor) se muestra con su texto real en la línea de estado.
 
-En el port **Qt** (`csnhypodbpQT`) el panel es equivalente con otro reparto: a la **izquierda** la
-tabla de parámetros en **dos columnas** (`parámetro | valor`, sin la columna `origen`) y al pie
-`Calculate`/`Cancel`; a la derecha la playera, el resumen y la **salida completa en un
-`QScrollArea`**. La semilla es la **mayor** de las cuatro magnitudes de la solución (no manda el
-radio del preview) y, si no hay ninguna, `MinMagnitude` del `.d` (default 6.0); el `t0` conserva la
-**fracción de segundo** (`fmod(otime, 60)`). Durante la corrida el estado muestra
-`corriendo csnwphase… N s` con un `QTimer` de 1 s y al terminar el total `(N s)`.
+En el port **Qt** (`csnhypodbpQT`) el panel es equivalente con otro reparto: a la **izquierda** el
+**formulario** de parámetros en un `QScrollArea` y al pie `Calculate`/`Cancel`; a la derecha **dos
+paneles verticales**: `Resultado de la fase W` (playera + filas ordenadas `Mw`, `M0`, centroide,
+`time shift`, `half duration`, planos nodales, estaciones usadas, RMS, eigenvalues y convergencia) y
+`Salida del motor` (`full_output.txt` **completo**, sin el tope de 16 KB; si la corrida no dejó
+archivos del motor se usa `run.log`, también completo, y el título dice de qué archivo salió). El
+formulario tiene **32 filas / 11 editables / 3 derivadas**, y **solo los editables son cajas de texto**
+(`QLineEdit`); los fijos y los derivados son etiquetas de texto plano (los derivados, en cursiva y con
+sufijo ` (derivado)`), de modo que se ve de un golpe qué se puede cambiar antes de ejecutar. Editar una
+caja **no reconstruye el formulario** (se conservan foco y scroll) y la magnitud semilla recalcula en
+el acto la banda, la half duration y el `ts max` efectivo, porque se lee con los overrides aplicados
+(`csnwphase_params_build`). El rango y el parseo siguen siendo del núcleo puro
+(`mww_field_limits`/`mww_field_parse`) y un texto inválido se descarta, repone el valor vigente y marca
+la caja en rojo. La
+semilla es la **mayor** de las cuatro magnitudes de la solución (no manda el radio del preview) y, si
+no hay ninguna, `MinMagnitude` del `.d` (default 6.0); el `t0` conserva la **fracción de segundo**
+(`fmod(otime, 60)`). Durante la corrida el estado muestra `corriendo csnwphase… N s` con un `QTimer`
+de 1 s y al terminar el total `(N s)`.
 
 **El mecanismo focal se guarda al confirmar la solución, no con un botón aparte** (el
 `Save to DB` ya no existe). El preview del tope de la pestaña *Ondas* tiene **cinco** radios de

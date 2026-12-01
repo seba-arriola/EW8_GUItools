@@ -161,11 +161,11 @@ static void mww_over_reset(void)
 }
 
 /*
- * La banda de inversion es lo UNICO derivado de la magnitud que se muestra: al
- * editar la magnitud se recalcula su celda sin reconstruir la tabla (reconstruir
+ * Las filas derivadas de la magnitud semilla (banda, half duration y ts max
+ * efectivo) se recalculan al editarla, sin reconstruir la tabla (reconstruir
  * dentro del callback destruiria el widget que se esta editando).
  */
-static void mww_refresh_band(void)
+static void mww_refresh_derived(void)
 {
     CsnwphaseInput in;
     CsnwphaseCfg cfg;
@@ -178,7 +178,7 @@ static void mww_refresh_band(void)
     if (csnwphase_params_build(&cfg, &in, rows, CSNWPHASE_MAX_PARAMS, &n) != 0)
         return;
     for (i = 0; i < n && i < g_mww.n_rows; i++) {
-        if (strcmp(rows[i].name, "banda de inversion [Hz]") == 0 && g_mww.val_w[i])
+        if (rows[i].derived && g_mww.val_w[i])
             gtk_label_set_text(GTK_LABEL(g_mww.val_w[i]), rows[i].value);
     }
 }
@@ -196,13 +196,16 @@ static void on_mww_cell_changed(GtkEditable *ed, gpointer data)
     if (mww_field_parse(field, gtk_editable_get_text(ed), &v) != 0) {
         mww_over_unset(&g_mww.ov, field);
         gtk_widget_add_css_class(w, "mww-cell-bad");
+        /* El campo destocado vuelve a la semilla: los derivados tambien. */
+        if (field == CSNWPHASE_PF_MAGNITUDE)
+            mww_refresh_derived();
         return;
     }
     gtk_widget_remove_css_class(w, "mww-cell-bad");
     if (mww_over_set(&g_mww.ov, field, v) != 0)
         return;
     if (field == CSNWPHASE_PF_MAGNITUDE)
-        mww_refresh_band();
+        mww_refresh_derived();
     csnhypodbp_mww_update();
 }
 

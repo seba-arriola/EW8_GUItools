@@ -4,15 +4,19 @@
 #include "bpq_mww_panel.h"
 
 #include <QElapsedTimer>
+#include <QFontDatabase>
+#include <QFormLayout>
 #include <QFrame>
 #include <QGridLayout>
+#include <QGroupBox>
 #include <QHBoxLayout>
-#include <QHeaderView>
 #include <QLabel>
+#include <QLineEdit>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSplitter>
-#include <QTableWidget>
+#include <QTextCursor>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -30,8 +34,8 @@ BpqMwwPanel::BpqMwwPanel(QWidget *parent) : QWidget(parent)
     m_status->setWordWrap(true);
     v->addWidget(m_status);
 
-    /* Izquierda: tabla de parametros y botones al pie. Derecha: playera,
-     * resumen y salida completa (con scroll). */
+    /* Izquierda: formulario de parametros y botones al pie. Derecha: dos
+     * paneles verticales (resultado de la fase W y salida completa del motor). */
     QSplitter *sh = new QSplitter(Qt::Horizontal, this);
     sh->setObjectName("split_mww");
 
@@ -41,19 +45,38 @@ BpqMwwPanel::BpqMwwPanel(QWidget *parent) : QWidget(parent)
         lv->setContentsMargins(0, 0, 0, 0);
         lv->setSpacing(3);
 
-        m_table = new QTableWidget(0, 2, left);
-        m_table->setObjectName("mww_table");
-        m_table->setHorizontalHeaderLabels(QStringList()
-                                               << QStringLiteral("parametro")
-                                               << QStringLiteral("valor"));
-        m_table->horizontalHeader()->setStretchLastSection(true);
-        m_table->verticalHeader()->setVisible(false);
-        m_table->setMinimumHeight(150);
-        connect(m_table, &QTableWidget::itemChanged, this,
-                [this](QTableWidgetItem *it) {
-            if (it) onCellEdited(it->row(), it->column());
-        });
-        lv->addWidget(m_table, 1);
+        /* Formulario: SOLO los campos editables llevan caja de texto. Los fijos
+         * y los derivados de la magnitud son etiquetas, asi se ve de un golpe
+         * que se puede cambiar antes de ejecutar y que no. */
+        m_paramsScroll = new QScrollArea(left);
+        m_paramsScroll->setObjectName("mww_params_scroll");
+        m_paramsScroll->setWidgetResizable(true);
+        m_paramsScroll->setFrameShape(QFrame::NoFrame);
+        m_paramsScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        m_paramsScroll->setMinimumHeight(150);
+
+        m_paramsBody = new QWidget(m_paramsScroll);
+        m_paramsBody->setObjectName("mww_params_body");
+
+        m_paramsForm = new QFormLayout(m_paramsBody);
+        m_paramsForm->setObjectName("mww_params_form");
+        m_paramsForm->setContentsMargins(2, 2, 2, 2);
+        m_paramsForm->setHorizontalSpacing(8);
+        m_paramsForm->setVerticalSpacing(2);
+        m_paramsForm->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        m_paramsForm->setFormAlignment(Qt::AlignLeft | Qt::AlignTop);
+        m_paramsForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        m_paramsScroll->setWidget(m_paramsBody);
+        lv->addWidget(m_paramsScroll, 1);
+
+        QLabel *hint = new QLabel(
+            QStringLiteral("Solo las cajas de texto son editables (Enter o "
+                           "salir del campo las aplica); el resto es fijo. Los "
+                           "derivados siguen a la magnitud semilla."),
+            left);
+        hint->setObjectName("mww_hint");
+        hint->setWordWrap(true);
+        lv->addWidget(hint, 0);
 
         QHBoxLayout *bh = new QHBoxLayout;
         bh->setContentsMargins(0, 0, 0, 0);
@@ -82,42 +105,60 @@ BpqMwwPanel::BpqMwwPanel(QWidget *parent) : QWidget(parent)
         QSplitter *res = new QSplitter(Qt::Vertical, right);
         res->setObjectName("split_mww_result");
 
+        m_resultPanel = new QGroupBox(QStringLiteral("Resultado de la fase W"), res);
+        m_resultPanel->setObjectName("mww_result_panel");
+        m_resultPanel->setMinimumHeight(BPQ_MWW_ROW_H);
         {
-            QWidget *top = new QWidget(res);
-            QHBoxLayout *th = new QHBoxLayout(top);
-            th->setContentsMargins(0, 0, 0, 0);
-            th->setSpacing(3);
+            QHBoxLayout *th = new QHBoxLayout(m_resultPanel);
+            th->setContentsMargins(6, 6, 6, 6);
+            th->setSpacing(6);
 
-            m_ball = new BpqCanvasWidget(BPQ_SCENE_MWW_BALL, top);
+            m_ball = new BpqCanvasWidget(BPQ_SCENE_MWW_BALL, m_resultPanel);
             m_ball->setObjectName("canvas_mww_ball");
-            m_ball->setMinimumHeight(BPQ_MWW_ROW_H / 2);
-            m_summary = new QLabel(
-                QStringLiteral("sin resultado: pulsa `Calculate`"), top);
-            m_summary->setObjectName("mww_summary");
-            m_summary->setWordWrap(true);
-            m_summary->setAlignment(Qt::AlignLeft | Qt::AlignTop);
-            m_summary->setTextInteractionFlags(Qt::TextSelectableByMouse);
-            th->addWidget(m_ball, 2);
-            th->addWidget(m_summary, 1);
-            top->setMinimumHeight(BPQ_MWW_ROW_H / 2);
-            res->addWidget(top);
+            m_ball->setFixedSize(220, 220);
+            th->addWidget(m_ball, 0, Qt::AlignTop);
+
+            QScrollArea *sa = new QScrollArea(m_resultPanel);
+            sa->setObjectName("mww_result_scroll");
+            sa->setWidgetResizable(true);
+            sa->setFrameShape(QFrame::NoFrame);
+            sa->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+            {
+                QWidget *body = new QWidget(sa);
+                body->setObjectName("mww_result_body");
+
+                m_resultGrid = new QGridLayout(body);
+                m_resultGrid->setObjectName("mww_result_grid");
+                m_resultGrid->setContentsMargins(0, 0, 0, 0);
+                m_resultGrid->setHorizontalSpacing(10);
+                m_resultGrid->setVerticalSpacing(2);
+                m_resultGrid->setColumnStretch(1, 1);
+                sa->setWidget(body);
+            }
+            th->addWidget(sa, 1);
         }
+        res->addWidget(m_resultPanel);
+
+        m_outputPanel = new QGroupBox(QStringLiteral("Salida del motor"), res);
+        m_outputPanel->setObjectName("mww_output_panel");
+        m_outputPanel->setMinimumHeight(BPQ_MWW_ROW_H);
         {
-            m_outputScroll = new QScrollArea(res);
-            m_outputScroll->setObjectName("mww_output_scroll");
-            m_outputScroll->setWidgetResizable(false);
-            m_outputScroll->setFrameShape(QFrame::NoFrame);
-            m_output = new QLabel(m_outputScroll);
+            QVBoxLayout *ov = new QVBoxLayout(m_outputPanel);
+            ov->setContentsMargins(4, 4, 4, 4);
+
+            m_output = new QPlainTextEdit(m_outputPanel);
             m_output->setObjectName("mww_output");
-            m_output->setWordWrap(false);
-            m_output->setAlignment(Qt::AlignLeft | Qt::AlignTop);
-            m_output->setTextInteractionFlags(Qt::TextSelectableByMouse);
-            m_output->setMinimumHeight(BPQ_MWW_ROW_H);
-            m_output->setStyleSheet(QStringLiteral("font-family: monospace;"));
-            m_outputScroll->setWidget(m_output);
-            m_outputScroll->setMinimumHeight(BPQ_MWW_ROW_H);
-            res->addWidget(m_outputScroll);
+            m_output->setReadOnly(true);
+            m_output->setUndoRedoEnabled(false);
+            m_output->setLineWrapMode(QPlainTextEdit::NoWrap);
+            m_output->setPlaceholderText(QStringLiteral("sin salida"));
+            m_output->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+            m_output->setTextInteractionFlags(Qt::TextSelectableByMouse |
+                                              Qt::TextSelectableByKeyboard);
+            ov->addWidget(m_output);
         }
+        res->addWidget(m_outputPanel);
+
         res->setSizes(QList<int>() << 320 << 400);
         rv->addWidget(res, 1);
         sh->addWidget(right);
@@ -158,9 +199,9 @@ void BpqMwwPanel::setBusy(bool on)
     }
     if (m_calc) m_calc->setEnabled(!on && m_mww && bpq_mww_seeded(m_mww));
     if (m_cancel) m_cancel->setEnabled(on);
-    /* Mientras el motor corre, su hilo escribe sobre `m_mww`: editar la tabla a
-     * la vez seria una carrera, asi que se deshabilita. */
-    if (m_table) m_table->setEnabled(!on);
+    /* Mientras el motor corre, su hilo escribe sobre `m_mww`: editar el
+     * formulario a la vez seria una carrera, asi que se deshabilita. */
+    if (m_paramsBody) m_paramsBody->setEnabled(!on);
 }
 
 void BpqMwwPanel::tick()
@@ -174,85 +215,242 @@ void BpqMwwPanel::tick()
               false);
 }
 
-void BpqMwwPanel::rebuildTable()
+void BpqMwwPanel::rebuildParams()
 {
     int i, n = 0;
 
-    if (!m_table) return;
-    m_rows.resize(32);
+    if (!m_paramsForm) return;
+    /* `removeRow` borra los widgets de la fila: los punteros se limpian ANTES
+     * de vaciar el formulario (nunca quedan colgando). */
+    m_edit.clear();
+    m_value.clear();
+    while (m_paramsForm->rowCount() > 0)
+        m_paramsForm->removeRow(0);
+
+    m_rows.resize(BPQ_MWW_MAX_ROWS);
     if (m_mww) n = bpq_mww_rows(m_mww, m_rows.data(), m_rows.size());
     m_rows.resize(n);
+    m_edit.resize(n);    /* nullptr en las filas no editables */
+    m_value.resize(n);
 
-    const QSignalBlocker block(m_table);   /* llenar no es editar */
-    m_table->setRowCount(n);
     for (i = 0; i < n; i++) {
-        QTableWidgetItem *nm = new QTableWidgetItem(QString::fromUtf8(m_rows[i].name));
-        QTableWidgetItem *vl = new QTableWidgetItem(QString::fromUtf8(m_rows[i].value));
+        QLabel *name = new QLabel(
+            QString::fromUtf8(m_rows[i].name) +
+                (m_rows[i].derived ? QStringLiteral(" (derivado)") : QString()),
+            m_paramsBody);
 
-        nm->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-        if (m_rows[i].field == 0)
-            vl->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-        m_table->setItem(i, 0, nm);
-        m_table->setItem(i, 1, vl);
+        name->setObjectName("mww_param_name");
+        name->setTextFormat(Qt::PlainText);
+
+        if (m_rows[i].field != 0) {
+            /* Editable: caja de texto, con el rango del nucleo en el tooltip. */
+            double lo = 0.0, hi = 0.0;
+            QLineEdit *le = new QLineEdit(QString::fromUtf8(m_rows[i].value),
+                                          m_paramsBody);
+
+            le->setObjectName(QStringLiteral("mww_edit_%1")
+                                  .arg(m_rows[i].field));
+            if (bpq_mww_field_limits(m_rows[i].field, &lo, &hi) == 0)
+                le->setToolTip(QStringLiteral("editable: rango [%1, %2]")
+                                   .arg(lo, 0, 'g', 6)
+                                   .arg(hi, 0, 'g', 6));
+            else
+                le->setToolTip(QStringLiteral("editable: fecha UTC "
+                                              "YYYY-MM-DD HH:MM:SS"));
+            connect(le, &QLineEdit::editingFinished, this,
+                    [this, i]() { applyParamEdit(i); });
+            m_edit[i] = le;
+            m_paramsForm->addRow(name, le);
+        } else {
+            /* Fijo (o derivado de la magnitud): texto plano, seleccionable. */
+            QLabel *val = new QLabel(QString::fromUtf8(m_rows[i].value),
+                                     m_paramsBody);
+
+            val->setObjectName(m_rows[i].derived ? "mww_param_derived"
+                                                 : "mww_param_value");
+            val->setTextFormat(Qt::PlainText);
+            val->setWordWrap(false);
+            val->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            if (m_rows[i].derived) {
+                QFont f = val->font();
+
+                f.setItalic(true);
+                val->setFont(f);
+                val->setToolTip(QStringLiteral("derivado de la magnitud semilla: "
+                                               "se recalcula al editarla"));
+            } else if (m_rows[i].source[0]) {
+                val->setToolTip(QString::fromUtf8(m_rows[i].source));
+            }
+            m_value[i] = val;
+            m_paramsForm->addRow(name, val);
+        }
     }
-    m_table->resizeColumnsToContents();
+}
+
+/* Repone los valores canonicos (y los derivados recalculados) SIN recrear el
+ * formulario: la caja que acaba de confirmar no se destruye y el foco/scroll se
+ * conservan. Si el numero de filas cambiara (no ocurre al editar) el rebuild se
+ * difiere: borrar el widget que emitio la senal seria un use-after-free. */
+void BpqMwwPanel::refreshParamsInPlace()
+{
+    int i, n = 0;
+
+    if (!m_mww || !m_paramsForm) return;
+    m_rows.resize(BPQ_MWW_MAX_ROWS);
+    n = bpq_mww_rows(m_mww, m_rows.data(), m_rows.size());
+    m_rows.resize(n);
+    if (n != m_edit.size() || n != m_value.size()) {
+        QTimer::singleShot(0, this, &BpqMwwPanel::refresh);
+        return;
+    }
+
+    for (i = 0; i < n; i++) {
+        const QString v = QString::fromUtf8(m_rows[i].value);
+
+        if (m_edit[i]) {
+            if (m_edit[i]->text() != v) m_edit[i]->setText(v);
+        } else if (m_value[i]) {
+            m_value[i]->setText(v);
+        }
+    }
+}
+
+void BpqMwwPanel::rebuildResultRows()
+{
+    BpqMwwResultRow rows[BPQ_MWW_MAX_ROWS];
+    int i, n = 0, r;
+
+    if (!m_resultGrid) return;
+    for (r = 0; r < m_resultGrid->rowCount(); r++)
+        m_resultGrid->setRowStretch(r, 0);
+    while (QLayoutItem *it = m_resultGrid->takeAt(0)) {
+        if (it->widget()) delete it->widget();
+        delete it;
+    }
+
+    if (m_mww) n = bpq_mww_result_rows(m_mww, rows, BPQ_MWW_MAX_ROWS);
+    if (n <= 0) {
+        QLabel *lab = new QLabel(
+            m_mww ? QStringLiteral("sin resultado: pulsa `Calculate`")
+                  : QStringLiteral("sin configuracion Mww"));
+        lab->setObjectName("mww_result_empty");
+        lab->setWordWrap(true);
+        lab->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+        m_resultGrid->addWidget(lab, 0, 0, 1, 2);
+        return;
+    }
+
+    for (i = 0; i < n; i++) {
+        QLabel *lab = new QLabel(QString::fromUtf8(rows[i].label));
+        QLabel *val = new QLabel(QString::fromUtf8(rows[i].value));
+
+        lab->setObjectName("mww_result_label");
+        val->setObjectName("mww_result_value");
+        lab->setTextFormat(Qt::PlainText);
+        val->setTextFormat(Qt::PlainText);
+        lab->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+        val->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+        lab->setWordWrap(true);
+        val->setWordWrap(true);
+        val->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        {
+            QFont lf = lab->font();
+
+            lf.setBold(true);
+            lab->setFont(lf);
+        }
+        m_resultGrid->addWidget(lab, i, 0);
+        m_resultGrid->addWidget(val, i, 1);
+    }
+    m_resultGrid->setRowStretch(n, 1);   /* empuja las filas hacia arriba */
 }
 
 QString BpqMwwPanel::dumpState() const
 {
-    int editable = 0;
+    int editable = 0, derived = 0, entries = 0;
+    BpqMwwResultRow rr[BPQ_MWW_MAX_ROWS];
+    const char *src = "";
+    int results = 0, bytes = 0;
 
-    for (const BpqMwwParamRow &r : m_rows)
+    for (const BpqMwwParamRow &r : m_rows) {
         if (r.field != 0) editable++;
-    return QStringLiteral("table cols=%1 rows=%2 editable=%3")
-        .arg(m_table ? m_table->columnCount() : 0)
-        .arg(m_table ? m_table->rowCount() : 0)
-        .arg(editable);
+        if (r.derived) derived++;
+    }
+    for (QLineEdit *le : m_edit)
+        if (le) entries++;
+    if (m_mww) {
+        results = bpq_mww_result_rows(m_mww, rr, BPQ_MWW_MAX_ROWS);
+        src = bpq_mww_log_source(m_mww);
+        bytes = QString::fromUtf8(bpq_mww_log(m_mww)).size();
+    }
+    return QStringLiteral("params rows=%1 editable=%2 entries=%3 derived=%4 "
+                          "result=%5 output=plaintext bytes=%6 source=%7")
+        .arg((int)m_rows.size())
+        .arg(editable)
+        .arg(entries)
+        .arg(derived)
+        .arg(results)
+        .arg(bytes)
+        .arg(src && src[0] ? QString::fromUtf8(src) : QStringLiteral("-"));
 }
 
 void BpqMwwPanel::refresh()
 {
     const bool seeded = m_mww && bpq_mww_seeded(m_mww);
 
-    rebuildTable();
+    rebuildParams();
+    rebuildResultRows();
     if (m_ball) {
         m_ball->setContext(m_mww);
         m_ball->requestRepaint();
     }
-    if (m_summary)
-        m_summary->setText(QString::fromUtf8(m_mww ? bpq_mww_summary(m_mww)
-                                                   : "sin configuracion Mww"));
-    if (m_output)
-        m_output->setText(QString::fromUtf8(m_mww ? bpq_mww_log(m_mww) : ""));
-    if (m_output) m_output->adjustSize();
+    if (m_output) {
+        m_output->setPlainText(QString::fromUtf8(m_mww ? bpq_mww_log(m_mww) : ""));
+        m_output->moveCursor(QTextCursor::Start);
+    }
+    if (m_outputPanel) {
+        const char *src = m_mww ? bpq_mww_log_source(m_mww) : "";
+
+        m_outputPanel->setTitle(src && src[0]
+            ? QStringLiteral("Salida del motor (%1)").arg(QString::fromUtf8(src))
+            : QStringLiteral("Salida del motor"));
+    }
     if (m_calc) m_calc->setEnabled(!m_busy && seeded);
     if (!seeded && !m_busy)
         setStatus(QStringLiteral("Selecciona una solucion con magnitud para calcular Mww"),
                   false);
 }
 
-/* Una celda editada: el texto va al nucleo, que valida rango y formato. Si no
- * vale se descarta el campo (vuelve a la semilla) y se repone el texto. */
-void BpqMwwPanel::onCellEdited(int row, int col)
+/* Una caja editada: el texto va al nucleo, que valida rango y formato. Si no
+ * vale se descarta el campo (vuelve a la semilla/'.d'), se repone el valor
+ * vigente en la MISMA caja y los derivados se recalculan desde el. */
+void BpqMwwPanel::applyParamEdit(int row)
 {
-    if (!m_mww || col != 1 || row < 0 || row >= m_rows.size()) return;
-    {
-        const int field = m_rows[row].field;
-        const QString txt = m_table->item(row, col) ? m_table->item(row, col)->text()
-                                                    : QString();
-        const bool ok = bpq_mww_edit(m_mww, field, txt.toUtf8().constData());
+    QLineEdit *le;
+    int field;
+    QString name;
+    bool ok;
 
-        if (!ok)
-            setStatus(QStringLiteral("valor invalido para %1 (se descarta y vuelve "
-                                     "al de la solucion/'.d')")
-                          .arg(QString::fromUtf8(m_rows[row].name)),
-                      true);
-        else
-            setStatus(QStringLiteral("parametros listos"), false);
+    if (!m_mww || row < 0 || row >= m_rows.size() || row >= m_edit.size())
+        return;
+    le = m_edit[row];
+    if (!le) return;
+
+    field = m_rows[row].field;
+    name = QString::fromUtf8(m_rows[row].name);
+    ok = bpq_mww_edit(m_mww, field, le->text().toUtf8().constData());
+
+    refreshParamsInPlace();
+    le->setStyleSheet(ok ? QString()
+                         : QStringLiteral("border: 1px solid #b00020;"));
+    if (!ok) {
+        setStatus(QStringLiteral("valor invalido para %1 (se descarta y vuelve "
+                                 "al de la solucion/'.d')")
+                      .arg(name),
+                  true);
+    } else {
+        setStatus(QStringLiteral("parametros listos"), false);
     }
-    /* La tabla se rearma SIEMPRE: si el texto no valia, el valor vigente es el
-     * de la semilla y la celda debe mostrarlo (nunca un prefijo a medias). */
-    rebuildTable();
     if (m_calc) m_calc->setEnabled(bpq_mww_seeded(m_mww) && !m_busy);
 }
 

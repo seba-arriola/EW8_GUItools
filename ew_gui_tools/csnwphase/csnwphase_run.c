@@ -173,9 +173,9 @@ int csnwphase_run_script(const CsnwphaseCfg *cfg, const char *rundir,
                          const char *script, double magnitude)
 {
     /* ts2 del barrido de time-shift: derivado de la magnitud como el wrapper del
-     * CSN, salvo que el .d lo fije (GsTsAuto 0 -> GsTsMax). */
-    double ts_max = cfg->gs_ts_auto ? csnwphase_ts_max_for_magnitude(magnitude)
-                                    : cfg->gs_ts_max;
+     * CSN, salvo que el .d lo fije (GsTsAuto 0 -> GsTsMax). La MISMA funcion que
+     * anuncia la tabla: el valor mostrado y el del run.sh no pueden divergir. */
+    double ts_max = csnwphase_ts_max_effective(cfg, magnitude);
     FILE *f = fopen(script, "w");
 
     if (!f)

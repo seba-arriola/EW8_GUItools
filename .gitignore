@@ -14,6 +14,7 @@ earthworm_8.0/
 report_images/
 run_working_v8/wstore/
 db/backups/
+pick_FP
 # --- 2. Runtime de EarthWorm ------------------------------------------------
 run_working_v8/log/*.log
 run_working_v8/log/*.lock
@@ -205,3 +206,12 @@ tmp/
 /ew_gui_tools/csnmags/test/test_config
 /ew_gui_tools/csnmags/test/gen_traces
 /ew_gui_tools/csnmags/test/gen_hypos
+
+# --- offline_pipeline (procesamiento offline SDS / wavestore) ---
+/offline_pipeline/wave2traces
+/offline_pipeline/run_*/
+/offline_pipeline/test_*/
+/offline_pipeline/*.traces
+/offline_pipeline/test_*.sh
+/offline_pipeline/test_*.sta
+/offline_pipeline/rerun_mags.sh

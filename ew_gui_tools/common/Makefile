@@ -74,6 +74,8 @@ check: $(LIB) $(TESTS)
 	@bash tests/test_ring_conf.sh
 	@echo "== check_pick_rings =="
 	@bash tests/test_pick_rings.sh
+	@echo "== check_arch_diagram =="
+	@bash tests/test_arch_diagram.sh
 	@echo "== check_validate_flags =="
 	@bash tests/test_validate_flags.sh
 	@echo "== check_lines =="
@@ -122,6 +124,24 @@ check: $(LIB) $(TESTS)
 	done; \
 	if [ $$rc -eq 0 ]; then echo "OK: todos los tests pasaron"; \
 	else echo "FALLO: hay tests que fallaron"; exit 1; fi
+
+# Diagrama de arquitectura: la fuente es docs/ARCHITECTURE.dot y las imagenes
+# se regeneran con graphviz. `check` valida el CONTENIDO (no exige graphviz);
+# `arch-diagram` exige `dot` porque sin el no hay SVG/PNG que mirar.
+ARCH_DOT = $(CURDIR)/../../docs/ARCHITECTURE.dot
+ARCH_IMG = $(CURDIR)/../../docs/img
+
+arch-diagram:
+	@command -v dot >/dev/null 2>&1 || { \
+	    echo "ERROR: falta graphviz (dot): no se puede renderizar $(ARCH_DOT)"; \
+	    echo "       instala graphviz y repite: make -C ew_gui_tools/common arch-diagram"; \
+	    exit 2; }
+	@mkdir -p $(ARCH_IMG)
+	dot -Tsvg $(ARCH_DOT) -o $(ARCH_IMG)/arch-dataflow.svg
+	dot -Tpng -Gdpi=150 $(ARCH_DOT) -o $(ARCH_IMG)/arch-dataflow.png
+	@echo "OK: $(ARCH_IMG)/arch-dataflow.svg y .png"
+
+.PHONY: arch-diagram
 
 # Bench headless de la envolvente (criterio C6). No forma parte de `check`.
 bench: $(LIB)

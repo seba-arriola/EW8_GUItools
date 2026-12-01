@@ -3633,7 +3633,7 @@ bool BpqMainWindow::runMwwForTest()
 {
     const char *real = std::getenv("BPQ_MWW_REAL");
     const int dry = !(real && real[0] == '1');
-    BpqMwwParamRow rows[32];
+    BpqMwwParamRow rows[BPQ_MWW_MAX_ROWS];
     BpqMwwResult *res;
     char err[512] = "";
     int n, i, editable = 0;
@@ -3648,7 +3648,7 @@ bool BpqMainWindow::runMwwForTest()
         return false;
     }
 
-    n = bpq_mww_rows(m_mww, rows, 32);
+    n = bpq_mww_rows(m_mww, rows, BPQ_MWW_MAX_ROWS);
     for (i = 0; i < n; i++)
         if (rows[i].field != 0) editable++;
     std::printf("mww seed=1 rows=%d editable=%d rundir=%s\n", n, editable,
@@ -3660,15 +3660,16 @@ bool BpqMainWindow::runMwwForTest()
     res = bpq_mww_run(m_mww, dry, err, sizeof(err));
     std::printf("mww run=%s dry=%d err=\"%s\"\n", res ? "ok" : "fail", dry,
                 err[0] ? err : "-");
-    if (res && bpq_mww_result_ok(res)) {
-        const QString s = QString::fromUtf8(bpq_mww_summary(m_mww));
-        const QStringList lines = s.split(QLatin1Char('\n'));
+    {
+        BpqMwwResultRow rr[BPQ_MWW_MAX_ROWS];
+        const int rn = bpq_mww_result_rows(m_mww, rr, BPQ_MWW_MAX_ROWS);
 
-        for (const QString &ln : lines)
-            std::printf("mww summary %s\n", ln.toUtf8().constData());
+        for (i = 0; i < rn; i++)
+            std::printf("mww result %s = %s\n", rr[i].label, rr[i].value);
     }
-    std::printf("mww log_bytes=%d tensor_ready=%d\n",
+    std::printf("mww log_bytes=%d source=%s tensor_ready=%d\n",
                 (int)std::strlen(bpq_mww_log(m_mww)),
+                bpq_mww_log_source(m_mww),
                 bpq_mww_tensor_ready(m_mww));
 
     /* Mismo guardado que hace el Confirm (6.4), para poder verificarlo headless. */
@@ -4144,6 +4145,57 @@ bool BpqMainWindow::runInputForTest()
     const QByteArray mods = qgetenv("BPQ_INPUT_MODS").toLower();
     Qt::KeyboardModifiers km = Qt::NoModifier;
     QWidget *w = nullptr;
+
+    /* Panel Mww: escribe en la CAJA de un campo editable y confirma (Enter o
+     * salir). Prueba la ruta caja -> nucleo -> refresco in situ (no el texto de
+     * un dump): el valor canonico y los derivados se leen de `bpq_mww_rows`. */
+    if (target == QByteArray("mww")) {
+        const int field = qgetenv("BPQ_MWW_FIELD").toInt();
+        const QByteArray txt = qgetenv("BPQ_MWW_TEXT");
+        BpqMwwParamRow rows[BPQ_MWW_MAX_ROWS];
+        QLabel *st;
+        QLineEdit *le;
+        int n, i, at = -1;
+
+        if (!m_mwwPanel || !m_mww) {
+            std::fprintf(stderr, "csnhypodbpQT: mww sin configuracion\n");
+            return false;
+        }
+        /* La caja vive en la pagina `Mww`: hay que mostrarla para que el
+         * `editingFinished` y el repintado ocurran como en la sesion real. */
+        if (m_tabs) m_tabs->setCurrentIndex(1);
+        if (m_subtabs) m_subtabs->setCurrentIndex(1);
+        if (m_magStack) m_magStack->setCurrentIndex(1);
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+
+        le = m_mwwPanel->findChild<QLineEdit *>(
+            QStringLiteral("mww_edit_%1").arg(field));
+        if (!le) {
+            std::fprintf(stderr,
+                         "csnhypodbpQT: mww sin caja para field=%d\n", field);
+            return false;
+        }
+        le->setText(QString::fromUtf8(txt));
+        QMetaObject::invokeMethod(le, "editingFinished");
+
+        n = bpq_mww_rows(m_mww, rows, BPQ_MWW_MAX_ROWS);
+        for (i = 0; i < n; i++)
+            if (rows[i].field == field) { at = i; break; }
+        st = m_mwwPanel->findChild<QLabel *>(QStringLiteral("mww_status"));
+        std::printf("input mww field=%d value=%s", field,
+                    at >= 0 ? rows[at].value : "-");
+        for (i = 0; i < n; i++) {
+            if (std::strcmp(rows[i].name, "banda de inversion [Hz]") == 0)
+                std::printf(" band=%s", rows[i].value);
+            else if (std::strcmp(rows[i].name,
+                                 "grid search ts [s] (min paso max)") == 0)
+                std::printf(" ts=%s", rows[i].value);
+        }
+        std::printf(" status=%s\n",
+                    st ? st->text().toUtf8().constData() : "-");
+        std::fflush(stdout);
+        return true;
+    }
 
     if (target == QByteArray("sta")) w = m_staView;
     else if (target == QByteArray("waves")) w = m_waves;

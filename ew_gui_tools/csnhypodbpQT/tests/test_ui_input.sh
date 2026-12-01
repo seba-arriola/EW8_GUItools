@@ -135,6 +135,14 @@ run_magtab() {  # <pares VAR=valor...>
         BPQ_INPUT_TARGET=magtab BPQ_WAVE_WAIT_MS=100 BPQ_STATE_DIR="$state" \
         "$@" "$bin" csnhypodbpqt.d 2>/dev/null )
 }
+run_input_mww() {  # <campo> <texto>: escribe en la caja y confirma (Enter)
+    out=$( cd "$params" && env QT_QPA_PLATFORM=offscreen \
+        BPQ_MODE=--input BPQ_TEST_FIXTURE=pins BPQ_TAB=magnitudes \
+        BPQ_MAG_TAB=Mww BPQ_INPUT_TARGET=mww \
+        BPQ_MWW_FIELD="$1" BPQ_MWW_TEXT="$2" \
+        BPQ_WAVE_WAIT_MS=100 BPQ_STATE_DIR="$state" \
+        "$bin" csnhypodbpqt.d 2>/dev/null )
+}
 ck() {  # <descripcion> <regex ERE>
     if printf '%s\n' "$out" | grep -qE "$2"; then
         ok "$1"
@@ -339,7 +347,14 @@ run_dump_magt traza
 ck "magstack: traza por defecto"       '^magstack tabs=traza,Mww current=traza table=1 bar=1 axis=1$'
 run_dump_magt Mww
 ck "magstack: Mww oculta tabla/barra/eje" '^magstack tabs=traza,Mww current=Mww table=0 bar=0 axis=0$'
-ck "mww: tabla de parametros 2x31"     '^mww table cols=2 rows=31 editable=11$'
+ck "mww: formulario 32 filas / 11 cajas / 3 derivados" '^mww params rows=32 editable=11 entries=11 derived=3 result=0 output=plaintext bytes=0 source=-$'
+# Editar la magnitud semilla desde la CAJA de texto: el nucleo aplica el valor
+# y la banda/ts derivados se recalculan en el acto.
+run_input_mww 5 7.50
+ck "mww: la caja de la magnitud mueve los derivados" '^input mww field=5 value=7\.50 band=0\.0017 - 0\.0067 ts=1 4 100 status=parametros listos$'
+# Texto invalido: no se aplica, la caja vuelve al valor vigente (semilla 4.10).
+run_input_mww 5 9abc
+ck "mww: texto invalido no se aplica" '^input mww field=5 value=4\.10 band=0\.0067 - 0\.02 ts=1 4 30 status=valor invalido'
 out=$( cd "$params" && env QT_QPA_PLATFORM=offscreen \
     BPQ_MODE=--layout BPQ_TEST_FIXTURE=pins BPQ_TAB=magnitudes \
     BPQ_MAG_TAB=Mww BPQ_WAVE_WAIT_MS=100 BPQ_STATE_DIR="$state" \

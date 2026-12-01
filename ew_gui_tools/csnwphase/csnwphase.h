@@ -150,6 +150,8 @@ typedef struct {
     char value[96];
     char source[48];          /* config / evento / derivado / i_master */
     int  field;               /* CsnwphaseParamField; NONE = solo lectura */
+    int  derived;             /* 1 = se recalcula al cambiar la magnitud
+                                 semilla (banda, half duration y ts max) */
 } CsnwphaseParamRow;
 
 /* Configuración: lee el .d. Devuelve 0 si OK, -1 si falta algo obligatorio. */
@@ -366,6 +368,13 @@ double csnwphase_half_duration(double mag);
  */
 double csnwphase_ts_max_for_magnitude(double mag);
 
+/*
+ * ts2 EFECTIVO del barrido: es el que se escribe en el `-ts` del run.sh y el
+ * que anuncia la tabla. Con `GsTsAuto 1` sigue a la magnitud; con `0` es el
+ * `GsTsMax` fijo del .d. Una sola regla para el script y la GUI.
+ */
+double csnwphase_ts_max_effective(const CsnwphaseCfg *cfg, double magnitude);
+
 /* Resultado normalizado de una corrida: lo único que ven la GUI y la BD. */
 typedef struct {
     int    ok;                 /* 1 = se pudo leer una solución del run dir  */
@@ -392,6 +401,20 @@ typedef struct {
 
 /* Lee el run dir (xy_WCMTSOLUTION/WCMTSOLUTION + los LOG/wpinversion.log). */
 int csnwphase_parse(const char *rundir, CsnwphaseOut *out);
+
+/* Una fila del panel de resultado (ya formateada; la GUI la pinta tal cual). */
+typedef struct {
+    char label[48];
+    char value[512];
+} CsnwphaseResultRow;
+
+/*
+ * Filas ordenadas del resultado: Mw, M0, centroide, shift, half-dur, planos
+ * nodales, n_used, RMS, eigenvalues y convergencia. `n` = 0 si `!o->ok`
+ * (sin solucion); los valores no finitos se muestran como "—".
+ */
+int csnwphase_result_rows(const CsnwphaseOut *o, CsnwphaseResultRow *rows,
+                          int max, int *n);
 
 /* Resultado en JSON (contrato estable para la GUI y para wphase.json). */
 int csnwphase_json_write(const char *path, const CsnwphaseOut *out);

@@ -185,11 +185,74 @@ static void test_ts_max_table(void)
     };
     size_t i;
 
-    for (i = 0; i < sizeof(t) / sizeof(t[0]); i++)
+    for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
         assert(csnwphase_ts_max_for_magnitude(t[i].mag) == t[i].ts_max);
+
+        {
+            CsnwphaseCfg cfg;
+
+            csnwphase_cfg_defaults(&cfg);
+            assert(csnwphase_ts_max_effective(&cfg, t[i].mag) == t[i].ts_max);
+            cfg.gs_ts_auto = 0;
+            cfg.gs_ts_max = 45.0;
+            assert(csnwphase_ts_max_effective(&cfg, t[i].mag) == 45.0);
+        }
+    }
 
     assert(csnwphase_half_duration(8.3) > 30.0);
     printf("  ts2 del grid search por magnitud ok\n");
+}
+
+/* Filas ordenadas del panel de resultado (contrato de la GUI Qt). */
+static void test_result_rows(void)
+{
+    static const char *want[] = {
+        "Mw", "M0 [N·m]", "Centroide lat [deg]", "Centroide lon [deg]",
+        "Profundidad [km]", "Time shift [s]", "Half duration [s]",
+        "Plano nodal 1 (strike/dip/rake)", "Plano nodal 2 (strike/dip/rake)",
+        "Estaciones usadas", "RMS global", "Eigenvalues", "Convergencia"
+    };
+    CsnwphaseOut o;
+    CsnwphaseResultRow rows[24];
+    int n = 0, i;
+
+    memset(&o, 0, sizeof o);
+    assert(csnwphase_result_rows(&o, rows, 24, &n) == 0 && n == 0);
+
+    o.ok = 1;
+    o.converged = 1;
+    o.mw = 8.83;
+    o.m0 = 1.2e23;
+    o.lat = -31.573;
+    o.lon = -71.674;
+    o.depth_km = 25.0;
+    o.t_shift_s = 6.0;
+    o.half_dur_s = 39.28;
+    o.have_planes = 1;
+    o.strike1 = 136.6; o.dip1 = 50.5; o.rake1 = 48.6;
+    o.strike2 = 10.9;  o.dip2 = 54.7; o.rake2 = 128.7;
+    o.n_used = 14;
+    o.global_rms = 0.00011;
+    o.eig[0] = 1.0; o.eig[1] = 0.5; o.eig[2] = -0.2;
+
+    assert(csnwphase_result_rows(&o, rows, 24, &n) == 0);
+    assert(n == (int)(sizeof(want) / sizeof(want[0])));
+    for (i = 0; i < n; i++)
+        assert(strcmp(rows[i].label, want[i]) == 0);
+    assert(strcmp(rows[0].value, "8.83") == 0);
+    assert(strcmp(rows[7].value, "136.6 / 50.5 / 48.6") == 0);
+    assert(strcmp(rows[9].value, "14") == 0);
+    assert(strcmp(rows[12].value, "sí") == 0);
+
+    /* Sin Wmag y sin planos: se dice, no se inventa. */
+    o.converged = 0;
+    o.have_planes = 0;
+    assert(csnwphase_result_rows(&o, rows, 24, &n) == 0);
+    assert(strcmp(rows[0].value, "—") == 0);
+    assert(strcmp(rows[7].value, "(no declarados)") == 0);
+    assert(strcmp(rows[12].value, "no (sin Wmag en el log)") == 0);
+
+    printf("  filas del resultado y ts efectivo ok\n");
 }
 
 int main(void)
@@ -239,8 +302,8 @@ int main(void)
               "2015-09-16 22:54:32.00" },
             { "latitud [deg]",             CSNWPHASE_PF_LAT,        "-31.5730" },
             { "longitud [deg]",            CSNWPHASE_PF_LON,        "-71.6740" },
-            { "profundidad [km]",          CSNWPHASE_PF_DEPTH,      "25.0" },
-            { "magnitud semilla",          CSNWPHASE_PF_MAGNITUDE,  "8.3" },
+            { "profundidad [km]",          CSNWPHASE_PF_DEPTH,      "25.00" },
+            { "magnitud semilla",          CSNWPHASE_PF_MAGNITUDE,  "8.30" },
             { "ventana de ondas pre [s]",  CSNWPHASE_PF_WIN_PRE,    "300" },
             { "ventana de ondas post [s]", CSNWPHASE_PF_WIN_POST,   "900" },
             { "screening RMS (-th)",       CSNWPHASE_PF_SCREEN_TH,  "2" },
@@ -248,25 +311,48 @@ int main(void)
             { "DMIN [deg]",                CSNWPHASE_PF_DMIN,       "5" },
             { "DMAX [deg]",                CSNWPHASE_PF_DMAX,       "50" },
         };
-        int have_band = 0, have_gf = 0, nedit = 0;
+        int have_band = 0, have_half = 0, have_gf = 0, nedit = 0, nderv = 0;
         size_t w;
 
         for (i = 0; i < n; i++) {
             if (strcmp(rows[i].name, "banda de inversion [Hz]") == 0) {
                 have_band = 1;
                 assert(strcmp(rows[i].value, "0.001 - 0.005") == 0);
-                /* Derivada de la magnitud: NO editable. */
+                /* Derivada de la magnitud: NO editable, si derivada. */
                 assert(rows[i].field == CSNWPHASE_PF_NONE);
+                assert(rows[i].derived == 1);
+            }
+            if (strcmp(rows[i].name, "half duration [s]") == 0) {
+                char want_half[32];
+
+                have_half = 1;
+                snprintf(want_half, sizeof want_half, "%.2f",
+                         csnwphase_half_duration(in.magnitude));
+                assert(strcmp(rows[i].value, want_half) == 0);
+                assert(rows[i].field == CSNWPHASE_PF_NONE);
+                assert(rows[i].derived == 1);
             }
             if (strcmp(rows[i].name, "GF_PATH (base de Green)") == 0) {
                 have_gf = 1;
                 assert(rows[i].field == CSNWPHASE_PF_NONE);
             }
+            if (strcmp(rows[i].name, "grid search ts [s] (min paso max)") == 0) {
+                char want_ts[64];
+
+                snprintf(want_ts, sizeof want_ts, "%g %g %g", cfg.gs_ts_min,
+                         cfg.gs_ts_dt,
+                         csnwphase_ts_max_effective(&cfg, in.magnitude));
+                assert(strcmp(rows[i].value, want_ts) == 0);
+                assert(rows[i].derived == 1);   /* GsTsAuto 1 */
+            }
             if (rows[i].field != CSNWPHASE_PF_NONE)
                 nedit++;
+            if (rows[i].derived)
+                nderv++;
         }
-        assert(have_band && have_gf);
+        assert(have_band && have_half && have_gf);
         assert(nedit == (int)(sizeof(want) / sizeof(want[0])));
+        assert(nderv == 3);   /* banda + half duration + ts (GsTsAuto 1) */
 
         for (w = 0; w < sizeof(want) / sizeof(want[0]); w++) {
             int found = 0;
@@ -347,6 +433,7 @@ int main(void)
     test_epoch_utc();
     test_band_table();
     test_ts_max_table();
+    test_result_rows();
     printf("ALL CSNWPHASE PREP TESTS PASSED\n");
     return 0;
 }

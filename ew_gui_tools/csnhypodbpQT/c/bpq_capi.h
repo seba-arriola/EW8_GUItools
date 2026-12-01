@@ -842,13 +842,23 @@ typedef struct BpqDb      BpqDb;   /* historial (bpq_db.c) */
 typedef struct BpqMww       BpqMww;
 typedef struct BpqMwwResult  BpqMwwResult;
 
+/* Tope de filas de ambas tablas del panel (hoy 32; el nucleo admite 40). */
+#define BPQ_MWW_MAX_ROWS 40
+
 /* Fila de la tabla de parametros (ya formateada por csnwphase_params_build). */
 typedef struct {
     char name[48];
     char value[96];
     char source[48];
     int  field;                 /* CSNWPHASE_PF_* ; 0 = solo lectura */
+    int  derived;               /* 1 = se recalcula al editar la magnitud */
 } BpqMwwParamRow;
+
+/* Fila del panel de resultado (ya formateada por el nucleo). */
+typedef struct {
+    char label[48];
+    char value[512];            /* cabe el Motivo real de un fallo */
+} BpqMwwResultRow;
 
 /* Abre la config (`MwwConfigFile` de este .d, resuelta contra EW_PARAMS). */
 BpqMww *bpq_mww_new(const BpqConfig *cfg, char *err, size_t errn);
@@ -877,10 +887,16 @@ BpqMwwResult *bpq_mww_run(BpqMww *m, int dry_run, char *err, size_t errn);
 const BpqMwwResult *bpq_mww_result(const BpqMww *m);
 int     bpq_mww_result_ok(const BpqMwwResult *r);
 
-/* Textos del panel (ya formateados, uno por cuadro): resumen y salida completa
- * del motor (vacio si no hay). */
+/* Textos del panel: titular de UNA linea para la barra de estado y salida
+ * COMPLETA del motor (vacio si no hay). `bpq_mww_log_source` dice de que
+ * archivo salio ("full_output.txt", "run.log" o ""). */
 const char *bpq_mww_summary(const BpqMww *m);
 const char *bpq_mww_log(const BpqMww *m);
+const char *bpq_mww_log_source(const BpqMww *m);
+
+/* Filas ordenadas del panel de resultado. Devuelve n (0 si no hay semilla ni
+ * corrida). Si la corrida fallo, devuelve Estado/Motivo con el error real. */
+int     bpq_mww_result_rows(const BpqMww *m, BpqMwwResultRow *rows, int max);
 
 /* 1 si el resultado tiene mecanismo focal (se puede guardar el tensor). */
 int     bpq_mww_tensor_ready(const BpqMww *m);

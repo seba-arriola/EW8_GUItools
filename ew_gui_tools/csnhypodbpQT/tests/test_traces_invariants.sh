@@ -114,23 +114,38 @@ else
     bad "traza|Mww no cuelgan de la sub-pestana magnitudes"
 fi
 
-# Mww: parametros (2 cols, SIN columna origen) a la izquierda con los botones
-# al pie; playera + resumen + salida con scroll al centro/derecha. La corrida
-# muestra el contador de segundos (QTimer de 1 s, como la GTK).
+# Mww: formulario de parametros a la izquierda (SOLO los 11 editables llevan
+# caja de texto; fijos y derivados son etiquetas, para que se vea de un golpe
+# que se puede cambiar) con los botones al pie; a la derecha DOS paneles
+# verticales: resultado (playera + filas) y salida completa del motor en un
+# QPlainTextEdit. La corrida muestra el contador de segundos (QTimer de 1 s).
 mww=$here/../ui/bpq_mww_panel.cxx
-if grep -q 'new QTableWidget(0, 2, left)' "$mww" &&
+if ! grep -q 'QTableWidget' "$mww" &&
    ! grep -q '"origen"' "$mww" &&
-   grep -q 'lv->addWidget(m_table, 1)' "$mww" &&
+   grep -q 'm_paramsForm = new QFormLayout' "$mww" &&
+   grep -q 'mww_params_scroll' "$mww" &&
+   grep -q 'new QLineEdit' "$mww" &&
+   grep -q 'mww_edit_%1' "$mww" &&
+   grep -q '&QLineEdit::editingFinished' "$mww" &&
+   grep -q 'mww_param_value' "$mww" &&
+   grep -q 'mww_param_derived' "$mww" &&
+   grep -q 'refreshParamsInPlace' "$mww" &&
+   grep -q 'm_paramsBody->setEnabled' "$mww" &&
    grep -q 'lv->addLayout(bh, 0)' "$mww" &&
-   grep -q 'new QScrollArea(res)' "$mww" &&
+   grep -q 'm_output = new QPlainTextEdit' "$mww" &&
+   grep -q 'mww_result_panel' "$mww" &&
+   grep -q 'mww_output_panel' "$mww" &&
+   grep -q 'mww_result_grid' "$mww" &&
+   grep -q 'bpq_mww_result_rows' "$mww" &&
+   ! grep -q 'mww_output_scroll' "$mww" &&
    grep -q 'split_mww_result' "$mww" &&
    grep -q 'setInterval(1000)' "$mww" &&
    grep -q 'm_elapsed.elapsed() / 1000' "$mww" &&
    grep -q 'm_tick->start()' "$mww" &&
    grep -q 'm_tick->stop()' "$mww"; then
-    ok "mww: parametros a la izquierda, resultados al centro y contador"
+    ok "mww: cajas solo en los editables, dos paneles verticales y contador"
 else
-    bad "el panel Mww no tiene el layout/contador pedidos"
+    bad "el panel Mww no tiene el formulario/layout/contador pedidos"
 fi
 
 # Semilla Mww: la mayor de las cuatro (no el radio del preview); sin magnitud

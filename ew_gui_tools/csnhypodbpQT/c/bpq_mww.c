@@ -37,9 +37,12 @@ struct BpqMww {
     char           workdir[BPQ_MAX_STR];
     char           runerr[512];
     char           summary[1024];
-    char           logtxt[16384];
+    char          *logtxt;       /* salida completa; NULL si no hay           */
+    size_t         logcap;
+    const char    *logsrc;       /* "full_output.txt" / "run.log" / ""        */
     BpqMwwResult   res;
     int            have_out;
+    int            attempted;    /* 1 = ya se corrio (para Estado/Motivo)      */
     int            seeded;
 };
 
@@ -77,6 +80,8 @@ BpqMww *bpq_mww_new(const BpqConfig *cfg, char *err, size_t errn)
 
 void bpq_mww_free(BpqMww *m)
 {
+    if (!m) return;
+    free(m->logtxt);
     free(m);
 }
 
@@ -155,16 +160,18 @@ int bpq_mww_seed(BpqMww *m, const CsnhypodbpSolution *sol, double mag,
     build_rundir(m, sol);
     m->seeded = 1;
     m->have_out = 0;
+    m->attempted = 0;
+    m->logsrc = "";
+    if (m->logtxt) m->logtxt[0] = '\0';
     memset(&m->res, 0, sizeof(m->res));
     copy_str(m->summary, sizeof(m->summary), "sin resultado: pulsa `Calculate`");
-    m->logtxt[0] = '\0';
     m->runerr[0] = '\0';
     return 1;
 }
 
 int bpq_mww_rows(const BpqMww *m, BpqMwwParamRow *rows, int max)
 {
-    CsnwphaseParamRow raw[32];
+    CsnwphaseParamRow raw[BPQ_MWW_MAX_ROWS];
     CsnwphaseCfg cfg;
     CsnwphaseInput in;
     int i, n = 0;
@@ -175,7 +182,8 @@ int bpq_mww_rows(const BpqMww *m, BpqMwwParamRow *rows, int max)
     cfg = m->cfg;
     in = m->in;
     mww_over_apply(&m->ov, &in, &cfg);
-    if (csnwphase_params_build(&cfg, &in, raw, 32, &n) != 0) return 0;
+    if (csnwphase_params_build(&cfg, &in, raw, BPQ_MWW_MAX_ROWS, &n) != 0)
+        return 0;
     if (n > max) n = max;
     for (i = 0; i < n; i++) {
         memset(&rows[i], 0, sizeof(rows[i]));
@@ -183,6 +191,7 @@ int bpq_mww_rows(const BpqMww *m, BpqMwwParamRow *rows, int max)
         copy_str(rows[i].value, sizeof(rows[i].value), raw[i].value);
         copy_str(rows[i].source, sizeof(rows[i].source), raw[i].source);
         rows[i].field = raw[i].field;
+        rows[i].derived = raw[i].derived;
     }
     return n;
 }
@@ -229,42 +238,82 @@ static void why(const BpqMww *m, char *out, size_t n)
         snprintf(out, n, "sin resultado (run dir %s)", m->rundir);
 }
 
-/* Resumen + salida completa del motor (los dos cuadros del panel). */
+/* Lee un archivo COMPLETO a un buffer que crece (sin tope de 16 KB).
+ * Devuelve los bytes (>=0) o -1; deja el buffer terminado en NUL. */
+static int read_all(const char *path, char **buf, size_t *cap)
+{
+    FILE *f;
+    size_t n = 0;
+
+    if (!path || !buf || !cap)
+        return -1;
+    f = fopen(path, "rb");
+    if (!f)
+        return -1;
+    if (!*buf || *cap < 4096) {
+        size_t c = 65536;
+        char *p = (char *)realloc(*buf, c);
+
+        if (!p) {
+            fclose(f);
+            return -1;
+        }
+        *buf = p;
+        *cap = c;
+    }
+    for (;;) {
+        size_t got;
+
+        if (n + 4096 + 1 > *cap) {
+            size_t c = *cap * 2;
+            char *p = (char *)realloc(*buf, c);
+
+            if (!p) {
+                fclose(f);
+                return -1;
+            }
+            *buf = p;
+            *cap = c;
+        }
+        got = fread(*buf + n, 1, *cap - n - 1, f);
+        n += got;
+        if (got == 0)
+            break;
+    }
+    (*buf)[n] = '\0';
+    fclose(f);
+    return (int)n;
+}
+
+/* Titular de una linea + salida completa del motor. */
 static void build_texts(BpqMww *m)
 {
     const CsnwphaseOut *o = &m->res.out;
+    int got = -1;
 
-    m->logtxt[0] = '\0';
+    if (m->logtxt) m->logtxt[0] = '\0';
+    m->logsrc = "";
     if (m->rundir[0]) {
         char path[BPQ_MAX_STR];
-        int got = 0;
+        int rc;
 
         snprintf(path, sizeof(path), "%s/full_output.txt", m->rundir);
-        if (csnwphase_log_write(m->rundir, path) == 0) {
-            FILE *f = fopen(path, "r");
-
-            if (f) {
-                size_t n = fread(m->logtxt, 1, sizeof(m->logtxt) - 1, f);
-
-                m->logtxt[n] = '\0';
-                got = (int)n;
-                fclose(f);
-            }
-        }
-        /* Sin `full_output.txt` (p.ej. una corrida que fallo antes del visor) se
-         * muestra `run.log`, que es la salida completa del motor: el cuadro
-         * derecho nunca queda vacio si el motor dijo algo. */
-        if (got <= 0) {
-            FILE *f = NULL;
-
+        /* `csnwphase_log_write` devuelve los BYTES de los archivos del motor
+         * (0 = todos ausentes: el full_output solo tendria la cabecera) o -1.
+         * Comparar con 0 (como antes) invertia el sentido: en una corrida con
+         * salida real nunca se leia `full_output.txt` y se mostraba `run.log`. */
+        rc = csnwphase_log_write(m->rundir, path);
+        if (rc > 0)
+            got = read_all(path, &m->logtxt, &m->logcap);
+        if (got > 0) {
+            m->logsrc = "full_output.txt";
+        } else {
+            /* Sin `full_output.txt` util (corrida que fallo antes del visor) se
+             * muestra `run.log`, tambien COMPLETO: el cuadro derecho nunca queda
+             * vacio si el motor dijo algo. */
             snprintf(path, sizeof(path), "%s/run.log", m->rundir);
-            f = fopen(path, "r");
-            if (f) {
-                size_t n = fread(m->logtxt, 1, sizeof(m->logtxt) - 1, f);
-
-                m->logtxt[n] = '\0';
-                fclose(f);
-            }
+            if (read_all(path, &m->logtxt, &m->logcap) > 0)
+                m->logsrc = "run.log";
         }
     }
 
@@ -272,30 +321,15 @@ static void build_texts(BpqMww *m)
         char w[512];
 
         why(m, w, sizeof(w));
-        snprintf(m->summary, sizeof(m->summary), "sin resultado\n%s", w);
+        snprintf(m->summary, sizeof(m->summary), "sin resultado: %s", w);
         return;
     }
 
-    {
-        char planes[192] = "";
-        char conv[64] = "";
-
-        if (o->have_planes)
-            snprintf(planes, sizeof(planes),
-                     "planos nodales: (%.0f/%.0f/%.0f) y (%.0f/%.0f/%.0f)",
-                     o->strike1, o->dip1, o->rake1, o->strike2, o->dip2,
-                     o->rake2);
-        if (!o->converged) snprintf(conv, sizeof(conv), "  (sin Wmag en el log)");
-        snprintf(m->summary, sizeof(m->summary),
-                 "Mw %.2f   M0 %.3e N.m%s\n"
-                 "centroide: %.3f, %.3f  %.1f km   (shift %.1f s, half-dur %.1f s)\n"
-                 "%s\n"
-                 "estaciones usadas: %d   RMS global: %.4g",
-                 o->mw, o->m0, conv, o->lat, o->lon, o->depth_km, o->t_shift_s,
-                 o->half_dur_s,
-                 planes[0] ? planes : "planos nodales: (no declarados)",
-                 o->n_used, o->global_rms);
-    }
+    if (o->converged && isfinite(o->mw))
+        snprintf(m->summary, sizeof(m->summary), "Mw %.2f   M0 %.3e N·m",
+                 o->mw, o->m0);
+    else
+        snprintf(m->summary, sizeof(m->summary), "Mw —   M0 %.3e N·m", o->m0);
 }
 
 BpqMwwResult *bpq_mww_run(BpqMww *m, int dry_run, char *err, size_t errn)
@@ -314,6 +348,7 @@ BpqMwwResult *bpq_mww_run(BpqMww *m, int dry_run, char *err, size_t errn)
     cfg = m->cfg;
     in = m->in;
     mww_over_apply(&m->ov, &in, &cfg);
+    m->attempted = 1;
     m->have_out = 0;
     memset(&m->res, 0, sizeof(m->res));
     m->runerr[0] = '\0';
@@ -365,7 +400,45 @@ const char *bpq_mww_summary(const BpqMww *m)
 
 const char *bpq_mww_log(const BpqMww *m)
 {
-    return m ? m->logtxt : "";
+    return (m && m->logtxt) ? m->logtxt : "";
+}
+
+const char *bpq_mww_log_source(const BpqMww *m)
+{
+    return (m && m->logsrc) ? m->logsrc : "";
+}
+
+int bpq_mww_result_rows(const BpqMww *m, BpqMwwResultRow *rows, int max)
+{
+    int i, n = 0;
+
+    if (!m || !rows || max <= 0)
+        return 0;
+
+    if (m->have_out && m->res.out.ok) {
+        CsnwphaseResultRow raw[24];
+
+        if (csnwphase_result_rows(&m->res.out, raw, 24, &n) != 0)
+            return 0;
+        if (n > max) n = max;
+        for (i = 0; i < n; i++) {
+            memset(&rows[i], 0, sizeof(rows[i]));
+            copy_str(rows[i].label, sizeof(rows[i].label), raw[i].label);
+            copy_str(rows[i].value, sizeof(rows[i].value), raw[i].value);
+        }
+        return n;
+    }
+
+    /* Sin solucion: si hubo una corrida (o una carga), se dice el motivo real;
+     * si no, la UI muestra "pulsa Calculate". */
+    if (!m->attempted || max < 2)
+        return 0;
+    memset(rows, 0, 2 * sizeof(rows[0]));
+    copy_str(rows[0].label, sizeof(rows[0].label), "Estado");
+    copy_str(rows[0].value, sizeof(rows[0].value), "sin resultado");
+    copy_str(rows[1].label, sizeof(rows[1].label), "Motivo");
+    why(m, rows[1].value, sizeof(rows[1].value));
+    return 2;
 }
 
 int bpq_mww_tensor_ready(const BpqMww *m)
@@ -377,6 +450,25 @@ int bpq_mww_tensor_ready(const BpqMww *m)
 const void *bpq_mww_out_raw(const BpqMww *m)
 {
     return (m && m->have_out) ? (const void *)&m->res.out : NULL;
+}
+
+/* Carga un rundir ya existente (parseo + textos) sin correr el motor. Es el
+ * mismo camino que usa el panel al terminar, util para tests y diagnostico. */
+int bpq_mww_load_rundir(BpqMww *m, const char *rundir)
+{
+    if (!m || !rundir || !rundir[0])
+        return 0;
+    copy_str(m->rundir, sizeof(m->rundir), rundir);
+    m->attempted = 1;
+    m->have_out = 0;
+    m->runerr[0] = '\0';
+    memset(&m->res, 0, sizeof(m->res));
+    if (csnwphase_parse(m->rundir, &m->res.out) == 0 && m->res.out.ok)
+        m->have_out = 1;
+    else if (m->res.out.err[0])
+        copy_str(m->runerr, sizeof(m->runerr), m->res.out.err);
+    build_texts(m);
+    return m->have_out;
 }
 
 /* Rellena la fila de `tensor` con el mecanismo de la corrida. */

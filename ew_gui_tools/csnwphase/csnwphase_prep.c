@@ -91,6 +91,14 @@ double csnwphase_ts_max_for_magnitude(double mag)
     return 168.0;
 }
 
+double csnwphase_ts_max_effective(const CsnwphaseCfg *cfg, double magnitude)
+{
+    if (!cfg)
+        return 30.0;
+    return cfg->gs_ts_auto ? csnwphase_ts_max_for_magnitude(magnitude)
+                           : cfg->gs_ts_max;
+}
+
 /* ------------------------------------------------------------------ */
 /* Campos editables de la tabla                                        */
 /* ------------------------------------------------------------------ */
@@ -538,32 +546,52 @@ int csnwphase_prep_write(const CsnwphaseCfg *cfg, const CsnwphaseInput *in,
 /* Tabla de parámetros                                                  */
 /* ------------------------------------------------------------------ */
 
-static void row(CsnwphaseParamRow *rows, int max, int *n, int field,
-                const char *name, const char *source, const char *fmt, ...)
+static void row_va(CsnwphaseParamRow *rows, int max, int *n, int field,
+                   int derived, const char *name, const char *source,
+                   const char *fmt, va_list ap)
 {
-    va_list ap;
-
     if (*n >= max)
         return;
     snprintf(rows[*n].name, sizeof(rows[*n].name), "%s", name);
     snprintf(rows[*n].source, sizeof(rows[*n].source), "%s", source);
     rows[*n].field = field;
-    va_start(ap, fmt);
+    rows[*n].derived = derived;
     vsnprintf(rows[*n].value, sizeof(rows[*n].value), fmt, ap);
-    va_end(ap);
     (*n)++;
+}
+
+static void row(CsnwphaseParamRow *rows, int max, int *n, int field,
+                const char *name, const char *source, const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    row_va(rows, max, n, field, 0, name, source, fmt, ap);
+    va_end(ap);
+}
+
+/* Fila que se recalcula al editar la magnitud semilla. */
+static void row_d(CsnwphaseParamRow *rows, int max, int *n, int field,
+                  const char *name, const char *source, const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    row_va(rows, max, n, field, 1, name, source, fmt, ap);
+    va_end(ap);
 }
 
 int csnwphase_params_build(const CsnwphaseCfg *cfg, const CsnwphaseInput *in,
                            CsnwphaseParamRow *rows, int max, int *n)
 {
-    double cf1, cf2;
+    double cf1, cf2, ts_max;
 
     if (!cfg || !in || !rows || !n || max <= 0)
         return -1;
 
     *n = 0;
     csnwphase_band_for_magnitude(in->magnitude, &cf1, &cf2);
+    ts_max = csnwphase_ts_max_effective(cfg, in->magnitude);
 
     /* Solo lectura (origen de los datos, derivados de la magnitud o informativos). */
     row(rows, max, n, CSNWPHASE_PF_NONE, "evento", "ARC", "%s",
@@ -578,9 +606,9 @@ int csnwphase_params_build(const CsnwphaseCfg *cfg, const CsnwphaseInput *in,
         in->latitude);
     row(rows, max, n, CSNWPHASE_PF_LON, "longitud [deg]", "ARC", "%.4f",
         in->longitude);
-    row(rows, max, n, CSNWPHASE_PF_DEPTH, "profundidad [km]", "ARC", "%.1f",
+    row(rows, max, n, CSNWPHASE_PF_DEPTH, "profundidad [km]", "ARC", "%.2f",
         in->depth_km);
-    row(rows, max, n, CSNWPHASE_PF_MAGNITUDE, "magnitud semilla", "ARC", "%.1f",
+    row(rows, max, n, CSNWPHASE_PF_MAGNITUDE, "magnitud semilla", "ARC", "%.2f",
         in->magnitude);
     row(rows, max, n, CSNWPHASE_PF_WIN_PRE, "ventana de ondas pre [s]", "config",
         "%d", cfg->win_pre_sec);
@@ -597,9 +625,11 @@ int csnwphase_params_build(const CsnwphaseCfg *cfg, const CsnwphaseInput *in,
         cfg->dmin_deg);
     row(rows, max, n, CSNWPHASE_PF_DMAX, "DMAX [deg]", "config", "%g",
         cfg->dmax_deg);
-    /* Derivado de la magnitud semilla: NO editable (se recalcula al editarla). */
-    row(rows, max, n, CSNWPHASE_PF_NONE, "banda de inversion [Hz]",
-        "derivado de mag", "%g - %g", cf1, cf2);
+    /* Derivados de la magnitud semilla: NO editables (se recalculan al editarla). */
+    row_d(rows, max, n, CSNWPHASE_PF_NONE, "banda de inversion [Hz]",
+          "derivado de mag", "%g - %g", cf1, cf2);
+    row_d(rows, max, n, CSNWPHASE_PF_NONE, "half duration [s]",
+          "derivado de mag", "%.2f", csnwphase_half_duration(in->magnitude));
     row(rows, max, n, CSNWPHASE_PF_NONE, "filt_order / filt_pass", "config",
         "%d / %d", cfg->filt_order, cfg->filt_pass);
     row(rows, max, n, CSNWPHASE_PF_NONE, "IDEC_2 (idtr preevent fend)", "config",
@@ -614,8 +644,15 @@ int csnwphase_params_build(const CsnwphaseCfg *cfg, const CsnwphaseInput *in,
     row(rows, max, n, CSNWPHASE_PF_NONE, "GF_PATH (base de Green)", "config", "%s",
         cfg->gf_dir);
     if (cfg->grid_search) {
-        row(rows, max, n, CSNWPHASE_PF_NONE, "grid search ts [s] (min paso max)",
-            "config", "%g %g %g", cfg->gs_ts_min, cfg->gs_ts_dt, cfg->gs_ts_max);
+        if (cfg->gs_ts_auto)
+            row_d(rows, max, n, CSNWPHASE_PF_NONE,
+                  "grid search ts [s] (min paso max)",
+                  "derivado de mag (GsTsAuto)", "%g %g %g", cfg->gs_ts_min,
+                  cfg->gs_ts_dt, ts_max);
+        else
+            row(rows, max, n, CSNWPHASE_PF_NONE,
+                "grid search ts [s] (min paso max)", "config", "%g %g %g",
+                cfg->gs_ts_min, cfg->gs_ts_dt, ts_max);
         row(rows, max, n, CSNWPHASE_PF_NONE, "grid search ts (iteraciones)",
             "config", "%d", cfg->gs_ts_nit);
         row(rows, max, n, CSNWPHASE_PF_NONE, "grid search xyz (dz/minz)", "config",
@@ -638,6 +675,82 @@ int csnwphase_params_build(const CsnwphaseCfg *cfg, const CsnwphaseInput *in,
         "%d / %d", cfg->timeout_sec, cfg->keep_tmp);
     row(rows, max, n, CSNWPHASE_PF_NONE, "pipeline", "csnwphase",
         "decim->trim->resp->deconv->kernels->inv(-med,-th,-nr)->gs(xyz->xy)");
+
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Filas del panel de resultado                                        */
+/* ------------------------------------------------------------------ */
+
+static void result_row(CsnwphaseResultRow *rows, int max, int *n,
+                       const char *label, const char *fmt, ...)
+{
+    va_list ap;
+
+    if (*n >= max)
+        return;
+    snprintf(rows[*n].label, sizeof(rows[*n].label), "%s", label);
+    va_start(ap, fmt);
+    vsnprintf(rows[*n].value, sizeof(rows[*n].value), fmt, ap);
+    va_end(ap);
+    (*n)++;
+}
+
+int csnwphase_result_rows(const CsnwphaseOut *o, CsnwphaseResultRow *rows,
+                          int max, int *n)
+{
+    int have_eig = 0;
+    int i;
+
+    if (!rows || !n || max <= 0)
+        return -1;
+    *n = 0;
+    if (!o || !o->ok)
+        return 0;
+
+    if (o->converged && isfinite(o->mw))
+        result_row(rows, max, n, "Mw", "%.2f", o->mw);
+    else
+        result_row(rows, max, n, "Mw", "%s", "—");
+
+    if (isfinite(o->m0))
+        result_row(rows, max, n, "M0 [N·m]", "%.3e", o->m0);
+    else
+        result_row(rows, max, n, "M0 [N·m]", "%s", "—");
+
+    result_row(rows, max, n, "Centroide lat [deg]", "%.4f", o->lat);
+    result_row(rows, max, n, "Centroide lon [deg]", "%.4f", o->lon);
+    result_row(rows, max, n, "Profundidad [km]", "%.1f", o->depth_km);
+    result_row(rows, max, n, "Time shift [s]", "%.1f", o->t_shift_s);
+    result_row(rows, max, n, "Half duration [s]", "%.1f", o->half_dur_s);
+
+    if (o->have_planes) {
+        result_row(rows, max, n, "Plano nodal 1 (strike/dip/rake)",
+                   "%.1f / %.1f / %.1f", o->strike1, o->dip1, o->rake1);
+        result_row(rows, max, n, "Plano nodal 2 (strike/dip/rake)",
+                   "%.1f / %.1f / %.1f", o->strike2, o->dip2, o->rake2);
+    } else {
+        result_row(rows, max, n, "Plano nodal 1 (strike/dip/rake)", "%s",
+                   "(no declarados)");
+        result_row(rows, max, n, "Plano nodal 2 (strike/dip/rake)", "%s",
+                   "(no declarados)");
+    }
+
+    result_row(rows, max, n, "Estaciones usadas", "%d", o->n_used);
+    result_row(rows, max, n, "RMS global", "%.4g", o->global_rms);
+
+    for (i = 0; i < 3; i++)
+        if (isfinite(o->eig[i]) && o->eig[i] != 0.0)
+            have_eig = 1;
+    if (have_eig)
+        result_row(rows, max, n, "Eigenvalues", "%.3e / %.3e / %.3e",
+                   o->eig[0], o->eig[1], o->eig[2]);
+    else
+        result_row(rows, max, n, "Eigenvalues", "%s", "—");
+
+    result_row(rows, max, n, "Convergencia", "%s",
+               o->converged ? "sí" : "no (sin Wmag en el log)");
 
     return 0;
 }
