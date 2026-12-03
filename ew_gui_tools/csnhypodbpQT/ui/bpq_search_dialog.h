@@ -27,11 +27,27 @@ public:
     QString fromText() const;
     QString toText() const;
     int     maxEvents() const;
+    QString latMinText() const;
+    QString latMaxText() const;
+    QString lonMinText() const;
+    QString lonMaxText() const;
+    QString depthMinText() const;
+    QString depthMaxText() const;
+    QString magMinText() const;
+    QString magMaxText() const;
 
 private:
     QLineEdit *m_from = nullptr;
     QLineEdit *m_to = nullptr;
     QSpinBox  *m_max = nullptr;
+    QLineEdit *m_latMin = nullptr;
+    QLineEdit *m_latMax = nullptr;
+    QLineEdit *m_lonMin = nullptr;
+    QLineEdit *m_lonMax = nullptr;
+    QLineEdit *m_depthMin = nullptr;
+    QLineEdit *m_depthMax = nullptr;
+    QLineEdit *m_magMin = nullptr;
+    QLineEdit *m_magMax = nullptr;
 };
 
 #endif /* BPQ_SEARCH_DIALOG_H */

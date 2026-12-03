@@ -105,6 +105,7 @@ int  ecq_apply_status(EcqCore *core, const char *buf);
 
 const EcqTable *ecq_table(const EcqCore *core);
 int  ecq_noreply(EcqCore *core, time_t now);
+int  ecq_should_quit(const EcqCore *core);
 
 /* Etiqueta de un modulo para los selectores, como el GTK: el nombre y, solo si
  * esta repetido, "nombre (cfgfile)" o "nombre (pid N)". */

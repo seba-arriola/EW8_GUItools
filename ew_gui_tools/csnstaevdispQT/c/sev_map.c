@@ -20,9 +20,8 @@
 #include <string.h>
 
 #include <cairo.h>
-#include <cairo-pdf.h>
-#include <cairo-svg.h>
 
+#include "ewgui/export_cairo.h"
 #include "ewgui/geo.h"
 #include "ewgui/overlay.h"
 
@@ -269,7 +268,7 @@ static const SevSnapshot g_empty;
 
 void sev_map_draw(cairo_t *cr, int width, int height,
                   const SevMap *m, const SevMapView *v,
-                  const SevSnapshot *s)
+                  const SevSnapshot *s, double dpr)
 {
     double zoom = (v && v->zoom > 0.0) ? v->zoom : ZOOM_DEFAULT;
     double pan_x = v ? v->pan_x : 0.0;
@@ -277,6 +276,8 @@ void sev_map_draw(cairo_t *cr, int width, int height,
 
     if (!cr || width <= 0 || height <= 0)
         return;
+    if (!isfinite(dpr) || dpr <= 0.0)
+        dpr = 1.0;
     if (!s)
         s = &g_empty;
 
@@ -300,12 +301,12 @@ void sev_map_draw(cairo_t *cr, int width, int height,
 
         /* 3. Rejilla lat/lon. */
         {
-            double step = ewgui_geo_grid_step(zoom);
+            double step = ewgui_geo_grid_step(zoom / dpr);
             double lon, lat;
 
             cairo_new_path(cr);
             cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.3);
-            cairo_set_line_width(cr, 1.0 / zoom);
+            cairo_set_line_width(cr, (1.0 * dpr) / zoom);
             for (lon = -180.0; lon <= 180.0; lon += step) {
                 double x;
                 ewgui_geo_project(0.0, lon, img_w, img_h, &x, NULL);
@@ -324,15 +325,15 @@ void sev_map_draw(cairo_t *cr, int width, int height,
         /* 3b. Capas .lines (debajo de estaciones y sismos). */
         if (m->ov) {
             SevMapCtx octx = { img_w, img_h };
-            ewgui_overlay_draw(cr, m->ov, overlay_map, &octx, 1.0 / zoom);
+            ewgui_overlay_draw(cr, m->ov, overlay_map, &octx, dpr / zoom);
         }
 
         /* 4. Estaciones: triangulos coloreados por elevacion. */
         {
-            double s_size = m->cfg->station_size / zoom;
+            double s_size = (m->cfg->station_size * dpr) / zoom;
             size_t i;
 
-            cairo_set_line_width(cr, 1.0 / zoom);
+            cairo_set_line_width(cr, (1.0 * dpr) / zoom);
             for (i = 0; i < s->nsta; i++) {
                 const SevStation *st = &s->sta[i];
                 double x, y, ratio, r, g, b;
@@ -383,7 +384,7 @@ void sev_map_draw(cairo_t *cr, int width, int height,
                 mag = q->mag;
                 if (mag < 0.0)
                     mag = 1.0;
-                radius = (mag * 2.0) / zoom;
+                radius = (mag * 2.0 * dpr) / zoom;
 
                 cairo_new_path(cr);
                 if (i == 0) {
@@ -391,14 +392,14 @@ void sev_map_draw(cairo_t *cr, int width, int height,
                     cairo_arc(cr, x, y, radius, 0, 2 * M_PI);
                     cairo_fill_preserve(cr);
                     cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 1.0);
-                    cairo_set_line_width(cr, 2.0 / zoom);
+                    cairo_set_line_width(cr, (2.0 * dpr) / zoom);
                     cairo_stroke(cr);
                 } else {
                     cairo_set_source_rgba(cr, 0.9, 0.2, 0.2, 0.50);
                     cairo_arc(cr, x, y, radius, 0, 2 * M_PI);
                     cairo_fill_preserve(cr);
                     cairo_set_source_rgba(cr, 0.4, 0.0, 0.0, 0.6);
-                    cairo_set_line_width(cr, 1.0 / zoom);
+                    cairo_set_line_width(cr, (1.0 * dpr) / zoom);
                     cairo_stroke(cr);
                 }
             }
@@ -406,110 +407,126 @@ void sev_map_draw(cairo_t *cr, int width, int height,
 
         cairo_restore(cr);
 
-        /* 6. Leyenda (pixeles de pantalla, fuera del transform). */
-        cairo_new_path(cr);
-        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.85);
-        cairo_rectangle(cr, 10, height - 370, 120, 360);
-        cairo_fill_preserve(cr);
-        cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
-        cairo_set_line_width(cr, 1.0);
-        cairo_stroke(cr);
-
-        cairo_new_path(cr);
-        cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL,
-                               CAIRO_FONT_WEIGHT_BOLD);
-        cairo_set_font_size(cr, 12.0);
-        cairo_move_to(cr, 20, height - 345);
-        cairo_show_text(cr, "Magnitude");
-
-        /* Escala de magnitudes M4..M8, en vertical. */
+        /* 6. Leyenda en coordenadas logicas escaladas por `dpr` para que en
+         * HiDPI (1.5x/2x) conserve el mismo tamano visual que en 1x. */
         {
-            double mag_base_x = 40;
-            double mag_base_y = height - 310;
-            int mag;
+            double log_h = (double)height / dpr;
 
-            for (mag = 4; mag <= 8; mag++) {
-                double r = mag * 2.0;
-                char lbl[8];
+            cairo_save(cr);
+            cairo_scale(cr, dpr, dpr);
+            if (log_h < 380.0) {
+                double sc = (log_h - 20.0) / 360.0;
+                if (sc < 0.35)
+                    sc = 0.35;
+                cairo_translate(cr, 10.0, log_h - 10.0);
+                cairo_scale(cr, sc, sc);
+                cairo_translate(cr, -10.0, -(log_h - 10.0));
+            }
+            cairo_new_path(cr);
+            cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.85);
+            cairo_rectangle(cr, 10, log_h - 370.0, 120, 360);
+            cairo_fill_preserve(cr);
+            cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
+            cairo_set_line_width(cr, 1.0);
+            cairo_stroke(cr);
+
+            cairo_new_path(cr);
+            cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL,
+                                   CAIRO_FONT_WEIGHT_BOLD);
+            cairo_set_font_size(cr, 12.0);
+            cairo_move_to(cr, 20, log_h - 345.0);
+            cairo_show_text(cr, "Magnitude");
+
+            /* Escala de magnitudes M4..M8, en vertical. */
+            {
+                double mag_base_x = 40;
+                double mag_base_y = log_h - 310.0;
+                int mag;
+
+                for (mag = 4; mag <= 8; mag++) {
+                    double r = mag * 2.0;
+                    char lbl[8];
+
+                    cairo_new_path(cr);
+                    cairo_set_source_rgba(cr, 0.9, 0.2, 0.2, 0.6);
+                    cairo_arc(cr, mag_base_x, mag_base_y, r, 0, 2 * M_PI);
+                    cairo_fill_preserve(cr);
+
+                    cairo_set_source_rgba(cr, 0.4, 0.0, 0.0, 0.8);
+                    cairo_set_line_width(cr, 1.0);
+                    cairo_stroke(cr);
+
+                    cairo_new_path(cr);
+                    snprintf(lbl, sizeof(lbl), "M%d", mag);
+                    cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
+                    cairo_set_font_size(cr, 12.0);
+                    cairo_move_to(cr, mag_base_x + 25, mag_base_y + 4);
+                    cairo_show_text(cr, lbl);
+
+                    mag_base_y += 35;
+                }
+            }
+
+            /* Escala de elevacion: triangulo de muestra + barra. */
+            {
+                double t_x = 25.0;
+                double t_y = log_h - 120.0;
+                double leg_s_size = m->cfg->station_size;
+                cairo_pattern_t *pat;
+                int min_val, max_val;
+                char min_el[32], max_el[32];
 
                 cairo_new_path(cr);
-                cairo_set_source_rgba(cr, 0.9, 0.2, 0.2, 0.6);
-                cairo_arc(cr, mag_base_x, mag_base_y, r, 0, 2 * M_PI);
+                cairo_set_source_rgb(cr, 0.0, 0.8, 0.0);
+                cairo_move_to(cr, t_x, t_y - leg_s_size);
+                cairo_line_to(cr, t_x - leg_s_size, t_y + leg_s_size);
+                cairo_line_to(cr, t_x + leg_s_size, t_y + leg_s_size);
+                cairo_close_path(cr);
                 cairo_fill_preserve(cr);
 
-                cairo_set_source_rgba(cr, 0.4, 0.0, 0.0, 0.8);
+                cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
                 cairo_set_line_width(cr, 1.0);
                 cairo_stroke(cr);
 
                 cairo_new_path(cr);
-                snprintf(lbl, sizeof(lbl), "M%d", mag);
                 cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
                 cairo_set_font_size(cr, 12.0);
-                cairo_move_to(cr, mag_base_x + 25, mag_base_y + 4);
-                cairo_show_text(cr, lbl);
+                cairo_move_to(cr, t_x + 12.0, t_y + 4.0);
+                cairo_show_text(cr, "Elevation (m)");
 
-                mag_base_y += 35;
+                pat = cairo_pattern_create_linear(0, log_h - 20.0, 0, log_h - 100.0);
+                cairo_pattern_add_color_stop_rgb(pat, 0.0, 0.6, 1.0, 0.6);
+                cairo_pattern_add_color_stop_rgb(pat, 1.0, 0.0, 0.3, 0.0);
+
+                cairo_new_path(cr);
+                cairo_rectangle(cr, 25, log_h - 100.0, 20, 80);
+                cairo_set_source(cr, pat);
+                cairo_fill(cr);
+                cairo_pattern_destroy(pat);
+
+                cairo_new_path(cr);
+                cairo_rectangle(cr, 25, log_h - 100.0, 20, 80);
+                cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
+                cairo_set_line_width(cr, 1.0);
+                cairo_stroke(cr);
+
+                min_val = (int)(floor(s->elev_min / 100.0) * 100);
+                if (min_val < 0 && s->elev_min >= 0.0)
+                    min_val = 0;
+                max_val = (int)(ceil(s->elev_max / 100.0) * 100);
+
+                snprintf(min_el, sizeof(min_el), "%d", min_val);
+                snprintf(max_el, sizeof(max_el), "%d", max_val);
+
+                cairo_new_path(cr);
+                cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
+                cairo_set_font_size(cr, 14.0);
+                cairo_move_to(cr, 55, log_h - 20.0);
+                cairo_show_text(cr, min_el);
+                cairo_move_to(cr, 55, log_h - 90.0);
+                cairo_show_text(cr, max_el);
             }
-        }
-
-        /* Escala de elevacion: triangulo de muestra + barra. */
-        {
-            double t_x = 25.0;
-            double t_y = height - 120.0;
-            double leg_s_size = m->cfg->station_size;
-            cairo_pattern_t *pat;
-            int min_val, max_val;
-            char min_el[32], max_el[32];
-
-            cairo_new_path(cr);
-            cairo_set_source_rgb(cr, 0.0, 0.8, 0.0);
-            cairo_move_to(cr, t_x, t_y - leg_s_size);
-            cairo_line_to(cr, t_x - leg_s_size, t_y + leg_s_size);
-            cairo_line_to(cr, t_x + leg_s_size, t_y + leg_s_size);
-            cairo_close_path(cr);
-            cairo_fill_preserve(cr);
-
-            cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
-            cairo_set_line_width(cr, 1.0);
-            cairo_stroke(cr);
-
-            cairo_new_path(cr);
-            cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
-            cairo_set_font_size(cr, 12.0);
-            cairo_move_to(cr, t_x + 12.0, t_y + 4.0);
-            cairo_show_text(cr, "Elevation (m)");
-
-            pat = cairo_pattern_create_linear(0, height - 20, 0, height - 100);
-            cairo_pattern_add_color_stop_rgb(pat, 0.0, 0.6, 1.0, 0.6);
-            cairo_pattern_add_color_stop_rgb(pat, 1.0, 0.0, 0.3, 0.0);
-
-            cairo_new_path(cr);
-            cairo_rectangle(cr, 25, height - 100, 20, 80);
-            cairo_set_source(cr, pat);
-            cairo_fill(cr);
-            cairo_pattern_destroy(pat);
-
-            cairo_new_path(cr);
-            cairo_rectangle(cr, 25, height - 100, 20, 80);
-            cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
-            cairo_set_line_width(cr, 1.0);
-            cairo_stroke(cr);
-
-            min_val = (int)(floor(s->elev_min / 100.0) * 100);
-            if (min_val < 0 && s->elev_min >= 0.0)
-                min_val = 0;
-            max_val = (int)(ceil(s->elev_max / 100.0) * 100);
-
-            snprintf(min_el, sizeof(min_el), "%d", min_val);
-            snprintf(max_el, sizeof(max_el), "%d", max_val);
-
-            cairo_new_path(cr);
-            cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
-            cairo_set_font_size(cr, 14.0);
-            cairo_move_to(cr, 55, height - 20);
-            cairo_show_text(cr, min_el);
-            cairo_move_to(cr, 55, height - 90);
-            cairo_show_text(cr, max_el);
+            cairo_restore(cr);
         }
     } else {
         /* Fallback: sin mapa, fondo claro y aviso (csnstaevdisp.c:718-729). */
@@ -520,22 +537,22 @@ void sev_map_draw(cairo_t *cr, int width, int height,
         cairo_set_source_rgb(cr, 0.5, 0.5, 0.5);
         cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL,
                                CAIRO_FONT_WEIGHT_BOLD);
-        cairo_set_font_size(cr, 14);
-        cairo_move_to(cr, width / 2 - 120, height / 2);
+        cairo_set_font_size(cr, 14.0 * dpr);
+        cairo_move_to(cr, width / 2.0 - 120.0 * dpr, height / 2.0);
         cairo_show_text(cr, "Missing map file (Equirectangular)");
     }
 
     /* 7. Marco perimetral. */
     cairo_new_path(cr);
     cairo_set_source_rgb(cr, 0.3, 0.3, 0.3);
-    cairo_set_line_width(cr, 3.0);
+    cairo_set_line_width(cr, 3.0 * dpr);
     cairo_rectangle(cr, 0, 0, width, height);
     cairo_stroke(cr);
 }
 
 void sev_map_paint_bgra(const SevMap *m, const SevMapView *v,
                         const SevSnapshot *s, unsigned char *bgra,
-                        int w, int h, int stride)
+                        int w, int h, int stride, double dpr)
 {
     cairo_surface_t *surf;
     cairo_t *cr;
@@ -551,53 +568,36 @@ void sev_map_paint_bgra(const SevMap *m, const SevMapView *v,
     }
     cr = cairo_create(surf);
     if (cairo_status(cr) == CAIRO_STATUS_SUCCESS)
-        sev_map_draw(cr, w, h, m, v, s);
+        sev_map_draw(cr, w, h, m, v, s, dpr);
     cairo_destroy(cr);
     cairo_surface_flush(surf);
     cairo_surface_destroy(surf);
 }
 
-int sev_map_export(const SevMap *m, const SevMapView *v, const SevSnapshot *s,
-                   const char *path, SevFmt fmt, int w, int h)
-{
-    cairo_surface_t *surf = NULL;
-    cairo_t *cr;
-    int rc = 0;
+typedef struct {
+    const SevMap *m;
+    const SevMapView *v;
+    const SevSnapshot *s;
+    double dpr;
+} SevExportCtx;
 
-    if (!path || *path == '\0' || w <= 0 || h <= 0)
-        return -1;
+static void sev_export_draw_cb(cairo_t *cr, int w, int h, void *ud)
+{
+    const SevExportCtx *ctx = (const SevExportCtx *)ud;
+    sev_map_draw(cr, w, h, ctx->m, ctx->v, ctx->s, ctx->dpr);
+}
+
+int sev_map_export(const SevMap *m, const SevMapView *v, const SevSnapshot *s,
+                   const char *path, SevFmt fmt, int w, int h, double dpr)
+{
+    SevExportCtx ctx = { m, v, s, dpr };
+    EwExportCairoFormat cfmt = EW_EXPORT_CAIRO_PNG;
 
     if (fmt == SEV_FMT_SVG)
-        surf = cairo_svg_surface_create(path, w, h);
+        cfmt = EW_EXPORT_CAIRO_SVG;
     else if (fmt == SEV_FMT_PDF)
-        surf = cairo_pdf_surface_create(path, w, h);
-    else
-        surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+        cfmt = EW_EXPORT_CAIRO_PDF;
 
-    if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
-        cairo_surface_destroy(surf);
-        return -1;
-    }
-
-    cr = cairo_create(surf);
-    if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
-        cairo_destroy(cr);
-        cairo_surface_destroy(surf);
-        return -1;
-    }
-    sev_map_draw(cr, w, h, m, v, s);
-    if (fmt != SEV_FMT_PNG)
-        cairo_show_page(cr);
-    cairo_destroy(cr);
-
-    if (fmt == SEV_FMT_PNG) {
-        if (cairo_surface_write_to_png(surf, path) != CAIRO_STATUS_SUCCESS)
-            rc = -1;
-    } else {
-        cairo_surface_finish(surf);
-        if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS)
-            rc = -1;
-    }
-    cairo_surface_destroy(surf);
-    return rc;
+    return ewgui_export_cairo_render(sev_export_draw_cb, &ctx, path, cfmt,
+                                     w, h, 1.0);
 }

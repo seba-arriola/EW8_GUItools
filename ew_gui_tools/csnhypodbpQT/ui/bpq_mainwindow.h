@@ -24,7 +24,6 @@
 
 #include "bpq_capi.h"
 #include "bpq_pin.h"
-#include "csnhypodbp_magsta.h"
 
 class BpqEventsModel;
 class BpqOriginsModel;
@@ -32,7 +31,6 @@ class BpqStationsModel;
 class BpqWaveWorker;
 class BpqLocateWorker;
 class QThread;
-class QComboBox;
 class QCheckBox;
 class QPushButton;
 class QTimer;
@@ -121,7 +119,11 @@ private:
      * y la bloquea hasta clearSearch. Devuelve las filas mostradas (>=0) o -1
      * con `err` (y la vista vuelve a vivo+historial). */
     int  applySearch(double t0, double t1, int maxEvents, QString *err);
+    int  applySearchEx(const BpqSearchParams &params, QString *err);
     void clearSearch();                      /* vuelve a vivo + historial */
+    void updateSearchBanner(int count);
+    void openOverlayLayers();
+    void pickColour(const QString &title, int isS, int origin);
     void emitManualPick(int row, double t);  /* clic en la traza -> overlay local */
     void refreshAfterManual();               /* tabla + trazas + persistencia */
     void updatePickCursor();                 /* circulo de la fase bajo el cursor */
@@ -248,6 +250,7 @@ private:
     int              m_filterIdx = -1;   /* preset activo (-1 = Raw) */
     bool             m_phaseZero = true; /* FilterPhase del .d (editable en Filters…) */
     bool             m_staltaOn = false;
+    QAction         *m_staltaAction = nullptr;
     QVector<BpqStaLta *> m_stalta;       /* alineado con m_traces */
 
     /* Panel de picking: filas de la tabla, filas con traza y sus trazas. */
@@ -291,7 +294,9 @@ private:
     QTimer           *m_locTick = nullptr;
     QPushButton      *m_locBtn = nullptr;
     QPushButton      *m_locCancel = nullptr;
-    QComboBox        *m_locCombo = nullptr;
+    QLineEdit        *m_locBox = nullptr;
+    QPushButton      *m_locPickBtn = nullptr;
+    QString           m_activeLoc;
     QCheckBox        *m_chkA = nullptr;
     QCheckBox        *m_chkM = nullptr;
     QCheckBox        *m_chkT = nullptr;
@@ -322,6 +327,8 @@ private:
     QSplitter       *m_splitH = nullptr;    /* izquierda | columna de mapas */
     QSplitter       *m_splitV = nullptr;    /* planta | perfil */
     QSplitter       *m_splitEvents = nullptr;
+    QWidget         *m_searchBanner = nullptr;
+    QLabel          *m_searchLabel = nullptr;
     QSplitter       *m_splitPicking = nullptr;  /* tabla estaciones | trazas */
     QSplitter       *m_splitMag = nullptr;      /* tabla magnitudes | traza */
     QTableView      *m_eventsView = nullptr;
@@ -369,6 +376,7 @@ private:
     QCheckBox                *m_magChkT = nullptr;
     QLabel                   *m_magBar = nullptr;
     QPushButton              *m_magCalc = nullptr;
+    QPushButton              *m_magCalcAll = nullptr;
     /* --- panel Mww (fase 6.3) --- */
     BpqMww                   *m_mww = nullptr;
     BpqMwwPanel              *m_mwwPanel = nullptr;

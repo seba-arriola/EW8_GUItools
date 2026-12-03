@@ -14,22 +14,20 @@ if [ ! -x "$BIN" ]; then
     exit 1
 fi
 
-if ldd "$BIN" 2>/dev/null | grep -qi 'libgtk'; then
-    bad "el binario enlaza libgtk"
+FORBIDDEN='libgtk-4|libgtk-3|libgdk-|libadwaita|libgobject|libgio'
+deps=$(ldd "$BIN" 2>/dev/null | awk '{print $1}')
+hit=$(printf '%s\n' "$deps" | grep -E "$FORBIDDEN" || true)
+if [ -n "$hit" ]; then
+    bad "el binario enlaza GTK/GDK/Adwaita/GObject: $(printf '%s ' $hit)"
 else
-    ok "sin libgtk"
+    ok "sin GTK/GDK/Adwaita/GObject/GIO"
 fi
-if ldd "$BIN" 2>/dev/null | grep -qi 'libadwaita'; then
-    bad "el binario enlaza libadwaita"
-else
-    ok "sin libadwaita"
-fi
-if ldd "$BIN" 2>/dev/null | grep -qi 'libQt6Widgets'; then
+if printf '%s\n' "$deps" | grep -q 'libQt6Widgets'; then
     ok "enlaza Qt6Widgets"
 else
     bad "no enlaza Qt6Widgets"
 fi
-if ldd "$BIN" 2>/dev/null | grep -qi 'libcairo'; then
+if printf '%s\n' "$deps" | grep -q 'libcairo'; then
     ok "enlaza cairo (la capa C dibuja)"
 else
     bad "no enlaza cairo"

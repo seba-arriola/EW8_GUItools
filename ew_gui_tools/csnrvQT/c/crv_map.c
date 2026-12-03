@@ -15,9 +15,8 @@
 #include <string.h>
 
 #include <cairo.h>
-#include <cairo-pdf.h>
-#include <cairo-svg.h>
 
+#include "ewgui/export_cairo.h"
 #include "ewgui/geo.h"
 #include "ewgui/overlay.h"
 
@@ -272,10 +271,13 @@ void crv_map_project(const CrvMap *m, const CrvMapView *v, const CrvSnapshot *s,
 /* --- Dibujo -------------------------------------------------------------- */
 
 void crv_map_draw(cairo_t *cr, int width, int height,
-                  const CrvMap *m, const CrvMapView *v, const CrvSnapshot *s)
+                  const CrvMap *m, const CrvMapView *v, const CrvSnapshot *s,
+                  double dpr)
 {
     if (!cr || width <= 0 || height <= 0)
         return;
+    if (!isfinite(dpr) || dpr <= 0.0)
+        dpr = 1.0;
 
     if (m && m->bg_surface) {
         double img_w = (double)m->bg_w;
@@ -298,9 +300,9 @@ void crv_map_draw(cairo_t *cr, int width, int height,
         cairo_set_source_surface(cr, m->bg_surface, 0, 0);
         cairo_paint(cr);
 
-        step = ewgui_geo_grid_step(zoom);
+        step = ewgui_geo_grid_step(zoom / dpr);
         cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.4);
-        cairo_set_line_width(cr, 1.0 / zoom);
+        cairo_set_line_width(cr, (1.0 * dpr) / zoom);
         for (lon = -180.0; lon <= 180.0; lon += step) {
             double x;
             ewgui_geo_project(0.0, lon, img_w, img_h, &x, NULL);
@@ -316,7 +318,7 @@ void crv_map_draw(cairo_t *cr, int width, int height,
         cairo_stroke(cr);
 
         cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.85);
-        cairo_set_font_size(cr, 12.0 / zoom);
+        cairo_set_font_size(cr, (12.0 * dpr) / zoom);
 
         {
             double world_top_y = epi_y - (height / 2.0 + v->pan_y) / zoom;
@@ -329,14 +331,16 @@ void crv_map_draw(cairo_t *cr, int width, int height,
             for (lon = -180.0; lon <= 180.0; lon += step) {
                 double x;
                 ewgui_geo_project(0.0, lon, img_w, img_h, &x, NULL);
-                cairo_move_to(cr, x + 4.0 / zoom, world_top_y + 14.0 / zoom);
+                cairo_move_to(cr, x + (4.0 * dpr) / zoom,
+                              world_top_y + (14.0 * dpr) / zoom);
                 snprintf(lbl, sizeof(lbl), "%.0f\xC2\xB0", lon);
                 cairo_show_text(cr, lbl);
             }
             for (lat = -90.0; lat <= 90.0; lat += step) {
                 double y;
                 ewgui_geo_project(lat, 0.0, img_w, img_h, NULL, &y);
-                cairo_move_to(cr, world_left_x + 4.0 / zoom, y - 4.0 / zoom);
+                cairo_move_to(cr, world_left_x + (4.0 * dpr) / zoom,
+                              y - (4.0 * dpr) / zoom);
                 snprintf(lbl, sizeof(lbl), "%.0f\xC2\xB0", lat);
                 cairo_show_text(cr, lbl);
             }
@@ -347,7 +351,7 @@ void crv_map_draw(cairo_t *cr, int width, int height,
             CsMapCtx octx = { img_w, img_h, zoom, epi_x, epi_y,
                               width / 2.0 + v->pan_x,
                               height / 2.0 + v->pan_y };
-            ewgui_overlay_draw(cr, m->ov, overlay_map, &octx, 1.0);
+            ewgui_overlay_draw(cr, m->ov, overlay_map, &octx, dpr);
         }
     } else {
         cairo_set_source_rgb(cr, 0.85, 0.92, 0.98);
@@ -356,8 +360,8 @@ void crv_map_draw(cairo_t *cr, int width, int height,
         cairo_set_source_rgb(cr, 0.5, 0.5, 0.5);
         cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL,
                                CAIRO_FONT_WEIGHT_BOLD);
-        cairo_set_font_size(cr, 14);
-        cairo_move_to(cr, width / 2.0 - 120.0, height / 2.0);
+        cairo_set_font_size(cr, 14.0 * dpr);
+        cairo_move_to(cr, width / 2.0 - 120.0 * dpr, height / 2.0);
         cairo_show_text(cr, "Falta imagen de mapa");
     }
 
@@ -367,23 +371,23 @@ void crv_map_draw(cairo_t *cr, int width, int height,
 
         cairo_new_path(cr);
         cairo_set_source_rgb(cr, 1.0, 0.0, 0.0);
-        cairo_arc(cr, ex, ey, 6.0, 0.0, 2.0 * M_PI);
+        cairo_arc(cr, ex, ey, 6.0 * dpr, 0.0, 2.0 * M_PI);
         cairo_fill_preserve(cr);
         cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
-        cairo_set_line_width(cr, 2.0);
+        cairo_set_line_width(cr, 2.0 * dpr);
         cairo_stroke(cr);
     }
 
     cairo_new_path(cr);
     cairo_set_source_rgb(cr, 0.3, 0.3, 0.3);
-    cairo_set_line_width(cr, 3.0);
+    cairo_set_line_width(cr, 3.0 * dpr);
     cairo_rectangle(cr, 0, 0, width, height);
     cairo_stroke(cr);
 }
 
 void crv_map_paint_bgra(const CrvMap *m, const CrvMapView *v,
                         const CrvSnapshot *s, unsigned char *bgra,
-                        int w, int h, int stride)
+                        int w, int h, int stride, double dpr)
 {
     cairo_surface_t *surf;
     cairo_t *cr;
@@ -399,53 +403,36 @@ void crv_map_paint_bgra(const CrvMap *m, const CrvMapView *v,
     }
     cr = cairo_create(surf);
     if (cairo_status(cr) == CAIRO_STATUS_SUCCESS)
-        crv_map_draw(cr, w, h, m, v, s);
+        crv_map_draw(cr, w, h, m, v, s, dpr);
     cairo_destroy(cr);
     cairo_surface_flush(surf);
     cairo_surface_destroy(surf);
 }
 
-int crv_map_export(const CrvMap *m, const CrvMapView *v, const CrvSnapshot *s,
-                   const char *path, CrvFmt fmt, int w, int h)
-{
-    cairo_surface_t *surf = NULL;
-    cairo_t *cr;
-    int rc = 0;
+typedef struct {
+    const CrvMap *m;
+    const CrvMapView *v;
+    const CrvSnapshot *s;
+    double dpr;
+} CrvExportCtx;
 
-    if (!path || *path == '\0' || w <= 0 || h <= 0)
-        return -1;
+static void crv_export_draw_cb(cairo_t *cr, int w, int h, void *ud)
+{
+    const CrvExportCtx *ctx = (const CrvExportCtx *)ud;
+    crv_map_draw(cr, w, h, ctx->m, ctx->v, ctx->s, ctx->dpr);
+}
+
+int crv_map_export(const CrvMap *m, const CrvMapView *v, const CrvSnapshot *s,
+                   const char *path, CrvFmt fmt, int w, int h, double dpr)
+{
+    CrvExportCtx ctx = { m, v, s, dpr };
+    EwExportCairoFormat cfmt = EW_EXPORT_CAIRO_PNG;
 
     if (fmt == CRV_FMT_SVG)
-        surf = cairo_svg_surface_create(path, w, h);
+        cfmt = EW_EXPORT_CAIRO_SVG;
     else if (fmt == CRV_FMT_PDF)
-        surf = cairo_pdf_surface_create(path, w, h);
-    else
-        surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+        cfmt = EW_EXPORT_CAIRO_PDF;
 
-    if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
-        cairo_surface_destroy(surf);
-        return -1;
-    }
-
-    cr = cairo_create(surf);
-    if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
-        cairo_destroy(cr);
-        cairo_surface_destroy(surf);
-        return -1;
-    }
-    crv_map_draw(cr, w, h, m, v, s);
-    if (fmt != CRV_FMT_PNG)
-        cairo_show_page(cr);
-    cairo_destroy(cr);
-
-    if (fmt == CRV_FMT_PNG) {
-        if (cairo_surface_write_to_png(surf, path) != CAIRO_STATUS_SUCCESS)
-            rc = -1;
-    } else {
-        cairo_surface_finish(surf);
-        if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS)
-            rc = -1;
-    }
-    cairo_surface_destroy(surf);
-    return rc;
+    return ewgui_export_cairo_render(crv_export_draw_cb, &ctx, path, cfmt,
+                                     w, h, 1.0);
 }

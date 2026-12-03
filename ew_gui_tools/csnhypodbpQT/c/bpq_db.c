@@ -284,9 +284,8 @@ int bpq_db_load_recent(BpqDb *db, const BpqConfig *cfg, BpqEvents *store,
     return added;
 }
 
-int bpq_db_search(BpqDb *db, const BpqConfig *cfg, BpqEvents *store,
-                  double t_min, double t_max, int limit,
-                  char *err, size_t errn)
+int bpq_db_search_ex(BpqDb *db, const BpqConfig *cfg, BpqEvents *store,
+                     const BpqSearchParams *p, char *err, size_t errn)
 {
     EwGuiSearchFilter f;
     EwGuiMapEvent *ev = NULL;
@@ -295,24 +294,32 @@ int bpq_db_search(BpqDb *db, const BpqConfig *cfg, BpqEvents *store,
     int n = 0, i, added = 0;
 
     if (err && errn) err[0] = '\0';
+    if (!p) {
+        if (err) snprintf(err, errn, "parametros nulos");
+        return 0;
+    }
     if (!db || !db->db) {
         if (err) snprintf(err, errn, "sin conexion a la base");
         return 0;
     }
-    if (!(t_min > 0.0) || !(t_max > t_min)) {
+    if (!(p->t_min > 0.0) || !(p->t_max > p->t_min)) {
         if (err) snprintf(err, errn, "rango de tiempo invalido");
         return 0;
     }
 
     memset(&f, 0, sizeof(f));
-    ewgui_epoch_to_iso(t_min, iso_min, sizeof(iso_min));
-    ewgui_epoch_to_iso(t_max, iso_max, sizeof(iso_max));
+    ewgui_epoch_to_iso(p->t_min, iso_min, sizeof(iso_min));
+    ewgui_epoch_to_iso(p->t_max, iso_max, sizeof(iso_max));
     f.time_min = iso_min;
     f.time_max = iso_max;
-    f.limit = (limit > 0) ? limit
-                          : ((cfg && cfg->search_max_events > 0)
-                                 ? cfg->search_max_events
-                                 : 200);
+    f.have_lat = p->have_lat;     f.lat_min = p->lat_min;     f.lat_max = p->lat_max;
+    f.have_lon = p->have_lon;     f.lon_min = p->lon_min;     f.lon_max = p->lon_max;
+    f.have_depth = p->have_depth; f.depth_min = p->depth_min; f.depth_max = p->depth_max;
+    f.have_mag = p->have_mag;     f.mag_min = p->mag_min;     f.mag_max = p->mag_max;
+    f.limit = (p->limit > 0) ? p->limit
+                             : ((cfg && cfg->search_max_events > 0)
+                                    ? cfg->search_max_events
+                                    : 200);
 
     if (ewguidb_search_events(db->db, &f, &ev, &n) < 0) {
         if (err) snprintf(err, errn, "busqueda: %s", ewguidb_last_error(db->db));
@@ -343,6 +350,19 @@ int bpq_db_search(BpqDb *db, const BpqConfig *cfg, BpqEvents *store,
     free(ids);
     ewguidb_rows_free(ev);
     return added;
+}
+
+int bpq_db_search(BpqDb *db, const BpqConfig *cfg, BpqEvents *store,
+                  double t_min, double t_max, int limit,
+                  char *err, size_t errn)
+{
+    BpqSearchParams p;
+
+    memset(&p, 0, sizeof(p));
+    p.t_min = t_min;
+    p.t_max = t_max;
+    p.limit = limit;
+    return bpq_db_search_ex(db, cfg, store, &p, err, errn);
 }
 
 /* Magnitudes por estacion de un origen concreto. Prefiere la magnitud manual

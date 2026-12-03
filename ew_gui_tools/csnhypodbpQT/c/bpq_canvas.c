@@ -19,9 +19,8 @@
 #include <string.h>
 
 #include <cairo.h>
-#include <cairo-pdf.h>
-#include <cairo-svg.h>
 
+#include "ewgui/export_cairo.h"
 #include "bpq_internal.h"
 
 /* Color del marcador por escena: se usa en el test de pixeles (AC13). */
@@ -182,57 +181,30 @@ int bpq_scene_paint(BpqScene s, const void *ctx, unsigned char *bgra,
     return 0;
 }
 
-/*
- * Exporta la escena a PNG/SVG/PDF. Reemplaza a ewgui_export_render, que no se
- * puede compilar sin GTK (ewgui/export.h -> view.h -> <gtk/gtk.h>).
- */
+typedef struct {
+    BpqScene s;
+    const void *ctx;
+} BpqExportCtx;
+
+static void bpq_export_draw_cb(cairo_t *cr, int w, int h, void *ud)
+{
+    const BpqExportCtx *ec = (const BpqExportCtx *)ud;
+    scene_draw(ec->s, cr, w, h, ec->ctx);
+}
+
 int bpq_scene_export(BpqScene s, const void *ctx, const char *path, BpqFmt fmt,
                      int w, int h, double scale)
 {
-    cairo_surface_t *surf = NULL;
-    cairo_t *cr;
-    cairo_status_t st;
-
-    if (!path || !path[0] || w <= 0 || h <= 0) return -1;
-    if (scale <= 0.0) scale = 1.0;
+    BpqExportCtx ec = { s, ctx };
+    EwExportCairoFormat cfmt = EW_EXPORT_CAIRO_UNKNOWN;
 
     switch (fmt) {
-    case BPQ_FMT_SVG:
-        surf = cairo_svg_surface_create(path, w * scale, h * scale);
-        break;
-    case BPQ_FMT_PDF:
-        surf = cairo_pdf_surface_create(path, w * scale, h * scale);
-        break;
-    case BPQ_FMT_PNG:
-        surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
-        break;
-    default:
-        return -1;
-    }
-    if (!surf) return -1;
-    if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
-        cairo_surface_destroy(surf);
-        return -1;
+    case BPQ_FMT_SVG: cfmt = EW_EXPORT_CAIRO_SVG; break;
+    case BPQ_FMT_PDF: cfmt = EW_EXPORT_CAIRO_PDF; break;
+    case BPQ_FMT_PNG: cfmt = EW_EXPORT_CAIRO_PNG; break;
+    default: return -1;
     }
 
-    cr = cairo_create(surf);
-    if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
-        cairo_destroy(cr);
-        cairo_surface_destroy(surf);
-        return -1;
-    }
-    cairo_scale(cr, scale, scale);
-    scene_draw(s, cr, w, h, ctx);
-    cairo_show_page(cr);
-    cairo_destroy(cr);
-
-    if (fmt == BPQ_FMT_PNG) {
-        st = cairo_surface_write_to_png(surf, path);
-        cairo_surface_destroy(surf);
-        return (st == CAIRO_STATUS_SUCCESS) ? 0 : -1;
-    }
-    cairo_surface_finish(surf);
-    st = cairo_surface_status(surf);
-    cairo_surface_destroy(surf);
-    return (st == CAIRO_STATUS_SUCCESS) ? 0 : -1;
+    return ewgui_export_cairo_render(bpq_export_draw_cb, &ec, path, cfmt,
+                                     w, h, scale);
 }

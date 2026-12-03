@@ -55,8 +55,8 @@ else
 fi
 
 # --- --shot -----------------------------------------------------------------
-QT_QPA_PLATFORM=offscreen CSNRVQT_MODE=--shot CSNRVQT_SHOT="$TMP/shot.png" \
-    "$BIN" "$TMP/ui.d" >"$TMP/shot.out" 2>"$TMP/shot.err"
+(cd "$PARAMS" && QT_QPA_PLATFORM=offscreen CSNRVQT_MODE=--shot CSNRVQT_SHOT="$TMP/shot.png" \
+    "$BIN" "$TMP/ui.d" >"$TMP/shot.out" 2>"$TMP/shot.err")
 RC=$?
 [ "$RC" -eq 0 ] && ok "--shot rc=0" || bad "--shot rc=$RC"
 if [ -s "$TMP/shot.png" ]; then

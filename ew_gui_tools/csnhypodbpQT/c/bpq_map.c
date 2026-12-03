@@ -23,6 +23,7 @@
 #include "csnhypodbp_mapview.h"
 
 struct BpqMap {
+    const BpqConfig   *cfg;
     EwOverlay         *ov;
     CsnhypodbpProfiles prof;    /* copia: rectas de los perfiles en planta */
 };
@@ -108,32 +109,38 @@ static void screen_to_geo(double sx, double sy, int cw, int ch, double zoom,
 
 /* --- ciclo de vida -------------------------------------------------------- */
 
+static EwOverlay *load_overlays(const BpqConfig *cfg)
+{
+    EwOverlay *ov;
+    int i;
+
+    if (!cfg || cfg->n_overlay_files <= 0) return NULL;
+    ov = ewgui_overlay_new();
+    if (!ov) return NULL;
+    for (i = 0; i < cfg->n_overlay_files; i++)
+        (void)ewgui_overlay_append(ov, cfg->overlay_files[i]);
+    for (i = 0; i < cfg->n_overlay_colors; i++) {
+        double rgb[3];
+        if (csnhypodbp_view_parse_color(cfg->overlay_color_hex[i], rgb))
+            (void)ewgui_overlay_set_color(ov, cfg->overlay_color_layer[i], rgb);
+    }
+    if (cfg->overlay_width > 0.0)
+        ewgui_overlay_set_global_width(ov, cfg->overlay_width);
+    for (i = 0; i < cfg->n_overlay_hides; i++)
+        (void)ewgui_overlay_set_visible(ov, cfg->overlay_hide_layer[i], 0);
+    return ov;
+}
+
 BpqMap *bpq_map_new(const BpqConfig *cfg)
 {
     BpqMap *m;
-    int i;
 
     if (!cfg) return NULL;
     m = (BpqMap *)calloc(1, sizeof(*m));
     if (!m) return NULL;
+    m->cfg = cfg;
     m->prof = cfg->profiles;   /* copia (hasta 64 perfiles) */
-
-    if (cfg->n_overlay_files > 0) {
-        m->ov = ewgui_overlay_new();
-        if (m->ov) {
-            for (i = 0; i < cfg->n_overlay_files; i++)
-                (void)ewgui_overlay_append(m->ov, cfg->overlay_files[i]);
-            for (i = 0; i < cfg->n_overlay_colors; i++) {
-                double rgb[3];
-                if (csnhypodbp_view_parse_color(cfg->overlay_color_hex[i], rgb))
-                    (void)ewgui_overlay_set_color(m->ov, cfg->overlay_color_layer[i], rgb);
-            }
-            if (cfg->overlay_width > 0.0)
-                ewgui_overlay_set_global_width(m->ov, cfg->overlay_width);
-            for (i = 0; i < cfg->n_overlay_hides; i++)
-                (void)ewgui_overlay_set_visible(m->ov, cfg->overlay_hide_layer[i], 0);
-        }
-    }
+    m->ov = load_overlays(cfg);
     return m;
 }
 
@@ -147,6 +154,44 @@ void bpq_map_free(BpqMap *m)
 int bpq_map_nlayers(const BpqMap *m)
 {
     return (m && m->ov) ? (int)m->ov->nlayers : 0;
+}
+
+int bpq_map_layer_info(const BpqMap *m, int i, BpqLayerInfo *out)
+{
+    const EwOverlayLayer *L;
+    size_t k, npt = 0;
+
+    if (!m || !m->ov || !out || i < 0 || i >= (int)m->ov->nlayers)
+        return -1;
+    L = &m->ov->layers[i];
+    memset(out, 0, sizeof(*out));
+    snprintf(out->name, sizeof(out->name), "%s", L->name);
+    out->visible = L->visible;
+    out->rgb = ((unsigned)(L->color[0] * 255.0 + 0.5) << 16) |
+               ((unsigned)(L->color[1] * 255.0 + 0.5) << 8) |
+               (unsigned)(L->color[2] * 255.0 + 0.5);
+    for (k = 0; k < L->nlines; k++)
+        npt += L->lines[k].npts;
+    out->polylines = (int)L->nlines;
+    out->vertices = (int)npt;
+    return 0;
+}
+
+int bpq_map_set_visible(BpqMap *m, int i, int visible)
+{
+    const EwOverlayLayer *L;
+
+    if (!m || !m->ov || i < 0 || i >= (int)m->ov->nlayers)
+        return -1;
+    L = &m->ov->layers[i];
+    return ewgui_overlay_set_visible(m->ov, L->name, visible) > 0 ? 0 : -1;
+}
+
+void bpq_map_reload(BpqMap *m)
+{
+    if (!m) return;
+    if (m->ov) ewgui_overlay_free(m->ov);
+    m->ov = load_overlays(m->cfg);
 }
 
 /* Auto-encuadre: bbox de los puntos (con suelo MapMinSpanDeg) y MapZoom del .d,

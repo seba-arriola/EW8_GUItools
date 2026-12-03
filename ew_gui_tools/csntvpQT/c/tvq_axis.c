@@ -34,11 +34,17 @@ int tvq_paint_axis(TvqCore *c, unsigned char *bgra, int pw, int ph, int stride,
     cairo_scale(cr, scale, scale);
 
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+    if (c->dark_mode)
+        cairo_set_source_rgb(cr, 0.17, 0.17, 0.17);
+    else
+        cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
-    cairo_set_source_rgb(cr, 0.7, 0.7, 0.7);
+    if (c->dark_mode)
+        cairo_set_source_rgb(cr, 0.35, 0.35, 0.35);
+    else
+        cairo_set_source_rgb(cr, 0.7, 0.7, 0.7);
     cairo_set_line_width(cr, 2.0);
     cairo_move_to(cr, 0, 0);
     cairo_line_to(cr, w, 0);
@@ -57,12 +63,22 @@ int tvq_paint_axis(TvqCore *c, unsigned char *bgra, int pw, int ph, int stride,
         gmtime_r(&tr, &tmv);
         strftime(sr, sizeof sr, "%H:%M:%S UTC", &tmv);
 
-        cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
-        cairo_set_font_size(cr, 13);
+        if (c->dark_mode)
+            cairo_set_source_rgb(cr, 0.90, 0.90, 0.90);
+        else
+            cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
         cairo_select_font_face(cr, "Monospace", CAIRO_FONT_SLANT_NORMAL,
                                CAIRO_FONT_WEIGHT_BOLD);
-        cairo_move_to(cr, 10, h - 10);
-        cairo_show_text(cr, "UTC TIME");
+        if (c->stale) {
+            cairo_set_font_size(cr, 10);
+            cairo_move_to(cr, 10, h - 5);
+            cairo_show_text(cr, "UTC TIME");
+        } else {
+            cairo_set_font_size(cr, 13);
+            cairo_move_to(cr, 10, h - 10);
+            cairo_show_text(cr, "UTC TIME");
+        }
+        cairo_set_font_size(cr, 13);
         cairo_move_to(cr, TVQ_PANEL_WIDTH + 10, h - 10);
         cairo_show_text(cr, sl);
         cairo_move_to(cr, TVQ_PANEL_WIDTH + (w - TVQ_PANEL_WIDTH) / 2 - 30,
@@ -73,8 +89,14 @@ int tvq_paint_axis(TvqCore *c, unsigned char *bgra, int pw, int ph, int stride,
     }
 
     if (c->stale) {
-        cairo_set_source_rgb(cr, 1.0, 0.0, 0.0);
-        cairo_move_to(cr, 10, 14);
+        if (c->dark_mode)
+            cairo_set_source_rgb(cr, 1.0, 0.45, 0.45);
+        else
+            cairo_set_source_rgb(cr, 1.0, 0.0, 0.0);
+        cairo_select_font_face(cr, "Monospace", CAIRO_FONT_SLANT_NORMAL,
+                               CAIRO_FONT_WEIGHT_BOLD);
+        cairo_set_font_size(cr, 10);
+        cairo_move_to(cr, 10, 12);
         cairo_show_text(cr, "STALE DATA");
     }
 

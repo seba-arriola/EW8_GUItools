@@ -23,23 +23,23 @@
 #include <QCoreApplication>
 #include <QDialog>
 #include <QDialogButtonBox>
-#include <QFileDialog>
 #include <QImage>
-#include <QImageReader>
 #include <QLabel>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QSpinBox>
+#include <QThread>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
+#include "ewguiqt/export_dialog.h"
+#include "ewguiqt/overlay_dialog.h"
 #include "ewguiqt/theme.h"
 
 #include "sev_canvas_widget.h"
-#include "sev_overlay_dialog.h"
 
 SevMainWindow::SevMainWindow(SevConfig *cfg, SevCore *core, QWidget *parent)
     : QMainWindow(parent), m_cfg(cfg), m_core(core)
@@ -81,6 +81,12 @@ SevMainWindow::SevMainWindow(SevConfig *cfg, SevCore *core, QWidget *parent)
 
 SevMainWindow::~SevMainWindow()
 {
+    if (m_dataTimer)
+        m_dataTimer->stop();
+    if (m_refreshThread) {
+        m_refreshThread->wait();
+        m_refreshThread = nullptr;
+    }
     /* core y cfg los libera main.cxx despues de app.exec(). El canvas puede
      * recibir un paint durante la destruccion: se le quita el mapa antes de
      * liberarlo (con NULL pinta el lienzo gris). */
@@ -130,8 +136,8 @@ void SevMainWindow::buildUi()
     connect(m_canvas, &SevCanvasWidget::zoomed, this,
             [this](double factor, double x, double y) {
         const qreal d = m_canvas->devicePixelRatioF();
-        sev_map_zoom_at(&m_view, int(m_canvas->width() * d),
-                        int(m_canvas->height() * d), x * d, y * d, factor);
+        sev_map_zoom_at(&m_view, qRound(m_canvas->width() * d),
+                        qRound(m_canvas->height() * d), x * d, y * d, factor);
         m_canvas->requestRepaint();
     });
     connect(m_canvas, &SevCanvasWidget::dragged, this,
@@ -149,12 +155,6 @@ void SevMainWindow::loadMapImage()
 {
     if (!m_cfg || !m_cfg->map_image[0])
         return;
-
-    /* Qt6 limita por defecto la decodificacion a 128 MB y el mapa 2:1 de
-     * 10800x5400 ocupa 233 MB en ARGB32: sin esto `QImage` lo RECHAZA
-     * ("exceeds the current allocation limit") y el visor queda sin fondo.
-     * El limite es global del proceso; 1 GB deja margen a mapas mayores. */
-    QImageReader::setAllocationLimit(1024);
 
     QImage img(QString::fromUtf8(m_cfg->map_image));
     if (img.isNull()) {
@@ -178,6 +178,19 @@ void SevMainWindow::loadMapImage()
 
 void SevMainWindow::setSnapshot(const SevSnapshot &s)
 {
+    if (m_hasSnap &&
+        s.nsta == m_snap.nsta &&
+        s.nev == m_snap.nev &&
+        s.db_ok == m_snap.db_ok &&
+        s.elev_min == m_snap.elev_min &&
+        s.elev_max == m_snap.elev_max &&
+        (s.nsta == 0 ||
+         std::memcmp(s.sta, m_snap.sta, s.nsta * sizeof(s.sta[0])) == 0) &&
+        (s.nev == 0 ||
+         std::memcmp(s.ev, m_snap.ev, s.nev * sizeof(s.ev[0])) == 0)) {
+        return;
+    }
+    m_hasSnap = true;
     m_snap = s;
     if (m_canvas) {
         m_canvas->setSnapshot(&m_snap);
@@ -187,14 +200,28 @@ void SevMainWindow::setSnapshot(const SevSnapshot &s)
 
 void SevMainWindow::onTickData()
 {
-    if (!m_core)
+    if (!m_core || m_refreshBusy)
         return;
 
-    sev_core_refresh(m_core);
-    SevSnapshot s;
-    sev_core_snapshot(m_core, &s);
-    /* OJO: NO tocar m_view. csnstaevdisp conserva zoom/pan entre recargas. */
-    setSnapshot(s);
+    m_refreshBusy = true;
+    SevCore *core = m_core;
+    QThread *th = QThread::create([core]() {
+        sev_core_refresh(core);
+    });
+    m_refreshThread = th;
+    connect(th, &QThread::finished, this, [this, th]() {
+        m_refreshBusy = false;
+        if (m_refreshThread == th)
+            m_refreshThread = nullptr;
+        th->deleteLater();
+        if (m_core) {
+            SevSnapshot s;
+            sev_core_snapshot(m_core, &s);
+            /* OJO: NO tocar m_view. csnstaevdisp conserva zoom/pan entre recargas. */
+            setSnapshot(s);
+        }
+    });
+    th->start();
 }
 
 void SevMainWindow::onTickBackground()
@@ -210,35 +237,78 @@ void SevMainWindow::onExport()
     if (!m_map || !m_canvas)
         return;
 
-    const QString path = QFileDialog::getSaveFileName(
-        this, QStringLiteral("Export view"), QStringLiteral("csn_view.svg"),
-        QStringLiteral("PNG (*.png);;SVG (*.svg);;PDF (*.pdf)"));
-    if (path.isEmpty())
+    const ewguiqt::ExportChoice choice =
+        ewguiqt::pickExportPath(this, QStringLiteral("csn_view.svg"));
+    if (choice.path.isEmpty())
         return;
 
     SevFmt fmt = SEV_FMT_PNG;
-    if (path.endsWith(QStringLiteral(".svg"), Qt::CaseInsensitive))
+    if (choice.format == ewguiqt::ExportFormat::Svg)
         fmt = SEV_FMT_SVG;
-    else if (path.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive))
+    else if (choice.format == ewguiqt::ExportFormat::Pdf)
         fmt = SEV_FMT_PDF;
 
-    const qreal d = m_canvas->devicePixelRatioF();
-    const int w = std::max(1, int(m_canvas->width() * d));
-    const int h = std::max(1, int(m_canvas->height() * d));
-    const QByteArray local = path.toLocal8Bit();
+    const qreal d = (m_canvas->devicePixelRatioF() > 0.0)
+                        ? m_canvas->devicePixelRatioF() : 1.0;
+    const QByteArray local = choice.path.toLocal8Bit();
+    int rc;
 
-    if (sev_map_export(m_map, &m_view, &m_snap, local.constData(),
-                       fmt, w, h) != 0)
+    if (fmt == SEV_FMT_PNG) {
+        const int w = std::max(1, qRound(m_canvas->width() * d));
+        const int h = std::max(1, qRound(m_canvas->height() * d));
+        rc = sev_map_export(m_map, &m_view, &m_snap, local.constData(),
+                            fmt, w, h, d);
+    } else {
+        /* SVG/PDF en puntos logicos: ajusta zoom y pan de la copia para
+         * conservar exactamente el mismo encuadre geografico que en pantalla. */
+        const int w = std::max(1, m_canvas->width());
+        const int h = std::max(1, m_canvas->height());
+        SevMapView expView = m_view;
+        if (d != 1.0) {
+            expView.zoom /= d;
+            expView.pan_x /= d;
+            expView.pan_y /= d;
+        }
+        rc = sev_map_export(m_map, &expView, &m_snap, local.constData(),
+                            fmt, w, h, 1.0);
+    }
+
+    if (rc != 0)
         QMessageBox::warning(this, QStringLiteral("Export view"),
-                             QStringLiteral("No se pudo escribir %1").arg(path));
+                             QStringLiteral("No se pudo escribir %1").arg(choice.path));
 }
 
 void SevMainWindow::onLayers()
 {
     if (!m_map || sev_map_nlayers(m_map) <= 0)
         return;
-    SevOverlayDialog dlg(m_map, this,
-                         [this]() { m_canvas->requestRepaint(); });
+    const int n = sev_map_nlayers(m_map);
+    QVector<ewguiqt::OverlayLayerItem> items;
+    QVector<int> layerIdx;
+    items.reserve(n);
+    layerIdx.reserve(n);
+    for (int i = 0; i < n; ++i) {
+        SevLayerInfo li;
+        if (sev_map_layer_info(m_map, i, &li) != 0)
+            continue;
+        ewguiqt::OverlayLayerItem item;
+        item.name = QString::fromUtf8(li.name);
+        item.color = QColor::fromRgbF(qBound(0.0, li.rgb[0], 1.0),
+                                      qBound(0.0, li.rgb[1], 1.0),
+                                      qBound(0.0, li.rgb[2], 1.0));
+        item.visible = (li.visible != 0);
+        item.tooltip = QStringLiteral("polylines=%1 vertices=%2")
+                           .arg(li.polylines)
+                           .arg(li.vertices);
+        items.append(item);
+        layerIdx.append(i);
+    }
+    ewguiqt::OverlayDialog dlg(items, [this, layerIdx](int row, bool on) {
+        if (row >= 0 && row < layerIdx.size()) {
+            sev_map_set_visible(m_map, layerIdx.at(row), on ? 1 : 0);
+            m_canvas->requestRepaint();
+        }
+    }, this);
     dlg.exec();
     m_canvas->requestRepaint();
 }
@@ -343,8 +413,8 @@ QString SevMainWindow::interactProbe()
     QCoreApplication::processEvents();
 
     const qreal d = m_canvas->devicePixelRatioF();
-    const int cw = int(m_canvas->width() * d);
-    const int ch = int(m_canvas->height() * d);
+    const int cw = qRound(m_canvas->width() * d);
+    const int ch = qRound(m_canvas->height() * d);
     if (cw <= 0 || ch <= 0)
         return QStringLiteral("error=canvas-sin-tamano\n");
 

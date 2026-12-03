@@ -62,7 +62,7 @@ BP_PURE := group search statable preview profile mapview view trace traces \
 # Subconjunto PURO de common (sin GTK; excluye ewgui_export.c y los *_gtk4.c).
 CW_PURE := ewgui_wave ewgui_dsp ewgui_geo ewgui_sds ewgui_sta ewgui_config \
            ewgui_cfgfile ewgui_db ewgui_db_ids ewgui_ring ewgui_stalta \
-           ewgui_table_cmp ewgui_overlay ewgui_version
+           ewgui_table_cmp ewgui_overlay ewgui_version ewgui_export_cairo
 
 # Capa C++/Qt (solo <Qt...> y bpq_capi.h). El lienzo vive en commonqt/ y aqui
 # queda solo su adaptador (bpq_canvas_widget.h, sin .cxx).
@@ -104,10 +104,10 @@ CFLAGS   = -Wall -O2 -g -fPIC $(CAIRO) $(PQCFLAGS) -I$(EWINC) \
 CXXFLAGS = -Wall -O2 -g -fPIC -std=c++17 \
            -I$(QT_INC) -I$(QT_INC)/QtWidgets -I$(QT_INC)/QtGui -I$(QT_INC)/QtCore \
            -I$(QT_ARCH)/mkspecs/linux-g++ -Ic -Iui -Itests \
-           -I../csnhypodbp -I../common/include -I../commonqt/include
+           -I../commonqt/include
 
 MOCFLAGS = -I$(QT_INC) -I$(QT_INC)/QtWidgets -I$(QT_INC)/QtGui -I$(QT_INC)/QtCore \
-           -Ic -Iui -I../csnhypodbp -I../common/include -I../commonqt/include
+           -Ic -Iui -I../commonqt/include
 
 LDFLAGS  = -L$(QT_LIB) -lQt6Widgets -lQt6Gui -lQt6Core $(CAIRO) $(PQLIBS) -lm -lpthread
 
@@ -163,14 +163,18 @@ $(BUILDDIR)/ui_%.o: ui/%.cxx | $(BUILDDIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILDDIR)/moc_%.cxx: ui/%.h | $(BUILDDIR)
-	$(QT_MOC) $(MOCFLAGS) $< -o $@
+	$(QT_MOC) $(MOCFLAGS) --output-dep-file --dep-file-path $(BUILDDIR)/$(@F).dep --dep-file-rule-name $@ $< -o $@
 
 $(BUILDDIR)/moc_%.o: $(BUILDDIR)/moc_%.cxx | $(BUILDDIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 # --- librerias ajenas (el orden de ew8_compile.sh es alfabetico: este modulo
 #     va antes que csnloc/csnwphase/wavestore, asi que hay que construirlas) ---
-../commonqt/build/libewguiqt.a:
+COMMONQT_DEPS := $(wildcard ../commonqt/src/*.cxx ../commonqt/include/ewguiqt/*.h \
+                            ../commonqt/Makefile ../common/src/*.c \
+                            ../common/include/ewgui/*.h)
+
+../commonqt/build/libewguiqt.a: $(COMMONQT_DEPS)
 	$(MAKE) -C ../commonqt
 ../csnloc/libcsnloc_tt.a:
 	$(MAKE) -C ../csnloc libcsnloc_tt.a
@@ -186,6 +190,7 @@ TEST_C   := test_capi_config test_canvas test_rings test_events test_draw_map te
             test_wavecache test_tt1d test_tt1d_hyp test_stations test_traces test_db \
             test_locate test_preview test_manual test_manual_state test_magpanel \
             test_axis test_mww test_pin
+TEST_C_BINS := $(addprefix $(BUILDDIR)/,$(TEST_C))
 TEST_CXX :=
 PROBE_SRC := tests/probe_capi.cxx
 
@@ -195,8 +200,8 @@ PROBE_SRC := tests/probe_capi.cxx
 PARAMS_DIR := $(abspath $(CURDIR)/../../run_working_v8/params)
 THIS_DIR   := $(abspath $(CURDIR))
 
-test_capi_config: tests/test_capi_config.c $(BUILDDIR)/c_bpq_config.o \
-                  $(BUILDDIR)/c_bpq_sds_globals.o $(OBJ_CFG)
+$(BUILDDIR)/test_capi_config: tests/test_capi_config.c $(BUILDDIR)/c_bpq_config.o \
+                  $(BUILDDIR)/c_bpq_sds_globals.o $(OBJ_CFG) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ \
 	    tests/test_capi_config.c $(BUILDDIR)/c_bpq_config.o \
@@ -221,9 +226,10 @@ CANVAS_DEPS = $(BUILDDIR)/c_bpq_canvas.o $(BUILDDIR)/c_bpq_map.o \
                $(BUILDDIR)/cw_ewgui_geo.o $(BUILDDIR)/cw_ewgui_overlay.o \
                $(BUILDDIR)/cw_ewgui_config.o $(BUILDDIR)/cw_ewgui_wave.o \
                $(BUILDDIR)/cw_ewgui_dsp.o $(BUILDDIR)/cw_ewgui_stalta.o \
-               $(BUILDDIR)/bp_sds.o $(BUILDDIR)/cw_ewgui_sds.o
+               $(BUILDDIR)/bp_sds.o $(BUILDDIR)/cw_ewgui_sds.o \
+               $(BUILDDIR)/cw_ewgui_export_cairo.o
 
-test_canvas: tests/test_canvas.c $(CANVAS_DEPS)
+$(BUILDDIR)/test_canvas: tests/test_canvas.c $(CANVAS_DEPS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_canvas.c $(CANVAS_DEPS) \
 	    $(EWLIBS) $(PQLIBS) $(CAIRO) -lm
@@ -239,15 +245,15 @@ RINGS_DEPS := $(BUILDDIR)/c_bpq_rings.o $(BUILDDIR)/c_bpq_emit.o \
               $(BUILDDIR)/bp_preview.o $(BUILDDIR)/bp_search.o \
               $(BUILDDIR)/cw_ewgui_ring.o
 
-test_rings: tests/test_rings.c $(RINGS_DEPS)
+$(BUILDDIR)/test_rings: tests/test_rings.c $(RINGS_DEPS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_rings.c $(RINGS_DEPS) \
 	    $(EWLIBDIR)/rw_mag.o $(EWLIBDIR)/libew_mt.a -lm -lpthread
 	@chmod +x $@
 
 # Store de eventos: nucleos de agrupacion + formato UTC (search.c).
-test_events: tests/test_events.c $(BUILDDIR)/c_bpq_events.o \
-             $(BUILDDIR)/bp_group.o $(BUILDDIR)/bp_search.o $(BUILDDIR)/bp_locator.o
+$(BUILDDIR)/test_events: tests/test_events.c $(BUILDDIR)/c_bpq_events.o \
+             $(BUILDDIR)/bp_group.o $(BUILDDIR)/bp_search.o $(BUILDDIR)/bp_locator.o | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_events.c \
 	    $(BUILDDIR)/c_bpq_events.o $(BUILDDIR)/bp_group.o $(BUILDDIR)/bp_search.o \
@@ -260,7 +266,7 @@ DB_DEPS := $(BUILDDIR)/c_bpq_db.o $(BUILDDIR)/c_bpq_events.o \
            $(BUILDDIR)/bp_magrow.o $(BUILDDIR)/bp_magcfg.o \
            $(BUILDDIR)/cw_ewgui_db.o $(BUILDDIR)/cw_ewgui_db_ids.o
 
-test_db: tests/test_db.c $(DB_DEPS)
+$(BUILDDIR)/test_db: tests/test_db.c $(DB_DEPS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_db.c $(DB_DEPS) $(PQLIBS) \
 	    -lm -lpthread
@@ -272,29 +278,29 @@ WAVE_DEPS := $(BUILDDIR)/c_bpq_wave.o $(BUILDDIR)/c_bpq_sds_globals.o \
              $(BUILDDIR)/cw_ewgui_wave.o $(BUILDDIR)/cw_ewgui_sds.o \
              $(BUILDDIR)/cw_ewgui_dsp.o $(BUILDDIR)/cw_ewgui_stalta.o
 
-test_wave: tests/test_wave.c $(WAVE_DEPS) $(EWLIBS)
+$(BUILDDIR)/test_wave: tests/test_wave.c $(WAVE_DEPS) $(EWLIBS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_wave.c $(WAVE_DEPS) $(EWLIBS) \
 	    $(CAIRO) -lm
 	@chmod +x $@
 
 # Cache de trazas (LRU por bytes): trazas sinteticas, sin store ni SDS.
-test_wavecache: tests/test_wavecache.c $(WAVE_DEPS) \
-                $(BUILDDIR)/c_bpq_wavecache.o $(EWLIBS)
+$(BUILDDIR)/test_wavecache: tests/test_wavecache.c $(WAVE_DEPS) \
+                $(BUILDDIR)/c_bpq_wavecache.o $(EWLIBS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_wavecache.c $(WAVE_DEPS) \
 	    $(BUILDDIR)/c_bpq_wavecache.o $(EWLIBS) $(CAIRO) -lm
 	@chmod +x $@
 
 # Tiempos de viaje P en capas (.crh): formulas cerradas, sin store ni SDS.
-test_tt1d: tests/test_tt1d.c $(BUILDDIR)/c_bpq_tt1d.o
+$(BUILDDIR)/test_tt1d: tests/test_tt1d.c $(BUILDDIR)/c_bpq_tt1d.o | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_tt1d.c \
 	    $(BUILDDIR)/c_bpq_tt1d.o -lm
 	@chmod +x $@
 
 # Bandas de un .hyp (CRH/NOD/MUL): fixtures en /tmp + el .hyp real (cwd=params).
-test_tt1d_hyp: tests/test_tt1d_hyp.c $(BUILDDIR)/c_bpq_tt1d.o
+$(BUILDDIR)/test_tt1d_hyp: tests/test_tt1d_hyp.c $(BUILDDIR)/c_bpq_tt1d.o | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_tt1d_hyp.c \
 	    $(BUILDDIR)/c_bpq_tt1d.o -lm
@@ -306,7 +312,7 @@ STA_DEPS := $(BUILDDIR)/c_bpq_stations.o $(BUILDDIR)/c_bpq_tt.o \
             $(BUILDDIR)/bp_statable.o \
             $(BUILDDIR)/bp_station.o $(BUILDDIR)/bp_tt.o
 
-test_stations: tests/test_stations.c $(STA_DEPS) $(EWLIBS)
+$(BUILDDIR)/test_stations: tests/test_stations.c $(STA_DEPS) $(EWLIBS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_stations.c $(STA_DEPS) $(EWLIBS) \
 	    -lm -lpthread
@@ -324,7 +330,7 @@ LOCATE_DEPS := $(BUILDDIR)/c_bpq_locate.o $(BUILDDIR)/c_bpq_stations.o \
                $(BUILDDIR)/bp_magmarks.o \
                $(BUILDDIR)/cw_ewgui_sds.o
 
-test_locate: tests/test_locate.c $(LOCATE_DEPS) $(EWLIBS)
+$(BUILDDIR)/test_locate: tests/test_locate.c $(LOCATE_DEPS) $(EWLIBS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_locate.c $(LOCATE_DEPS) \
 	    $(EWLIBS) -lm -lpthread
@@ -334,7 +340,7 @@ test_locate: tests/test_locate.c $(LOCATE_DEPS) $(EWLIBS)
 PREVIEW_DEPS := $(BUILDDIR)/bp_preview.o $(BUILDDIR)/bp_search.o \
                 $(BUILDDIR)/bp_filtercfg.o
 
-test_preview: tests/test_preview.c $(PREVIEW_DEPS)
+$(BUILDDIR)/test_preview: tests/test_preview.c $(PREVIEW_DEPS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_preview.c $(PREVIEW_DEPS) \
 	    -lm
@@ -347,22 +353,22 @@ MANUAL_DEPS := $(BUILDDIR)/c_bpq_manual.o $(BUILDDIR)/bp_manual.o \
                $(BUILDDIR)/bp_station.o \
                $(BUILDDIR)/bp_statable.o $(BUILDDIR)/bp_tt.o
 
-test_manual: tests/test_manual.c $(MANUAL_DEPS) $(CANVAS_DEPS) $(EWLIBS)
+$(BUILDDIR)/test_manual: tests/test_manual.c $(MANUAL_DEPS) $(CANVAS_DEPS) $(EWLIBS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_manual.c $(MANUAL_DEPS) \
 	    $(CANVAS_DEPS) $(EWLIBS) $(PQLIBS) $(CAIRO) -lm
 	@chmod +x $@
 
 # Estado manual por evento: clave, migracion y no borrar al cambiar de solucion.
-test_manual_state: tests/test_manual_state.c $(BUILDDIR)/c_bpq_manual.o \
-                   $(BUILDDIR)/bp_manual.o
+$(BUILDDIR)/test_manual_state: tests/test_manual_state.c $(BUILDDIR)/c_bpq_manual.o \
+                   $(BUILDDIR)/bp_manual.o | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_manual_state.c \
 	    $(BUILDDIR)/c_bpq_manual.o $(BUILDDIR)/bp_manual.o -lm
 	@chmod +x $@
 
 # Canvas de trazas: reusa el juego completo del lienzo (mapa/perfil/trazas).
-test_traces: tests/test_traces.c $(CANVAS_DEPS) $(EWLIBS)
+$(BUILDDIR)/test_traces: tests/test_traces.c $(CANVAS_DEPS) $(EWLIBS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_traces.c $(CANVAS_DEPS) \
 	    $(EWLIBS) $(PQLIBS) $(CAIRO) -lm
@@ -379,14 +385,14 @@ MAG_DEPS := $(BUILDDIR)/c_bpq_magpanel.o $(BUILDDIR)/c_bpq_draw_mag.o \
             $(BUILDDIR)/cw_ewgui_wave.o $(BUILDDIR)/cw_ewgui_sds.o \
             $(BUILDDIR)/cw_ewgui_dsp.o $(BUILDDIR)/cw_ewgui_stalta.o
 
-test_magpanel: tests/test_magpanel.c $(MAG_DEPS) $(EWLIBS)
+$(BUILDDIR)/test_magpanel: tests/test_magpanel.c $(MAG_DEPS) $(EWLIBS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_magpanel.c $(MAG_DEPS) \
 	    $(EWLIBS) $(PQLIBS) $(CAIRO) -lm
 	@chmod +x $@
 
 # Eje de tiempo comun: estilo, paso 1-2-5, banda de arrastre y gesto de release.
-test_axis: tests/test_axis.c $(CANVAS_DEPS) $(EWLIBS)
+$(BUILDDIR)/test_axis: tests/test_axis.c $(CANVAS_DEPS) $(EWLIBS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_axis.c $(CANVAS_DEPS) \
 	    $(EWLIBS) $(PQLIBS) $(CAIRO) -lm
@@ -399,27 +405,27 @@ MWW_DEPS := $(BUILDDIR)/c_bpq_mww.o $(BUILDDIR)/c_bpq_draw_ball.o \
             $(BUILDDIR)/cw_ewgui_dsp.o $(BUILDDIR)/bp_sds.o \
             $(BUILDDIR)/c_bpq_sds_globals.o
 
-test_mww: tests/test_mww.c $(MWW_DEPS) $(EWLIBS)
+$(BUILDDIR)/test_mww: tests/test_mww.c $(MWW_DEPS) $(EWLIBS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_mww.c $(MWW_DEPS) $(EWLIBS) \
 	    $(PQLIBS) $(CAIRO) -lm -lpthread
 	@chmod +x $@
 
 # Origen fijado (fase 7): nucleo puro del pin.
-test_pin: tests/test_pin.c $(BUILDDIR)/c_bpq_pin.o
+$(BUILDDIR)/test_pin: tests/test_pin.c $(BUILDDIR)/c_bpq_pin.o | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_pin.c $(BUILDDIR)/c_bpq_pin.o -lm
 	@chmod +x $@
 
 # Fixture de ARCs sinteticos (tests del GUI y demos sin EarthWorm).
-mk_test_arc: tests/mk_test_arc.c $(RINGS_DEPS)
+$(BUILDDIR)/mk_test_arc: tests/mk_test_arc.c $(RINGS_DEPS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/mk_test_arc.c $(RINGS_DEPS) \
 	    $(EWLIBDIR)/rw_mag.o $(EWLIBDIR)/libew_mt.a -lm -lpthread
 	@chmod +x $@
 
 # Paneles de planta y perfil con contexto real.
-test_draw_map: tests/test_draw_map.c $(CANVAS_DEPS)
+$(BUILDDIR)/test_draw_map: tests/test_draw_map.c $(CANVAS_DEPS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_draw_map.c $(CANVAS_DEPS) \
 	    $(EWLIBS) $(PQLIBS) $(CAIRO) -lm
@@ -434,6 +440,7 @@ probe: qt_check
 .PHONY: check-scripts
 check-scripts: $(TARGET)
 	@sh tests/test_no_gtk_link.sh
+	@sh tests/test_ui_invariants.sh
 	@sh tests/test_printconfig_parity.sh
 	@sh tests/test_printconfig_parity.sh csnhypodbpqt.d
 	@sh tests/test_integration.sh
@@ -447,51 +454,51 @@ check-scripts: $(TARGET)
 	@sh tests/test_pin.sh
 	@sh tests/test_search_lock.sh
 
-check-c: $(TEST_C)
-	@chmod +x $(TEST_C)
-	@cd $(PARAMS_DIR) && $(THIS_DIR)/test_capi_config csnhypodbp.d
-	@$(THIS_DIR)/test_canvas
-	@cd $(PARAMS_DIR) && $(THIS_DIR)/test_rings
-	@$(THIS_DIR)/test_events
-	@$(THIS_DIR)/test_draw_map
-	@$(THIS_DIR)/test_wave
-	@$(THIS_DIR)/test_wavecache
-	@$(THIS_DIR)/test_tt1d
-	@cd $(PARAMS_DIR) && $(THIS_DIR)/test_tt1d_hyp
-	@cd $(PARAMS_DIR) && $(THIS_DIR)/test_stations
-	@$(THIS_DIR)/test_traces
-	@$(THIS_DIR)/test_db
-	@$(THIS_DIR)/test_locate
-	@$(THIS_DIR)/test_preview
-	@$(THIS_DIR)/test_manual
-	@$(THIS_DIR)/test_manual_state
-	@$(THIS_DIR)/test_magpanel
-	@$(THIS_DIR)/test_axis
-	@$(THIS_DIR)/test_mww
-	@$(THIS_DIR)/test_pin
+check-c: $(TEST_C_BINS)
+	@chmod +x $(TEST_C_BINS)
+	@cd $(PARAMS_DIR) && $(THIS_DIR)/$(BUILDDIR)/test_capi_config csnhypodbp.d
+	@$(THIS_DIR)/$(BUILDDIR)/test_canvas
+	@cd $(PARAMS_DIR) && $(THIS_DIR)/$(BUILDDIR)/test_rings
+	@$(THIS_DIR)/$(BUILDDIR)/test_events
+	@$(THIS_DIR)/$(BUILDDIR)/test_draw_map
+	@$(THIS_DIR)/$(BUILDDIR)/test_wave
+	@$(THIS_DIR)/$(BUILDDIR)/test_wavecache
+	@$(THIS_DIR)/$(BUILDDIR)/test_tt1d
+	@cd $(PARAMS_DIR) && $(THIS_DIR)/$(BUILDDIR)/test_tt1d_hyp
+	@cd $(PARAMS_DIR) && $(THIS_DIR)/$(BUILDDIR)/test_stations
+	@$(THIS_DIR)/$(BUILDDIR)/test_traces
+	@$(THIS_DIR)/$(BUILDDIR)/test_db
+	@$(THIS_DIR)/$(BUILDDIR)/test_locate
+	@$(THIS_DIR)/$(BUILDDIR)/test_preview
+	@$(THIS_DIR)/$(BUILDDIR)/test_manual
+	@$(THIS_DIR)/$(BUILDDIR)/test_manual_state
+	@$(THIS_DIR)/$(BUILDDIR)/test_magpanel
+	@$(THIS_DIR)/$(BUILDDIR)/test_axis
+	@$(THIS_DIR)/$(BUILDDIR)/test_mww
+	@$(THIS_DIR)/$(BUILDDIR)/test_pin
 
-check: qt_check $(TEST_C)
-	@chmod +x $(TEST_C)
-	@cd $(PARAMS_DIR) && $(THIS_DIR)/test_capi_config csnhypodbp.d
-	@$(THIS_DIR)/test_canvas
-	@cd $(PARAMS_DIR) && $(THIS_DIR)/test_rings
-	@$(THIS_DIR)/test_events
-	@$(THIS_DIR)/test_draw_map
-	@$(THIS_DIR)/test_wave
-	@$(THIS_DIR)/test_wavecache
-	@$(THIS_DIR)/test_tt1d
-	@cd $(PARAMS_DIR) && $(THIS_DIR)/test_tt1d_hyp
-	@cd $(PARAMS_DIR) && $(THIS_DIR)/test_stations
-	@$(THIS_DIR)/test_traces
-	@$(THIS_DIR)/test_db
-	@$(THIS_DIR)/test_locate
-	@$(THIS_DIR)/test_preview
-	@$(THIS_DIR)/test_manual
-	@$(THIS_DIR)/test_manual_state
-	@$(THIS_DIR)/test_magpanel
-	@$(THIS_DIR)/test_axis
-	@$(THIS_DIR)/test_mww
-	@$(THIS_DIR)/test_pin
+check: qt_check $(TEST_C_BINS)
+	@chmod +x $(TEST_C_BINS)
+	@cd $(PARAMS_DIR) && $(THIS_DIR)/$(BUILDDIR)/test_capi_config csnhypodbp.d
+	@$(THIS_DIR)/$(BUILDDIR)/test_canvas
+	@cd $(PARAMS_DIR) && $(THIS_DIR)/$(BUILDDIR)/test_rings
+	@$(THIS_DIR)/$(BUILDDIR)/test_events
+	@$(THIS_DIR)/$(BUILDDIR)/test_draw_map
+	@$(THIS_DIR)/$(BUILDDIR)/test_wave
+	@$(THIS_DIR)/$(BUILDDIR)/test_wavecache
+	@$(THIS_DIR)/$(BUILDDIR)/test_tt1d
+	@cd $(PARAMS_DIR) && $(THIS_DIR)/$(BUILDDIR)/test_tt1d_hyp
+	@cd $(PARAMS_DIR) && $(THIS_DIR)/$(BUILDDIR)/test_stations
+	@$(THIS_DIR)/$(BUILDDIR)/test_traces
+	@$(THIS_DIR)/$(BUILDDIR)/test_db
+	@$(THIS_DIR)/$(BUILDDIR)/test_locate
+	@$(THIS_DIR)/$(BUILDDIR)/test_preview
+	@$(THIS_DIR)/$(BUILDDIR)/test_manual
+	@$(THIS_DIR)/$(BUILDDIR)/test_manual_state
+	@$(THIS_DIR)/$(BUILDDIR)/test_magpanel
+	@$(THIS_DIR)/$(BUILDDIR)/test_axis
+	@$(THIS_DIR)/$(BUILDDIR)/test_mww
+	@$(THIS_DIR)/$(BUILDDIR)/test_pin
 	@$(MAKE) --no-print-directory probe
 	@$(MAKE) --no-print-directory check-scripts
 
@@ -503,7 +510,7 @@ test-live: $(TARGET)
 	 else echo "SKIP test-live: aun no hay tests/test_maximize.sh"; fi
 
 clean:
-	rm -rf $(BUILDDIR) $(TARGET) $(TEST_C) $(TEST_CXX)
+	rm -rf $(BUILDDIR) $(TARGET) $(TEST_C) $(TEST_CXX) mk_test_arc
 
 clean-deps:
 	rm -f $(BUILDDIR)/*.dep

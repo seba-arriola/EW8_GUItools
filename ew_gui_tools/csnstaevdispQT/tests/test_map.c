@@ -177,13 +177,28 @@ int main(void)
     sev_map_view_init(&v);
     buf = new_buf(W, H);
     CHECK(buf != NULL, "buffer de pintado");
-    sev_map_paint_bgra(m, &v, &s, buf, W, H, W * 4);
+    sev_map_paint_bgra(m, &v, &s, buf, W, H, W * 4, 1.0);
     CHECK(PX(buf, W, 400, 302, 1) > 200, "triangulo verde (G)");
     CHECK(PX(buf, W, 400, 302, 2) < 200, "triangulo verde (R)");
     CHECK(PX(buf, W, 411, 289, 2) > 200, "sismo mas nuevo rojo (R)");
     CHECK(PX(buf, W, 15, 240, 2) > 200, "leyenda clara");
     CHECK(PX(buf, W, 0, 0, 0) >= 60 && PX(buf, W, 0, 0, 0) <= 90,
           "marco gris");
+
+    /* Con dpr=2.0 la leyenda escala x2 (ocupa x=[20..260], y=[460..1180] en
+     * un lienzo 1600x1200): el pixel (200, 700) cae dentro de la leyenda clara. */
+    {
+        unsigned char *hb = new_buf(W * 2, H * 2);
+        CHECK(hb != NULL, "buffer 2x");
+        if (hb) {
+            sev_map_paint_bgra(m, &v, &s, hb, W * 2, H * 2, W * 2 * 4, 2.0);
+            CHECK(PX(hb, W * 2, 200, 700, 2) > 200 &&
+                      PX(hb, W * 2, 200, 700, 1) > 200 &&
+                      PX(hb, W * 2, 200, 700, 0) > 200,
+                  "leyenda escalada en dpr=2.0");
+            free(hb);
+        }
+    }
 
     /* Capas: informacion, toggle y reload. */
     {
@@ -198,14 +213,14 @@ int main(void)
         CHECK(li.polylines == 1 && li.vertices == 2, "polilineas/vertices");
 
         buf2 = new_buf(W, H);
-        sev_map_paint_bgra(m, &v, &s, buf2, W, H, W * 4);
+        sev_map_paint_bgra(m, &v, &s, buf2, W, H, W * 4, 1.0);
         CHECK(memcmp(buf, buf2, (size_t)W * H * 4) == 0,
               "dos pintados identicos");
 
         CHECK(sev_map_set_visible(m, 0, 0) == 0, "ocultar la capa");
         sev_map_layer_info(m, 0, &li);
         CHECK(li.visible == 0, "capa oculta");
-        sev_map_paint_bgra(m, &v, &s, buf2, W, H, W * 4);
+        sev_map_paint_bgra(m, &v, &s, buf2, W, H, W * 4, 1.0);
         CHECK(memcmp(buf, buf2, (size_t)W * H * 4) != 0,
               "ocultar la capa cambia la imagen");
         free(buf2);
@@ -219,11 +234,11 @@ int main(void)
     snprintf(png, sizeof png, "%s/out.png", dir);
     snprintf(svg, sizeof svg, "%s/out.svg", dir);
     snprintf(pdf, sizeof pdf, "%s/out.pdf", dir);
-    CHECK(sev_map_export(m, &v, &s, png, SEV_FMT_PNG, 320, 200) == 0,
+    CHECK(sev_map_export(m, &v, &s, png, SEV_FMT_PNG, 320, 200, 1.0) == 0,
           "export PNG");
-    CHECK(sev_map_export(m, &v, &s, svg, SEV_FMT_SVG, 320, 200) == 0,
+    CHECK(sev_map_export(m, &v, &s, svg, SEV_FMT_SVG, 320, 200, 1.0) == 0,
           "export SVG");
-    CHECK(sev_map_export(m, &v, &s, pdf, SEV_FMT_PDF, 320, 200) == 0,
+    CHECK(sev_map_export(m, &v, &s, pdf, SEV_FMT_PDF, 320, 200, 1.0) == 0,
           "export PDF");
     CHECK(file_size(png) > 0 && file_size(svg) > 0 && file_size(pdf) > 0,
           "los tres exports tienen contenido");
@@ -238,7 +253,7 @@ int main(void)
         SevMap *empty = sev_map_new(&cfg);
         unsigned char *eb = new_buf(400, 300);
         sev_map_view_init(&v);
-        sev_map_paint_bgra(empty, &v, &s, eb, 400, 300, 400 * 4);
+        sev_map_paint_bgra(empty, &v, &s, eb, 400, 300, 400 * 4, 1.0);
         CHECK(PX(eb, 400, 5, 5, 2) > 200 && PX(eb, 400, 5, 5, 1) > 220 &&
                   PX(eb, 400, 5, 5, 0) > 240,
               "fondo de reemplazo");

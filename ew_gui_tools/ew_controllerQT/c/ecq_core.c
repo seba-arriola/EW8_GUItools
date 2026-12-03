@@ -269,6 +269,13 @@ int ecq_noreply(EcqCore *core, time_t now)
     return on;
 }
 
+int ecq_should_quit(const EcqCore *core)
+{
+    if (!core || !core->ring_ok)
+        return 0;
+    return ewgui_ring_should_quit((SHM_INFO *)&core->ring.region, (int)getpid());
+}
+
 int ecq_read(EcqCore *core, long timeout_ms)
 {
     MSG_LOGO filter[1];

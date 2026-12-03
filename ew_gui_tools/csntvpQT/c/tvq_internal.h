@@ -82,8 +82,9 @@ struct TvqCore {
     int warned_datatype;
     int logged_first_trace;
 
-    /* ultimo tamano pintado (px LOGICOS) */
-    int view_w, view_h;
+    /* ultimo tamano pintado (px LOGICOS) y factor DPR activo */
+    int    view_w, view_h;
+    double view_scale;
 
     /* guia vertical del puntero para el picado (px LOGICOS, mismo sistema que
      * tvq_core_hit). Se pinta solo con fase armada; la fija la UI. */
@@ -98,6 +99,7 @@ struct TvqCore {
     int    env_repaint;               /* una envolvente se recalculo: repintar */
 
     double colour[TVQ_COLOUR_COUNT][3];
+    int    dark_mode;
 
     unsigned changed;                 /* bits TVQ_CH_* acumulados */
     unsigned last_change;             /* lo ultimo devuelto por tick */
@@ -108,6 +110,7 @@ struct TvqCore {
 
 /* --- helpers entre ficheros de c/ ---------------------------------------- */
 
+int  tvq_env_width(const TvqCore *c);
 void tvq_env_update(TvqCore *c, int width, int force);
 void tvq_env_invalidate(TvqCore *c);
 

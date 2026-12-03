@@ -41,19 +41,20 @@ int tvq_core_canvas_height(const TvqCore *c, int viewport_h)
     return c->n_sta * tvq_core_track_height(c, viewport_h);
 }
 
-int tvq_core_hit(TvqCore *c, int x, int y, int w, int h, int scroll_y,
+int tvq_core_hit(TvqCore *c, double x, double y, int w, int h, int scroll_y,
                  int *row, double *t)
 {
     int th, area_w;
-    int y_canvas, r;
+    int r;
+    double y_canvas;
     double t_left = 0.0, t_right = 0.0;
     double window_secs;
 
     if (!c)
         return 0;
-    if (x <= TVQ_PANEL_WIDTH || x >= w)
+    if (x <= (double)TVQ_PANEL_WIDTH || x >= (double)w)
         return 0;
-    if (y < 0 || y >= h)
+    if (y < 0.0 || y >= (double)h)
         return 0;
 
     area_w = w - TVQ_PANEL_WIDTH;
@@ -61,8 +62,8 @@ int tvq_core_hit(TvqCore *c, int x, int y, int w, int h, int scroll_y,
         return 0;
 
     th = tvq_core_track_height(c, h);
-    y_canvas = y + scroll_y;
-    r = y_canvas / th;
+    y_canvas = y + (double)scroll_y;
+    r = (int)(y_canvas / (double)th);
     if (r < 0 || r >= c->n_sta)
         return 0;
 
@@ -72,7 +73,7 @@ int tvq_core_hit(TvqCore *c, int x, int y, int w, int h, int scroll_y,
     if (row)
         *row = r;
     if (t)
-        *t = t_left + ((double)(x - TVQ_PANEL_WIDTH) / (double)area_w) * window_secs;
+        *t = t_left + ((x - (double)TVQ_PANEL_WIDTH) / (double)area_w) * window_secs;
     return 1;
 }
 
@@ -99,6 +100,7 @@ int tvq_paint_traces(TvqCore *c, unsigned char *bgra, int pw, int ph, int stride
 
     c->view_w = w;
     c->view_h = h;
+    c->view_scale = scale;
 
     surf = cairo_image_surface_create_for_data(bgra, CAIRO_FORMAT_ARGB32, pw, ph,
                                                stride);
@@ -112,7 +114,10 @@ int tvq_paint_traces(TvqCore *c, unsigned char *bgra, int pw, int ph, int stride
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
     /* Panel izquierdo (STA CHAN NET) como en el GTK. */
-    cairo_set_source_rgb(cr, 0.96, 0.96, 0.96);
+    if (c->dark_mode)
+        cairo_set_source_rgb(cr, 0.15, 0.15, 0.15);
+    else
+        cairo_set_source_rgb(cr, 0.96, 0.96, 0.96);
     cairo_rectangle(cr, 0, 0, TVQ_PANEL_WIDTH, h);
     cairo_fill(cr);
 
@@ -123,9 +128,13 @@ int tvq_paint_traces(TvqCore *c, unsigned char *bgra, int pw, int ph, int stride
         return 1;
     }
 
-    /* La envolvente depende del ancho en pixeles: se recalcula aqui para que
-     * el primer dibujo (y cada resize) sea correcto. */
-    tvq_env_update(c, area_w, 0);
+    /* La envolvente depende del ancho en pixeles FISICOS: en HiDPI (1.5x/2x)
+     * calcula una columna por pixel fisico del lienzo para maxima nitidez. */
+    {
+        int env_w = tvq_env_width(c);
+
+        tvq_env_update(c, env_w, 0);
+    }
 
     th = tvq_core_track_height(c, h);
     tvq_core_view_range(c, &t_left, &t_right);
@@ -179,44 +188,49 @@ int tvq_paint_traces(TvqCore *c, unsigned char *bgra, int pw, int ph, int stride
         cairo_stroke(cr);
 
         /* envolvente cacheada */
-        if (s->cache.env_valid && s->cache.env_width >= area_w &&
-            s->cache.env_found_first) {
-            double max_abs = s->cache.env_max_abs;
-            double auto_scale;
+        {
+            int env_w = tvq_env_width(c);
+            double col_w = 1.0 / scale;
 
-            if (max_abs < 1.0)
-                max_abs = 1.0;
-            auto_scale = ((double)th * 0.425) / max_abs;
-            auto_scale *= c->zoom;
-            /* `s->scale` (columna 5 del StaFile) NO entra aqui: el GTK lo
-             * guarda en dScreenScale y no lo lee nunca (csntvp_data.c:209).
-             * Multiplicarlo DESPUES de normalizar encoge la traza por ese
-             * factor (0.005 => 200x => linea plana). Ver tests/test_norm.c. */
+            if (s->cache.env_valid && s->cache.env_width >= env_w &&
+                s->cache.env_found_first) {
+                double max_abs = s->cache.env_max_abs;
+                double auto_scale;
 
-            cairo_save(cr);
-            cairo_rectangle(cr, TVQ_PANEL_WIDTH, y_top, area_w, th);
-            cairo_clip(cr);
-            cairo_set_source_rgb(cr, wave[0], wave[1], wave[2]);
-            cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
+                if (max_abs < 1.0)
+                    max_abs = 1.0;
+                auto_scale = ((double)th * 0.425) / max_abs;
+                auto_scale *= c->zoom;
+                /* `s->scale` (columna 5 del StaFile) NO entra aqui: el GTK lo
+                 * guarda en dScreenScale y no lo lee nunca (csntvp_data.c:209).
+                 * Multiplicarlo DESPUES de normalizar encoge la traza por ese
+                 * factor (0.005 => 200x => linea plana). Ver tests/test_norm.c. */
 
-            for (int px = 0; px < area_w; px++) {
-                double s_max, s_min;
+                cairo_save(cr);
+                cairo_rectangle(cr, TVQ_PANEL_WIDTH, y_top, area_w, th);
+                cairo_clip(cr);
+                cairo_set_source_rgb(cr, wave[0], wave[1], wave[2]);
+                cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
 
-                if (!s->cache.env_has[px])
-                    continue;
-                s_max = s->cache.env_max[px] * auto_scale;
-                s_min = s->cache.env_min[px] * auto_scale;
-                if (s_max - s_min < 2.0) {
-                    double avg = (s_max + s_min) / 2.0;
+                for (int px = 0; px < env_w; px++) {
+                    double s_max, s_min;
 
-                    s_max = avg + 1.0;
-                    s_min = avg - 1.0;
+                    if (!s->cache.env_has[px])
+                        continue;
+                    s_max = s->cache.env_max[px] * auto_scale;
+                    s_min = s->cache.env_min[px] * auto_scale;
+                    if (s_max - s_min < 2.0) {
+                        double avg = (s_max + s_min) / 2.0;
+
+                        s_max = avg + 1.0;
+                        s_min = avg - 1.0;
+                    }
+                    cairo_rectangle(cr, TVQ_PANEL_WIDTH + (double)px * col_w,
+                                    y_center - s_max, col_w, s_max - s_min);
                 }
-                cairo_rectangle(cr, TVQ_PANEL_WIDTH + px, y_center - s_max, 1.0,
-                                s_max - s_min);
+                cairo_fill(cr);
+                cairo_restore(cr);
             }
-            cairo_fill(cr);
-            cairo_restore(cr);
         }
 
         /* picadas */

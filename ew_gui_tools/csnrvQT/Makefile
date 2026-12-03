@@ -47,10 +47,10 @@ C_SRC := crv_config crv_arc crv_select crv_magmsg crv_mag crv_fmt crv_db crv_cor
 
 # Subconjunto PURO de common/ que necesita la capa C (sin GTK). Se compila in
 # situ: enlazar libewgui_gtk4.a meteria GTK.
-CW_PURE := ewgui_config ewgui_ring ewgui_db ewgui_db_ids ewgui_geo ewgui_overlay
+CW_PURE := ewgui_config ewgui_ring ewgui_db ewgui_db_ids ewgui_geo ewgui_overlay ewgui_export_cairo
 
 # Capa C++/Qt. Los .h con Q_OBJECT se mocan (UI_HDR); el resto no.
-UI_SRC := main crv_mainwindow crv_overlay_dialog
+UI_SRC := main crv_mainwindow
 UI_HDR := crv_mainwindow
 
 OBJ_C   := $(addprefix $(BUILDDIR)/c_,$(C_SRC:=.o))
@@ -121,12 +121,16 @@ $(BUILDDIR)/ui_%.o: ui/%.cxx | $(BUILDDIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILDDIR)/moc_%.cxx: ui/%.h | $(BUILDDIR)
-	$(QT_MOC) $(MOCFLAGS) $< -o $@
+	$(QT_MOC) $(MOCFLAGS) --output-dep-file --dep-file-path $(BUILDDIR)/$(@F).dep --dep-file-rule-name $@ $< -o $@
 
 $(BUILDDIR)/moc_%.o: $(BUILDDIR)/moc_%.cxx | $(BUILDDIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-../commonqt/build/libewguiqt.a:
+COMMONQT_DEPS := $(wildcard ../commonqt/src/*.cxx ../commonqt/include/ewguiqt/*.h \
+                            ../commonqt/Makefile ../common/src/*.c \
+                            ../common/include/ewgui/*.h)
+
+../commonqt/build/libewguiqt.a: $(COMMONQT_DEPS)
 	$(MAKE) -C ../commonqt
 
 # --- tests ---------------------------------------------------------------

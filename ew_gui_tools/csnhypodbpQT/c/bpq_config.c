@@ -585,6 +585,31 @@ static void print_pick_color(FILE *out, const char *key,
     fprintf(out, "%s %s%s\n", key, hex, sfx);
 }
 
+static CsnhypodbpPickOrigin map_origin(int origin)
+{
+    if (origin == 1) return CSNHYPODBP_PICK_AUTO;
+    if (origin == 2) return CSNHYPODBP_PICK_THEO;
+    return CSNHYPODBP_PICK_MANUAL;
+}
+
+void bpq_config_get_pick_color(const BpqConfig *c, int is_s, int origin,
+                               double rgb[3])
+{
+    const CsnhypodbpColorSet *set;
+    if (!c || !rgb) return;
+    set = is_s ? &c->colors_s : &c->colors_p;
+    csnhypodbp_color_resolve(set, map_origin(origin), rgb);
+}
+
+void bpq_config_set_pick_color(BpqConfig *c, int is_s, int origin,
+                               const double rgb[3])
+{
+    CsnhypodbpColorSet *set;
+    if (!c || !rgb) return;
+    set = is_s ? &c->colors_s : &c->colors_p;
+    csnhypodbp_color_set_override(set, map_origin(origin), rgb);
+}
+
 int bpq_config_print(const BpqConfig *c, FILE *out)
 {
     int i;

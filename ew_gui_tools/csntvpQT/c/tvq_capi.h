@@ -167,6 +167,7 @@ int  tvq_core_guide(const TvqCore *c, double *x);   /* 1 = visible, 0 = oculta *
 /* Color de un papel (0..TVQ_COLOUR_COUNT-1). */
 void tvq_core_get_colour(const TvqCore *c, int role, double rgb[3]);
 void tvq_core_set_colour(TvqCore *c, int role, const double rgb[3]);
+void tvq_core_set_dark(TvqCore *c, int dark);
 /* Bloque copiable al .d (paridad con LogColorConfig del GTK). */
 void tvq_core_print_colour_config(const TvqCore *c, FILE *out);
 
@@ -213,7 +214,7 @@ int tvq_pick_msg_format(char *out, size_t n, int type, int mod, int inst,
 /* Clic -> (fila, tiempo sismico). `x,y` en pixeles LOGICOS del lienzo;
  * `scroll_y` es el desplazamiento vertical de la lista de pistas.
  * 1 = dentro de la zona de trazas, 0 = panel izquierdo/fuera. */
-int tvq_core_hit(TvqCore *c, int x, int y, int w, int h, int scroll_y,
+int tvq_core_hit(TvqCore *c, double x, double y, int w, int h, int scroll_y,
                  int *row, double *t);
 
 /* Coloca una picada manual y la publica en OutRing si el anillo esta adjunto.

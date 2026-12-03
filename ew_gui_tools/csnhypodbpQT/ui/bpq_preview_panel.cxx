@@ -7,6 +7,7 @@
  */
 #include "bpq_preview_panel.h"
 
+#include <QApplication>
 #include <QButtonGroup>
 #include <QColor>
 #include <QFont>
@@ -19,6 +20,8 @@
 #include <QSizePolicy>
 #include <QStringList>
 #include <QVBoxLayout>
+
+#include "ewguiqt/theme.h"
 
 #include <cstring>
 
@@ -187,10 +190,21 @@ void BpqPreviewPanel::render(const CsnhypodbpPreviewVals &v, int prefMag)
         m_updating = false;
     }
 
+    const bool dark = qApp && ewguiqt::dark_mode(*qApp);
+    if (m_busy) {
+        QPalette bp = m_busy->palette();
+        bp.setColor(QPalette::WindowText,
+                    QColor(dark ? "#c792ea" : "#7a3ea8"));
+        m_busy->setPalette(bp);
+    }
+
     /* Estado por color del titulo, sin fondo amarillo/rojo. */
-    if (cand) m_title->setStyleSheet(QStringLiteral("color: #a02020;"));
+    if (cand)
+        m_title->setStyleSheet(dark ? QStringLiteral("color: #ff6b6b;")
+                                    : QStringLiteral("color: #a02020;"));
     else if (v.state == CSNHYPODBP_PREVIEW_CANDIDATE)
-        m_title->setStyleSheet(QStringLiteral("color: #8a5a00;"));
+        m_title->setStyleSheet(dark ? QStringLiteral("color: #ffb74d;")
+                                    : QStringLiteral("color: #8a5a00;"));
     else
         m_title->setStyleSheet(QString());
 

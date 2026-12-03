@@ -11,6 +11,22 @@
 #include "tvq_capi.h"
 #include "tvq_internal.h"
 
+int tvq_env_width(const TvqCore *c)
+{
+    int area_w;
+    double sc;
+    int ew;
+
+    if (!c)
+        return 0;
+    area_w = c->view_w - TVQ_PANEL_WIDTH;
+    if (area_w <= 0)
+        return 0;
+    sc = (c->view_scale > 0.0) ? c->view_scale : 1.0;
+    ew = (int)((double)area_w * sc + 0.5);
+    return (ew > 0) ? ew : 1;
+}
+
 void tvq_env_invalidate(TvqCore *c)
 {
     if (!c)

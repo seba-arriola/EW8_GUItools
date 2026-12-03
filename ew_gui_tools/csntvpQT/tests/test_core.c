@@ -59,6 +59,11 @@ int main(void)
     T_CHECK(row == 1, "hit resuelve la fila");
     T_CHECK(fabs(t - (l0 + (210.0 / 310.0) * 360.0)) < 0.01,
             "hit resuelve el tiempo");
+    /* H8: precision sub-pixel en x no se trunca a entero */
+    T_CHECK(tvq_core_hit(c, 300.5, 150.25, 400, 200, 0, &row, &t) == 1 && row == 1,
+            "hit sub-pixel resuelve la fila");
+    T_CHECK(fabs(t - (l0 + (210.5 / 310.0) * 360.0)) < 1e-6,
+            "hit conserva precision sub-pixel en x");
     T_CHECK(tvq_core_hit(c, 10, 150, 400, 200, 0, &row, &t) == 0,
             "el panel izquierdo no pica");
     T_CHECK(tvq_core_hit(c, 399, 199, 400, 200, 0, &row, &t) == 1,

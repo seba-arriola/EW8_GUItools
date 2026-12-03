@@ -115,5 +115,18 @@ else
     ok "sin CONTROL_RING en el arnés"
 fi
 
+# --- 5. --interact: orden por proxy, seleccion y pestanas -------------------
+"$fake" TEST_CTRL_RING "$fixtures/status_alive.txt" >/dev/null 2>&1
+inter=$( cd "$tmp/params" && \
+    QT_QPA_PLATFORM=offscreen ECQ_MODE=--interact ECQ_SELECT_PID=200 \
+    /usr/bin/timeout 30 "$bin" test_ctrl.d 2>/dev/null )
+expect "$inter" 'rows=2'
+expect "$inter" 'rings=2'
+expect "$inter" 'sorted_first=AA_probe'
+expect "$inter" 'selected_pid=200'
+expect "$inter" 'stop=1'
+expect "$inter" 'tab_cfg=1'
+expect "$inter" 'tab_status=1'
+
 echo "== paridad checks=$((nok + fail)) fallas=$fail =="
 [ "$fail" -eq 0 ] || exit 1

@@ -31,6 +31,6 @@ int    sev_db_refresh(SevDb *db, int hours,
 
 void sev_map_draw(cairo_t *cr, int width, int height,
                   const SevMap *m, const SevMapView *v,
-                  const SevSnapshot *s);
+                  const SevSnapshot *s, double dpr);
 
 #endif /* SEV_INTERNAL_H */

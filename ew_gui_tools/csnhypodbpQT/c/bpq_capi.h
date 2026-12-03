@@ -33,22 +33,23 @@ extern "C" {
 #  undef slots
 #  define slots bpq_slots_member
 #endif
-#include "csnhypodbp_group.h"     /* CsnhypodbpPick / CsnhypodbpSolution / parse / group */
-#include "csnhypodbp_statable.h"  /* CsnhypodbpStaRow / build / locate_picks */
-#include "csnhypodbp_trace.h"     /* CsnhypodbpColorSet / color_* / PickOrigin */
-#include "csnhypodbp_traces.h"    /* traces_per_screen_norm */
-#include "csnhypodbp_view.h"      /* CsnhypodbpView / ticks / parse_color */
+#include "../../csnhypodbp/csnhypodbp_group.h"     /* CsnhypodbpPick / CsnhypodbpSolution / parse / group */
+#include "../../csnhypodbp/csnhypodbp_statable.h"  /* CsnhypodbpStaRow / build / locate_picks */
+#include "../../csnhypodbp/csnhypodbp_trace.h"     /* CsnhypodbpColorSet / color_* / PickOrigin */
+#include "../../csnhypodbp/csnhypodbp_traces.h"    /* traces_per_screen_norm */
+#include "../../csnhypodbp/csnhypodbp_view.h"      /* CsnhypodbpView / ticks / parse_color */
 #include "bpq_tt1d.h"             /* BpqTt1dSel: bandas de la P teorica */
-#include "csnhypodbp_mapview.h"   /* CsnhypodbpMapPt / Frame / constants */
-#include "csnhypodbp_profile.h"   /* CsnhypodbpProfiles / ProfileLine */
-#include "csnhypodbp_magcfg.h"    /* CsnhypodbpMagCfg */
-#include "csnhypodbp_magrow.h"    /* CsnhypodbpMagRow / build */
-#include "csnhypodbp_filtercfg.h" /* CsnhypodbpFilterCfg */
-#include "csnhypodbp_locator.h"   /* CsnhypodbpLocator */
-#include "csnhypodbp_preview.h"   /* CsnhypodbpPreviewVals */
-#include "csnhypodbp_search.h"    /* CsnhypodbpSearch */
-#include "csnhypodbp_manual.h"    /* CsnhypodbpManualPick */
-#include "csnhypodbp_locate.h"    /* CsnhypodbpTrace / MagOut / locate_run */
+#include "../../csnhypodbp/csnhypodbp_mapview.h"   /* CsnhypodbpMapPt / Frame / constants */
+#include "../../csnhypodbp/csnhypodbp_profile.h"   /* CsnhypodbpProfiles / ProfileLine */
+#include "../../csnhypodbp/csnhypodbp_magcfg.h"    /* CsnhypodbpMagCfg */
+#include "../../csnhypodbp/csnhypodbp_magrow.h"    /* CsnhypodbpMagRow / build */
+#include "../../csnhypodbp/csnhypodbp_magsta.h"    /* CsnhypodbpMagStaStore */
+#include "../../csnhypodbp/csnhypodbp_filtercfg.h" /* CsnhypodbpFilterCfg */
+#include "../../csnhypodbp/csnhypodbp_locator.h"   /* CsnhypodbpLocator */
+#include "../../csnhypodbp/csnhypodbp_preview.h"   /* CsnhypodbpPreviewVals */
+#include "../../csnhypodbp/csnhypodbp_search.h"    /* CsnhypodbpSearch */
+#include "../../csnhypodbp/csnhypodbp_manual.h"    /* CsnhypodbpManualPick */
+#include "../../csnhypodbp/csnhypodbp_locate.h"    /* CsnhypodbpTrace / MagOut / locate_run */
 #ifdef __cplusplus
 #  undef slots
 #  define slots Q_SLOTS            /* restaurar el macro de Qt */
@@ -253,6 +254,11 @@ int        bpq_config_check_profiles(const BpqConfig *c, FILE *out);
 /* Helpers de la version del modulo / test de paridad. */
 int        bpq_config_has_key(const BpqConfig *c, const char *key);
 const char *bpq_config_state_dir(const BpqConfig *c);
+/* origin: 0=M, 1=A, 2=Teo */
+void       bpq_config_get_pick_color(const BpqConfig *c, int is_s, int origin,
+                                     double rgb[3]);
+void       bpq_config_set_pick_color(BpqConfig *c, int is_s, int origin,
+                                     const double rgb[3]);
 
 /* ---------------------------------------------------------------------------
  * Lienzos (cairo vive en c/, nunca en ui/)
@@ -309,9 +315,19 @@ typedef struct {
 
 /* Overlays y perfiles (cairo queda en c/): la UI los crea una vez. */
 typedef struct BpqMap BpqMap;
+typedef struct {
+    char     name[128];
+    int      visible;
+    unsigned rgb;
+    int      polylines;
+    int      vertices;
+} BpqLayerInfo;
 BpqMap    *bpq_map_new(const BpqConfig *cfg);
 void       bpq_map_free(BpqMap *m);
 int        bpq_map_nlayers(const BpqMap *m);
+int        bpq_map_layer_info(const BpqMap *m, int i, BpqLayerInfo *out);
+int        bpq_map_set_visible(BpqMap *m, int i, int visible);
+void       bpq_map_reload(BpqMap *m);
 
 /* Carga slab<name>.tmp + topo<name>.tmp del perfil `index` del .d. */
 BpqProfileData *bpq_profile_load(const BpqConfig *cfg, int index,
@@ -358,6 +374,8 @@ void bpq_profile_zoom_at(BpqProfileCtx *c, int w, int h, double mx, double my,
  * pick y los tests para verificar el encuadre. 0 OK, -1 area no dibujable. */
 int  bpq_profile_project(const BpqProfileCtx *c, int w, int h,
                          double lon, double depth, double *sx, double *sy);
+int  bpq_profile_hit_test(const BpqProfileCtx *c, int w, int h,
+                          double mx, double my, double tol);
 
 /* --- ondas (fase 3): store -> SDS ---------------------------------------- *
  *
@@ -1085,6 +1103,18 @@ int    bpq_db_load_recent(BpqDb *db, const BpqConfig *cfg, BpqEvents *store,
 int    bpq_db_search(BpqDb *db, const BpqConfig *cfg, BpqEvents *store,
                      double t_min, double t_max, int limit,
                      char *err, size_t errn);
+
+typedef struct {
+    double t_min, t_max;
+    int    limit;
+    int    have_lat;   double lat_min,   lat_max;
+    int    have_lon;   double lon_min,   lon_max;
+    int    have_depth; double depth_min, depth_max;
+    int    have_mag;   double mag_min,   mag_max;
+} BpqSearchParams;
+
+int    bpq_db_search_ex(BpqDb *db, const BpqConfig *cfg, BpqEvents *store,
+                        const BpqSearchParams *p, char *err, size_t errn);
 /* Magnitudes por estacion de un origen y una magnitud (ML/Mwp/Mb/Ms). */
 int    bpq_db_mag_stations(BpqDb *db, const char *origin_id, int kind,
                            CsnhypodbpMagIn *out, int max);

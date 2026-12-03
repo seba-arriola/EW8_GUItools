@@ -29,7 +29,7 @@ public:
             if (m_map && m_view) {
                 sev_map_paint_bgra(m_map, m_view,
                                    m_snap ? m_snap : &m_empty,
-                                   bgra, w, h, stride);
+                                   bgra, w, h, stride, devicePixelRatioF());
             }
         });
     }

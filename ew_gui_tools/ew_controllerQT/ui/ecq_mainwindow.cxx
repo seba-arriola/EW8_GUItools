@@ -81,7 +81,8 @@ void set_cell(QStandardItemModel *m, int row, int col, const QString &text)
         it->setEditable(false);
         m->setItem(row, col, it);
     }
-    it->setText(text);
+    if (it->text() != text)
+        it->setText(text);
 }
 
 } /* namespace */
@@ -183,6 +184,7 @@ void EcqMainWindow::buildUi()
                                0 /* desempate por Module */);
     m_modView->setModel(m_modProxy);
     ewguiqt::wire_header_sort(m_modView, m_modProxy, 0);
+    m_modFit = new ewguiqt::ColumnFitter(m_modView, 10, -1, m_modView);
     connect(m_modView->selectionModel(), &QItemSelectionModel::selectionChanged,
             this, &EcqMainWindow::onSelectionChanged);
     mv->addWidget(m_modView, 1);
@@ -276,6 +278,7 @@ void EcqMainWindow::buildUi()
                                  ewguiqt::SortKind::Number});
     m_ringView->setModel(m_ringProxy);
     ewguiqt::wire_header_sort(m_ringView, m_ringProxy, 0);
+    m_ringFit = new ewguiqt::ColumnFitter(m_ringView, 10, -1, m_ringView);
     rv->addWidget(m_ringView, 1);
     right->addWidget(ringsPage);
 
@@ -364,6 +367,10 @@ void EcqMainWindow::applyTable(bool force)
     }
 
     selectPid(selPid);
+    if (m_modFit)
+        m_modFit->fit();
+    if (m_ringFit)
+        m_ringFit->fit();
 }
 
 void EcqMainWindow::applyButtons()
@@ -446,8 +453,14 @@ void EcqMainWindow::onTick()
         return;
 
     const time_t now = time(nullptr);
-    if (ecq_ring_attached(m_core))
+    if (ecq_ring_attached(m_core)) {
         (void)ecq_tick(m_core, now);
+        if (ecq_should_quit(m_core)) {
+            m_quitting = true;
+            close();
+            return;
+        }
+    }
 
     const int nr = ecq_noreply(m_core, now);
     if (nr == m_lastNoreply)
@@ -476,19 +489,19 @@ int EcqMainWindow::selectedPid() const
 {
     if (!m_modView || !m_modView->selectionModel())
         return 0;
-    const QModelIndex idx = m_modView->selectionModel()->currentIndex();
-    if (!idx.isValid())
+    const QModelIndexList rows = m_modView->selectionModel()->selectedRows(1);
+    if (rows.isEmpty())
         return 0;
-    return m_modProxy->index(idx.row(), 1).data().toInt();
+    return rows.first().data().toInt();
 }
 
 void EcqMainWindow::selectPid(int pid)
 {
     if (!m_modView)
         return;
+    bool found = false;
     {
         QSignalBlocker block(m_modView->selectionModel());
-        bool found = false;
         if (pid > 0) {
             for (int r = 0; r < m_modProxy->rowCount(); ++r) {
                 if (m_modProxy->index(r, 1).data().toInt() == pid) {
@@ -499,13 +512,15 @@ void EcqMainWindow::selectPid(int pid)
                 }
             }
         }
-        if (!found)
+        if (!found) {
             m_modView->clearSelection();
+            m_modView->setCurrentIndex(QModelIndex());
+        }
     }
     /* La seleccion programatica no emite selectionChanged (va bloqueada para no
      * reentrar en el rebuild): el estado del core y los botones se sincronizan
      * aqui, o `ECQ_SELECT_PID` dejaria los botones del estado anterior. */
-    (void)ecq_select_pid(m_core, pid);
+    (void)ecq_select_pid(m_core, found ? pid : 0);
     applyButtons();
 }
 
@@ -559,6 +574,9 @@ void EcqMainWindow::onStart()   { confirmAction(ECQ_ACT_START); }
 
 void EcqMainWindow::onReconfig()
 {
+    if (!ewguiqt::confirm(this,
+            tr("Send RECONFIG to startstop (re-reads params and restarts statmgr)?")))
+        return;
     char detail[128] = "";
     if (ecq_action(m_core, ECQ_ACT_RECONFIG, 0, detail, sizeof(detail)) != 0) {
         applyStatusText(tr("Not connected to the control ring."));
@@ -625,6 +643,12 @@ void EcqMainWindow::onPickCfg()
     if (chosen < 0 || chosen >= index.size())
         return;
 
+    if (m_cfgFile && ecq_cfg_dirty(m_cfgFile)) {
+        if (!ewguiqt::confirm(this,
+                tr("There are unsaved changes in the configuration. Discard them?")))
+            return;
+    }
+
     const EcqRow *r = &t->mods[index.at(chosen)];
     if (m_cfgFile) {
         ecq_cfg_free(m_cfgFile);
@@ -632,7 +656,7 @@ void EcqMainWindow::onPickCfg()
     }
     m_cfgName = QString::fromUtf8(r->cfgfile);
     m_cfgPid = r->pid;
-    m_cfgPick->setText(QString::fromUtf8(r->name));
+    m_cfgPick->setText(labels.at(chosen));
 
     char err[512] = "";
     m_cfgFile = ecq_cfg_open(r->cfgfile, err, sizeof(err));
@@ -659,9 +683,11 @@ void EcqMainWindow::rebuildCfgGrid()
         return;
 
     for (int v = 0; v < ecq_cfg_nvars(m_cfgFile); ++v) {
-        auto *key = new QLabel(QStringLiteral("<b>%1</b>")
-                                   .arg(QString::fromUtf8(ecq_cfg_key(m_cfgFile, v))));
-        key->setTextFormat(Qt::RichText);
+        auto *key = new QLabel(QString::fromUtf8(ecq_cfg_key(m_cfgFile, v)));
+        key->setTextFormat(Qt::PlainText);
+        QFont kf = key->font();
+        kf.setBold(true);
+        key->setFont(kf);
         auto *edit = new QLineEdit(QString::fromUtf8(ecq_cfg_value(m_cfgFile, v)));
         edit->setMaxLength(512);
         connect(edit, &QLineEdit::textEdited, this, &EcqMainWindow::onCfgEdited);
@@ -732,6 +758,11 @@ void EcqMainWindow::onCfgReload()
 {
     if (m_cfgName.isEmpty())
         return;
+    if (m_cfgFile && ecq_cfg_dirty(m_cfgFile)) {
+        if (!ewguiqt::confirm(this,
+                tr("There are unsaved changes in the configuration. Discard them?")))
+            return;
+    }
     if (m_cfgFile) {
         ecq_cfg_free(m_cfgFile);
         m_cfgFile = nullptr;
@@ -778,6 +809,7 @@ void EcqMainWindow::onPickLog()
     if (chosen < 0 || chosen >= pids.size())
         return;
     m_logPid = pids.at(chosen);
+    m_logPick->setText(labels.at(chosen));
     refreshLog();
 }
 
@@ -805,7 +837,7 @@ void EcqMainWindow::refreshLog()
 
 void EcqMainWindow::closeEvent(QCloseEvent *ev)
 {
-    if (m_cfgFile && ecq_cfg_dirty(m_cfgFile)) {
+    if (!m_quitting && m_cfgFile && ecq_cfg_dirty(m_cfgFile)) {
         if (!ewguiqt::confirm(this,
                 tr("There are unsaved changes in the configuration. Discard them?"))) {
             ev->ignore();
@@ -845,18 +877,27 @@ QString EcqMainWindow::dumpTree() const
                .arg(QString::fromUtf8(t->hostname), QString::fromUtf8(t->start),
                     QString::fromUtf8(t->current), QString::fromUtf8(t->disk),
                     QString::fromUtf8(t->version));
-    for (int i = 0; i < t->nmods; ++i)
-        out += QStringLiteral("row \"%1|%2|%3|%4|%5\"\n")
-                   .arg(QString::fromUtf8(t->mods[i].name))
-                   .arg(t->mods[i].pid)
-                   .arg(QString::fromUtf8(t->mods[i].status))
-                   .arg(QString::fromUtf8(t->mods[i].details))
-                   .arg(QString::fromUtf8(t->mods[i].cfgfile));
-    for (int i = 0; i < t->nrings; ++i)
-        out += QStringLiteral("ring \"%1|%2|%3\"\n")
-                   .arg(QString::fromUtf8(t->rings[i].name))
-                   .arg(t->rings[i].key)
-                   .arg(t->rings[i].size);
+    if (m_modProxy) {
+        for (int r = 0; r < m_modProxy->rowCount(); ++r) {
+            const QString name = m_modProxy->index(r, 0).data().toString();
+            const QString pids = m_modProxy->index(r, 1).data().toString();
+            const QString status = m_modProxy->index(r, 2).data().toString();
+            const QString details = m_modProxy->index(r, 3).data().toString();
+            const int rpid = pids.toInt();
+            const EcqRow *er = (rpid > 0) ? rowOfPid(rpid) : nullptr;
+            const QString cfg = er ? QString::fromUtf8(er->cfgfile) : QString();
+            out += QStringLiteral("row \"%1|%2|%3|%4|%5\"\n")
+                       .arg(name, pids, status, details, cfg);
+        }
+    }
+    if (m_ringProxy) {
+        for (int r = 0; r < m_ringProxy->rowCount(); ++r) {
+            out += QStringLiteral("ring \"%1|%2|%3\"\n")
+                       .arg(m_ringProxy->index(r, 0).data().toString(),
+                            m_ringProxy->index(r, 1).data().toString(),
+                            m_ringProxy->index(r, 2).data().toString());
+        }
+    }
 
     const int pid = selectedPid();
     const EcqRow *r = rowOfPid(pid);
@@ -915,4 +956,44 @@ bool EcqMainWindow::saveShot(const QString &path)
 {
     const QPixmap pm = grab();
     return pm.save(path);
+}
+
+QString EcqMainWindow::runInteractTest()
+{
+    QString out;
+    const int nrows = m_modProxy ? m_modProxy->rowCount() : 0;
+    const int nrings = m_ringProxy ? m_ringProxy->rowCount() : 0;
+    out += QStringLiteral("rows=%1\nrings=%2\n").arg(nrows).arg(nrings);
+
+    if (m_modProxy && nrows > 0) {
+        m_modProxy->sort(0, Qt::AscendingOrder);
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        out += QStringLiteral("sorted_first=%1\n")
+                   .arg(m_modProxy->index(0, 0).data().toString());
+
+        int pid = selectedPid();
+        if (pid <= 0) {
+            pid = m_modProxy->index(0, 1).data().toInt();
+            selectPid(pid);
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
+        out += QStringLiteral("selected_pid=%1\n").arg(selectedPid());
+    }
+    if (m_btnStop)
+        out += QStringLiteral("stop=%1\n").arg(m_btnStop->isEnabled() ? 1 : 0);
+    if (m_btnStart)
+        out += QStringLiteral("start=%1\n").arg(m_btnStart->isEnabled() ? 1 : 0);
+    if (m_btnRestart)
+        out += QStringLiteral("restart=%1\n").arg(m_btnRestart->isEnabled() ? 1 : 0);
+    if (m_btnReconfig)
+        out += QStringLiteral("reconfig=%1\n").arg(m_btnReconfig->isEnabled() ? 1 : 0);
+    if (m_tabs) {
+        m_tabs->setCurrentIndex(1);
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        out += QStringLiteral("tab_cfg=%1\n").arg(m_tabs->currentIndex() == 1 ? 1 : 0);
+        m_tabs->setCurrentIndex(0);
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        out += QStringLiteral("tab_status=%1\n").arg(m_tabs->currentIndex() == 0 ? 1 : 0);
+    }
+    return out;
 }

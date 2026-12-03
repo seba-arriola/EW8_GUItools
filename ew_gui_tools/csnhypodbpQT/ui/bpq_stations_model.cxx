@@ -3,8 +3,11 @@
  */
 #include "bpq_stations_model.h"
 
+#include <QApplication>
 #include <QColor>
 #include <QString>
+
+#include "ewguiqt/theme.h"
 
 #include <cmath>
 
@@ -103,8 +106,10 @@ QVariant BpqStationsModel::data(const QModelIndex &ix, int role) const
     const CsnhypodbpStaRow &r = m_rows.at(i);
     const CsnhypodbpStaPick &pk = (phase == 0) ? r.p : r.s;
 
-    if (role == Qt::CheckStateRole && ix.column() == ColStation)
+    if (role == Qt::CheckStateRole && ix.column() == ColStation) {
+        if (!pk.present) return QVariant();
         return int(isChecked(ix.row()) ? Qt::Checked : Qt::Unchecked);
+    }
 
     if (role == Qt::DisplayRole) {
         switch (ix.column()) {
@@ -128,12 +133,17 @@ QVariant BpqStationsModel::data(const QModelIndex &ix, int role) const
     }
 
     if (role == Qt::ForegroundRole && ix.column() == ColStat && pk.present) {
+        const bool dark = qApp && ewguiqt::dark_mode(*qApp);
         /* Manual en azul, automatica en gris: se distinguen de un vistazo. */
-        if (pk.origin == 'M') return QColor(0x14, 0x54, 0xa8);
-        if (pk.origin == 'A') return QColor(0x60, 0x60, 0x60);
+        if (pk.origin == 'M')
+            return dark ? QColor(0x64, 0xb5, 0xf6) : QColor(0x14, 0x54, 0xa8);
+        if (pk.origin == 'A')
+            return dark ? QColor(0xb0, 0xb0, 0xb0) : QColor(0x60, 0x60, 0x60);
     }
-    if (role == Qt::ForegroundRole && !pk.present)
-        return QColor(0xa0, 0xa0, 0xa0);
+    if (role == Qt::ForegroundRole && !pk.present) {
+        const bool dark = qApp && ewguiqt::dark_mode(*qApp);
+        return dark ? QColor(0x78, 0x78, 0x78) : QColor(0xa0, 0xa0, 0xa0);
+    }
 
     return QVariant();
 }
@@ -155,8 +165,14 @@ Qt::ItemFlags BpqStationsModel::flags(const QModelIndex &ix) const
 {
     Qt::ItemFlags f = QAbstractTableModel::flags(ix);
 
-    if (ix.isValid() && ix.column() == ColStation)
-        f |= Qt::ItemIsUserCheckable;
+    if (ix.isValid() && ix.column() == ColStation &&
+        ix.row() >= 0 && ix.row() < m_rows.size() * 2) {
+        const int i = ix.row() / 2;
+        const int phase = ix.row() % 2;
+        const CsnhypodbpStaPick &pk = (phase == 0) ? m_rows.at(i).p : m_rows.at(i).s;
+        if (pk.present)
+            f |= Qt::ItemIsUserCheckable;
+    }
     return f;
 }
 
@@ -167,6 +183,12 @@ bool BpqStationsModel::setData(const QModelIndex &ix, const QVariant &value,
         ix.column() != ColStation || ix.row() < 0 ||
         ix.row() >= m_on.size())
         return false;
+    {
+        const int i = ix.row() / 2;
+        const int phase = ix.row() % 2;
+        const CsnhypodbpStaPick &pk = (phase == 0) ? m_rows.at(i).p : m_rows.at(i).s;
+        if (!pk.present) return false;
+    }
     {
         const unsigned char on = (value.toInt() == Qt::Checked) ? 1 : 0;
 

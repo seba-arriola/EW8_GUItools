@@ -21,16 +21,21 @@
 #include "bpq_stations_model.h"
 #include "bpq_wave_worker.h"
 
+#include "ewguiqt/export_dialog.h"
+#include "ewguiqt/list_select.h"
+#include "ewguiqt/overlay_dialog.h"
 #include "ewguiqt/table.h"
+#include "ewguiqt/theme.h"
 
 #include <QAction>
 #include <QAbstractItemView>
 #include <QAbstractSpinBox>
 #include <QApplication>
 #include <QCheckBox>
-#include <QComboBox>
+#include <QColorDialog>
 #include <QCoreApplication>
 #include <QCursor>
+#include <QDialogButtonBox>
 #include <QEvent>
 #include <QFile>
 #include <QFileDialog>
@@ -727,16 +732,11 @@ void BpqMainWindow::openData()
             [this](double factor, double x, double y) {
         const double d = m_mapPlan->devicePixelRatioF();
         m_mapUserView = true;
-        bpq_map_zoom_at(&m_mapCtx, int(m_mapPlan->width() * d),
-                        int(m_mapPlan->height() * d), x * d, y * d, factor);
+        bpq_map_zoom_at(&m_mapCtx, qRound(m_mapPlan->width() * d),
+                        qRound(m_mapPlan->height() * d), x * d, y * d, factor);
         m_mapPlan->requestRepaint();
     });
-    connect(m_mapPlan, &BpqCanvasWidget::clicked, this,
-            [this](double x, double y) {
-        const double d = m_mapPlan->devicePixelRatioF();
-        const int idx = bpq_map_hit_test(&m_mapCtx, int(m_mapPlan->width() * d),
-                                         int(m_mapPlan->height() * d),
-                                         x * d, y * d, 10.0 * d);
+    auto selectOriginByPt = [this](int idx) {
         if (idx < 0 || idx >= m_npts) return;
         const int row = m_originsModel->rowForSolution(m_ptSol[idx]);
         if (row < 0) return;
@@ -749,6 +749,14 @@ void BpqMainWindow::openData()
 
             if (vrow >= 0) m_originsView->selectRow(vrow);  /* pinta el verde */
         }
+    };
+    connect(m_mapPlan, &BpqCanvasWidget::clicked, this,
+            [this, selectOriginByPt](double x, double y) {
+        const double d = m_mapPlan->devicePixelRatioF();
+        const int idx = bpq_map_hit_test(&m_mapCtx, qRound(m_mapPlan->width() * d),
+                                         qRound(m_mapPlan->height() * d),
+                                         x * d, y * d, 10.0 * d);
+        selectOriginByPt(idx);
     });
     connect(m_mapProf, &BpqCanvasWidget::dragged, this,
             [this](double dx, double dy) {
@@ -765,6 +773,14 @@ void BpqMainWindow::openData()
         bpq_profile_zoom_at(&m_profCtx, int(m_mapProf->width() * d),
                             int(m_mapProf->height() * d), x * d, y * d, factor);
         m_mapProf->requestRepaint();
+    });
+    connect(m_mapProf, &BpqCanvasWidget::clicked, this,
+            [this, selectOriginByPt](double x, double y) {
+        const double d = m_mapProf->devicePixelRatioF();
+        const int idx = bpq_profile_hit_test(&m_profCtx, int(m_mapProf->width() * d),
+                                             int(m_mapProf->height() * d),
+                                             x * d, y * d, 10.0 * d);
+        selectOriginByPt(idx);
     });
 
     /* Trazas: rueda = zoom temporal alrededor del cursor y dos clics = zoom al
@@ -950,8 +966,9 @@ void BpqMainWindow::refreshPanels()
     m_mapCtx.bg_h = m_mapImage.height();
     m_mapCtx.bg_stride = int(m_mapImage.bytesPerLine());
 
-    cw = qMax(60, m_mapPlan->width());
-    ch = qMax(60, m_mapPlan->height());
+    const double dpr = (m_mapCtx.dpr > 0.0) ? m_mapCtx.dpr : 1.0;
+    cw = qMax(60, qRound(m_mapPlan->width() * dpr));
+    ch = qMax(60, qRound(m_mapPlan->height() * dpr));
     {
         double z = 1.0, cx = 0.0, cy = 0.0;
         int ok;
@@ -962,10 +979,10 @@ void BpqMainWindow::refreshPanels()
             ok = -1;
         } else if (m_npts > 0) {
             m_mapCtx.pan_x = m_mapCtx.pan_y = 0.0;   /* vista nueva, sin paneo */
-            ok = bpq_map_fit(m_cfg, &m_mapCtx, cw, ch, 12.0, &z, &cx, &cy);
+            ok = bpq_map_fit(m_cfg, &m_mapCtx, cw, ch, 12.0 * dpr, &z, &cx, &cy);
         } else {
             m_mapCtx.pan_x = m_mapCtx.pan_y = 0.0;
-            bpq_map_fit_world(&m_mapCtx, cw, ch, 8.0, &z, &cx, &cy);
+            bpq_map_fit_world(&m_mapCtx, cw, ch, 8.0 * dpr, &z, &cx, &cy);
             ok = 0;
         }
         if (ok == 0) {
@@ -1676,11 +1693,6 @@ static bool isTextInputWidget(const QWidget *w)
         qobject_cast<const QPlainTextEdit *>(w) ||
         qobject_cast<const QAbstractSpinBox *>(w))
         return true;
-    {
-        const QComboBox *cb = qobject_cast<const QComboBox *>(w);
-
-        if (cb && cb->isEditable()) return true;
-    }
     return false;
 }
 
@@ -1776,6 +1788,7 @@ bool BpqMainWindow::eventFilter(QObject *obj, QEvent *ev)
 bool BpqMainWindow::handlePickingKey(QKeyEvent *ke)
 {
     if (!ke) return false;
+    if (!m_tabs || m_tabs->currentIndex() != 1) return false;
     if (!m_subtabs || m_subtabs->currentIndex() != 0) return false;
     if (focusIsTextInput() || QApplication::activeModalWidget()) return false;
 
@@ -2211,6 +2224,10 @@ bool BpqMainWindow::applyFilterKey(int key)
     if (sk >= 'A' && sk <= 'Z') sk = char(sk + 32);
     if (sk && sk == k) {
         m_staltaOn = !m_staltaOn;
+        if (m_staltaAction) {
+            QSignalBlocker b(m_staltaAction);
+            m_staltaAction->setChecked(m_staltaOn);
+        }
         rebuildStalta();
         updateTracesContext();
         if (m_waves) m_waves->requestRepaint();
@@ -2238,6 +2255,10 @@ void BpqMainWindow::openFilters()
     if (dlg.exec() != QDialog::Accepted) return;
     m_phaseZero = dlg.phaseZero();   /* antes de reaplicar: filterOne lo usa */
     m_staltaOn = dlg.stalta();
+    if (m_staltaAction) {
+        QSignalBlocker b(m_staltaAction);
+        m_staltaAction->setChecked(m_staltaOn);
+    }
     applyFilter(dlg.selected());
 }
 
@@ -2352,16 +2373,57 @@ void BpqMainWindow::buildPickingBar(QWidget *parent, QVBoxLayout *lay)
     });
     hb->addWidget(m_editFix, 0);
 
-    m_locCombo = new QComboBox(bar);
-    m_locCombo->setObjectName(QStringLiteral("locator_combo"));
-    m_locCombo->setToolTip(QStringLiteral("localizador activo (locator del .d)"));
-    for (int i = 0; i < m_cfg->n_locators; i++) {
-        m_locCombo->addItem(QString::fromUtf8(m_cfg->locators[i].name));
-        if (m_cfg->active_locator[0] &&
-            std::strcmp(m_cfg->locators[i].name, m_cfg->active_locator) == 0)
-            m_locCombo->setCurrentIndex(i);
+    m_activeLoc.clear();
+    if (m_cfg && m_cfg->n_locators > 0) {
+        m_activeLoc = QString::fromUtf8(m_cfg->locators[0].name);
+        if (m_cfg->active_locator[0]) {
+            for (int i = 0; i < m_cfg->n_locators; i++) {
+                if (std::strcmp(m_cfg->locators[i].name, m_cfg->active_locator) == 0) {
+                    m_activeLoc = QString::fromUtf8(m_cfg->locators[i].name);
+                    break;
+                }
+            }
+        }
     }
-    hb->addWidget(m_locCombo, 0);
+    m_locBox = new QLineEdit(m_activeLoc, bar);
+    m_locBox->setObjectName(QStringLiteral("locator_box"));
+    m_locBox->setReadOnly(true);
+    m_locBox->setFocusPolicy(Qt::NoFocus);
+    m_locBox->setToolTip(QStringLiteral("localizador activo (locator del .d)"));
+    {
+        int maxW = 80;
+        if (m_cfg) {
+            for (int i = 0; i < m_cfg->n_locators; i++) {
+                const QString n = QString::fromUtf8(m_cfg->locators[i].name);
+                maxW = qMax(maxW, m_locBox->fontMetrics().horizontalAdvance(n) + 18);
+            }
+        }
+        m_locBox->setFixedWidth(maxW);
+    }
+    hb->addWidget(m_locBox, 0);
+
+    m_locPickBtn = new QPushButton(QStringLiteral("locators"), bar);
+    m_locPickBtn->setObjectName(QStringLiteral("locators_button"));
+    m_locPickBtn->setToolTip(QStringLiteral("elegir localizador activo"));
+    m_locPickBtn->setEnabled(m_cfg && m_cfg->n_locators > 0);
+    connect(m_locPickBtn, &QPushButton::clicked, this, [this]() {
+        if (!m_cfg || m_cfg->n_locators <= 0) return;
+        QStringList labels;
+        int cur = 0;
+        labels.reserve(m_cfg->n_locators);
+        for (int i = 0; i < m_cfg->n_locators; i++) {
+            const QString n = QString::fromUtf8(m_cfg->locators[i].name);
+            labels.append(n);
+            if (n == m_activeLoc) cur = i;
+        }
+        const int chosen = ewguiqt::ListSelectDialog::pick(
+            this, QStringLiteral("Locators"), labels, cur);
+        if (chosen >= 0 && chosen < labels.size()) {
+            m_activeLoc = labels.at(chosen);
+            if (m_locBox) m_locBox->setText(m_activeLoc);
+        }
+    });
+    hb->addWidget(m_locPickBtn, 0);
 
     m_locBtn = new QPushButton(QStringLiteral("locate"), bar);
     m_locBtn->setObjectName(QStringLiteral("locate_button"));
@@ -2415,8 +2477,7 @@ void BpqMainWindow::locateNow()
         const int mm = (m_chkM && m_chkM->isChecked()) ? 1 : 0;
         const int tm = (m_chkT && m_chkT->isChecked()) ? 1 : 0;
         const double fix = fixDepthKm();
-        QByteArray loc = m_locCombo ? m_locCombo->currentText().toUtf8()
-                                    : QByteArray();
+        QByteArray loc = m_activeLoc.toUtf8();
         QVector<BpqFetchReq> magReq;
         QVector<CsnhypodbpMagOvrRow> magOvr;
         CsnhypodbpMagOvrRow obuf[600];
@@ -2525,7 +2586,7 @@ void BpqMainWindow::tickLocate()
     renderPreview();
     statusBar()->showMessage(
         QStringLiteral("calculando %1... %2 s")
-            .arg(m_locCombo ? m_locCombo->currentText() : QStringLiteral("locate"))
+            .arg(m_activeLoc.isEmpty() ? QStringLiteral("locate") : m_activeLoc)
             .arg((qint64)(m_locTimer.elapsed() / 1000)),
         0);
 }
@@ -2624,8 +2685,8 @@ void BpqMainWindow::renderPreview()
     CsnhypodbpPreviewVals v;
     int pi = pinnedSolutionIndex();
     if (pi < 0) pi = (m_mapCtx.selected >= 0) ? m_mapCtx.selected : m_pref;
-    const QByteArray loc = (m_locCombo && !m_locCombo->currentText().isEmpty())
-                               ? m_locCombo->currentText().toUtf8()
+    const QByteArray loc = !m_activeLoc.isEmpty()
+                               ? m_activeLoc.toUtf8()
                                : QByteArray("csnloc");
     const QString piKey = (m_curEv && pi >= 0 && pi < m_npts)
                               ? solKey(bpq_event_sol(m_curEv, m_ptSol[pi]))
@@ -3224,6 +3285,7 @@ void BpqMainWindow::calculateMagnitudes(bool allKinds)
     m_magMask = kindMask;
     const quint64 id = ++m_magJob;
     if (m_magCalc) m_magCalc->setEnabled(false);
+    if (m_magCalcAll) m_magCalcAll->setEnabled(false);
     statusBar()->showMessage(QStringLiteral("magnitudes: calculando…"), 0);
 
     BpqLocateWorker *w = m_locWorker;
@@ -3242,6 +3304,7 @@ void BpqMainWindow::magFinished(quint64 job, bool ok, CsnhypodbpMagOut *out,
     }
     m_magBusy = false;
     if (m_magCalc) m_magCalc->setEnabled(true);
+    if (m_magCalcAll) m_magCalcAll->setEnabled(true);
 
     if (ok && out && bpq_mag_result_ok_mask(out, m_magMask)) {
         std::memcpy(&m_candMag, out, sizeof(m_candMag));
@@ -3570,10 +3633,15 @@ bool BpqMainWindow::runLocateForTest()
     if (m_chkA) m_chkA->setChecked(mask.contains(QLatin1Char('A')));
     if (m_chkM) m_chkM->setChecked(mask.contains(QLatin1Char('M')));
     if (m_chkT) m_chkT->setChecked(mask.contains(QLatin1Char('T')));
-    if (l && l[0] && m_locCombo) {
-        const int idx = m_locCombo->findText(QString::fromUtf8(l));
-
-        if (idx >= 0) m_locCombo->setCurrentIndex(idx);
+    if (l && l[0] && m_cfg) {
+        const QString target = QString::fromUtf8(l);
+        for (int i = 0; i < m_cfg->n_locators; i++) {
+            if (target == QString::fromUtf8(m_cfg->locators[i].name)) {
+                m_activeLoc = target;
+                if (m_locBox) m_locBox->setText(m_activeLoc);
+                break;
+            }
+        }
     }
 
     if (qgetenv("BPQ_LOCATE_FAIL") == QByteArray("1")) {
@@ -4881,8 +4949,46 @@ void BpqMainWindow::searchEvents()
     }
 
     QString err;
-    const int maxe = dlg.maxEvents();
-    const int nev = applySearch(t0, t1, maxe, &err);
+    BpqSearchParams params{};
+    params.t_min = t0;
+    params.t_max = t1;
+    params.limit = dlg.maxEvents();
+
+    auto parseOptRange = [this](const QString &sMin, const QString &sMax,
+                                const char *name, double defMin, double defMax,
+                                int *have, double *vmin, double *vmax) -> bool {
+        if (sMin.isEmpty() && sMax.isEmpty()) {
+            *have = 0;
+            return true;
+        }
+        bool ok1 = true, ok2 = true;
+        const double lo = sMin.isEmpty() ? defMin : sMin.toDouble(&ok1);
+        const double hi = sMax.isEmpty() ? defMax : sMax.toDouble(&ok2);
+        if (!ok1 || !ok2 || lo > hi) {
+            QMessageBox::warning(
+                this, QStringLiteral("Search events"),
+                QStringLiteral("Rango invalido para %1.").arg(QString::fromUtf8(name)));
+            return false;
+        }
+        *have = 1;
+        *vmin = lo;
+        *vmax = hi;
+        return true;
+    };
+
+    if (!parseOptRange(dlg.latMinText(), dlg.latMaxText(), "Lat", -90.0, 90.0,
+                       &params.have_lat, &params.lat_min, &params.lat_max) ||
+        !parseOptRange(dlg.lonMinText(), dlg.lonMaxText(), "Lon", -180.0, 180.0,
+                       &params.have_lon, &params.lon_min, &params.lon_max) ||
+        !parseOptRange(dlg.depthMinText(), dlg.depthMaxText(), "Depth", -10.0, 1000.0,
+                       &params.have_depth, &params.depth_min, &params.depth_max) ||
+        !parseOptRange(dlg.magMinText(), dlg.magMaxText(), "Magnitude", -5.0, 12.0,
+                       &params.have_mag, &params.mag_min, &params.mag_max)) {
+        return;
+    }
+
+    const int maxe = params.limit;
+    const int nev = applySearchEx(params, &err);
     if (nev < 0) {
         statusBar()->showMessage(QStringLiteral("busqueda fallo: %1").arg(err),
                                  10000);
@@ -4900,6 +5006,15 @@ void BpqMainWindow::searchEvents()
 
 int BpqMainWindow::applySearch(double t0, double t1, int maxEvents, QString *err)
 {
+    BpqSearchParams params{};
+    params.t_min = t0;
+    params.t_max = t1;
+    params.limit = maxEvents;
+    return applySearchEx(params, err);
+}
+
+int BpqMainWindow::applySearchEx(const BpqSearchParams &params, QString *err)
+{
     char e[512] = "";
     char rerr[512] = "";
 
@@ -4908,7 +5023,7 @@ int BpqMainWindow::applySearch(double t0, double t1, int maxEvents, QString *err
         if (err) *err = QStringLiteral("sin store de eventos");
         return -1;
     }
-    if (!(t0 > 0.0) || !(t1 > t0)) {
+    if (!(params.t_min > 0.0) || !(params.t_max > params.t_min)) {
         if (err) *err = QStringLiteral("rango de tiempo invalido");
         return -1;
     }
@@ -4920,8 +5035,8 @@ int BpqMainWindow::applySearch(double t0, double t1, int maxEvents, QString *err
     /* El bloqueo se arma ANTES de consultar: mientras dure, ni el anillo ni las
      * magnitudes tocan la tabla (bpq_ring_worker.cxx) ni este refresco. */
     m_searchMode = true;
-    m_searchFrom = t0;
-    m_searchTo = t1;
+    m_searchFrom = params.t_min;
+    m_searchTo = params.t_max;
     if (m_worker) m_worker->setSearchMode(true);
 
     bpq_events_clear(m_events);          /* el resultado REEMPLAZA la vista */
@@ -4931,7 +5046,7 @@ int BpqMainWindow::applySearch(double t0, double t1, int maxEvents, QString *err
     bpq_pin_clear(&m_pin);
     m_pinEvent = nullptr;
 
-    (void)bpq_db_search(m_db, m_cfg, m_events, t0, t1, maxEvents, e, sizeof(e));
+    (void)bpq_db_search_ex(m_db, m_cfg, m_events, &params, e, sizeof(e));
     if (e[0]) {
         /* Fallo: la vista vuelve a vivo+historial y NO queda en modo busqueda. */
         m_searchMode = false;
@@ -4945,13 +5060,16 @@ int BpqMainWindow::applySearch(double t0, double t1, int maxEvents, QString *err
             (void)bpq_db_load_recent(m_db, m_cfg, m_events, hist, rerr,
                                      sizeof(rerr));
         }
+        updateSearchBanner(0);
         refreshFromStore(true);
         if (err) *err = QString::fromUtf8(e);
         return -1;
     }
 
+    const int n = bpq_events_count(m_events);
+    updateSearchBanner(n);
     refreshFromStore(true);
-    return bpq_events_count(m_events);
+    return n;
 }
 
 void BpqMainWindow::clearSearch()
@@ -4974,8 +5092,20 @@ void BpqMainWindow::clearSearch()
         const int hist = (m_cfg->db_history_hours > 0) ? m_cfg->db_history_hours : 24;
         (void)bpq_db_load_recent(m_db, m_cfg, m_events, hist, err, sizeof(err));
     }
+    updateSearchBanner(0);
     refreshFromStore();
     statusBar()->showMessage(QStringLiteral("vista: vivo + historial"), 5000);
+}
+
+void BpqMainWindow::updateSearchBanner(int count)
+{
+    if (!m_searchBanner) return;
+    m_searchBanner->setVisible(m_searchMode);
+    if (m_searchMode && m_searchLabel) {
+        m_searchLabel->setText(
+            QStringLiteral("Search results: %1 events (live ring updates paused)")
+                .arg(count));
+    }
 }
 
 void BpqMainWindow::refreshFromStore(bool force)
@@ -5316,7 +5446,31 @@ void BpqMainWindow::buildUi()
 
 void BpqMainWindow::buildEventsTab()
 {
-    m_splitEvents = new QSplitter(Qt::Vertical);
+    QWidget *page = new QWidget;
+    auto *lay = new QVBoxLayout(page);
+    lay->setContentsMargins(0, 0, 0, 0);
+    lay->setSpacing(2);
+
+    m_searchBanner = new QWidget(page);
+    m_searchBanner->setObjectName("search_banner");
+    auto *bl = new QHBoxLayout(m_searchBanner);
+    bl->setContentsMargins(6, 3, 6, 3);
+    m_searchLabel = new QLabel(m_searchBanner);
+    m_searchLabel->setObjectName("search_banner_label");
+    {
+        QFont f = m_searchLabel->font();
+        f.setBold(true);
+        m_searchLabel->setFont(f);
+    }
+    auto *clrBtn = new QPushButton(QStringLiteral("Clear search"), m_searchBanner);
+    clrBtn->setObjectName("clear_search_button");
+    connect(clrBtn, &QPushButton::clicked, this, &BpqMainWindow::clearSearch);
+    bl->addWidget(m_searchLabel, 1);
+    bl->addWidget(clrBtn, 0);
+    m_searchBanner->setVisible(false);
+    lay->addWidget(m_searchBanner, 0);
+
+    m_splitEvents = new QSplitter(Qt::Vertical, page);
     m_splitEvents->setObjectName("split_events");
 
     m_eventsView  = make_view("master-events");
@@ -5329,8 +5483,9 @@ void BpqMainWindow::buildEventsTab()
     m_splitEvents->addWidget(m_eventsView);
     m_splitEvents->addWidget(m_originsView);
     m_splitEvents->setSizes(QList<int>() << 260 << 260);
+    lay->addWidget(m_splitEvents, 1);
 
-    m_tabs->addTab(m_splitEvents, QStringLiteral("Eventos"));
+    m_tabs->addTab(page, QStringLiteral("Eventos"));
 }
 
 void BpqMainWindow::buildProcesarTab()
@@ -5583,6 +5738,7 @@ void BpqMainWindow::buildProcesarTab()
                 calculateMagnitudes(true);
             });
             m_magCalc = calc;
+            m_magCalcAll = all;
             bl->addSpacing(6);
             bl->addWidget(rst);
             bl->addWidget(calc);
@@ -5661,35 +5817,102 @@ void BpqMainWindow::buildMenuBar()
     QMenu *file = mb->addMenu(QStringLiteral("&File"));
     QAction *exp = file->addAction(QStringLiteral("Export view..."));
     connect(exp, &QAction::triggered, this, [this]() {
-        const QString path = QFileDialog::getSaveFileName(
-            this, QStringLiteral("Export view"), QString(),
-            QStringLiteral("PNG (*.png);;SVG (*.svg);;PDF (*.pdf)"));
-        if (path.isEmpty()) return;
-        BpqFmt fmt = BPQ_FMT_PNG;
-        if (path.endsWith(".svg", Qt::CaseInsensitive)) fmt = BPQ_FMT_SVG;
-        else if (path.endsWith(".pdf", Qt::CaseInsensitive)) fmt = BPQ_FMT_PDF;
+        /* Lista de lienzos exportables: se preselecciona el que tiene el foco
+         * o el principal de la pestana visible, pero el usuario puede elegir
+         * cualquiera (planta, perfil, trazas o magnitudes). */
+        QVector<BpqCanvasWidget *> canvases;
+        QStringList labels;
+        auto addCanvas = [&](BpqCanvasWidget *w, const QString &label) {
+            if (w && w->context()) {
+                canvases.append(w);
+                labels.append(label);
+            }
+        };
+        addCanvas(m_mapPlan,   QStringLiteral("Map (plan)"));
+        addCanvas(m_mapProf,   QStringLiteral("Profile"));
+        addCanvas(m_waves,     QStringLiteral("Traces (picking)"));
+        addCanvas(m_magCanvas, QStringLiteral("Magnitudes"));
+        if (canvases.isEmpty()) return;
 
-        /* Se exporta el lienzo con el foco; si no hay, el principal de la
-         * pestana visible. El CONTEXTO es obligatorio: sin el, la escena se
-         * dibuja vacia (mismo error que tenia este menu al principio). */
-        BpqCanvasWidget *cv = qobject_cast<BpqCanvasWidget *>(QApplication::focusWidget());
-        if (!cv) {
-            if (m_tabs && m_tabs->currentIndex() == 0) cv = m_mapPlan;
-            else if (m_subtabs && m_subtabs->currentIndex() == 0) cv = m_waves;
-            else cv = m_magCanvas;
+        BpqCanvasWidget *def = qobject_cast<BpqCanvasWidget *>(QApplication::focusWidget());
+        if (!def || !canvases.contains(def)) {
+            if (m_tabs && m_tabs->currentIndex() == 0) def = m_mapPlan;
+            else if (m_subtabs && m_subtabs->currentIndex() == 0) def = m_waves;
+            else def = m_magCanvas;
         }
-        if (!cv) return;
-        const int w = cv->width() > 0 ? cv->width() : 640;
-        const int h = cv->height() > 0 ? cv->height() : 480;
-        const int rc = bpq_scene_export(cv->scene(), cv->context(),
-                                        path.toUtf8().constData(), fmt, w, h, 1.0);
+        int cur = canvases.indexOf(def);
+        if (cur < 0) cur = 0;
+
+        const int chosen = ewguiqt::ListSelectDialog::pick(
+            this, QStringLiteral("Select view to export"), labels, cur);
+        if (chosen < 0 || chosen >= canvases.size()) return;
+        BpqCanvasWidget *cv = canvases.at(chosen);
+
+        const ewguiqt::ExportChoice choice = ewguiqt::pickExportPath(this);
+        if (choice.path.isEmpty()) return;
+        BpqFmt fmt = BPQ_FMT_PNG;
+        if (choice.format == ewguiqt::ExportFormat::Svg) fmt = BPQ_FMT_SVG;
+        else if (choice.format == ewguiqt::ExportFormat::Pdf) fmt = BPQ_FMT_PDF;
+
+        const double d = (cv->devicePixelRatioF() > 0.0) ? cv->devicePixelRatioF() : 1.0;
+        const int logW = cv->width() > 0 ? cv->width() : 640;
+        const int logH = cv->height() > 0 ? cv->height() : 480;
+        int w = logW;
+        int h = logH;
+        const void *ctx = cv->context();
+
+        /* Copias locales para exportacion vectorial (SVG/PDF) en puntos
+         * logicos con dpr=1.0; PNG usa tamano fisico y el contexto tal cual. */
+        BpqMapCtx mapCopy{};
+        BpqProfileCtx profCopy{};
+        BpqTracesCtx trCopy{};
+        BpqMagCtx magCopy{};
+
+        if (fmt == BPQ_FMT_PNG) {
+            w = qMax(1, qRound(logW * d));
+            h = qMax(1, qRound(logH * d));
+        } else {
+            switch (cv->scene()) {
+            case BPQ_SCENE_MAP_PLAN:
+                mapCopy = *static_cast<const BpqMapCtx *>(ctx);
+                mapCopy.dpr = 1.0;
+                if (d != 1.0) {
+                    mapCopy.zoom /= d;
+                    mapCopy.pan_x /= d;
+                    mapCopy.pan_y /= d;
+                }
+                ctx = &mapCopy;
+                break;
+            case BPQ_SCENE_MAP_PROF:
+                profCopy = *static_cast<const BpqProfileCtx *>(ctx);
+                profCopy.dpr = 1.0;
+                ctx = &profCopy;
+                break;
+            case BPQ_SCENE_TRACES:
+                trCopy = *static_cast<const BpqTracesCtx *>(ctx);
+                trCopy.dpr = 1.0;
+                ctx = &trCopy;
+                break;
+            case BPQ_SCENE_MAG:
+                magCopy = *static_cast<const BpqMagCtx *>(ctx);
+                magCopy.dpr = 1.0;
+                ctx = &magCopy;
+                break;
+            default:
+                break;
+            }
+        }
+
+        const int rc = bpq_scene_export(cv->scene(), ctx,
+                                        choice.path.toUtf8().constData(),
+                                        fmt, w, h, 1.0);
         if (rc != 0)
             QMessageBox::warning(this, QStringLiteral("Export view"),
-                                 QStringLiteral("No se pudo exportar a %1").arg(path));
+                                 QStringLiteral("No se pudo exportar a %1").arg(choice.path));
         else
             statusBar()->showMessage(
                 QStringLiteral("exportado %1 (%2x%3)")
-                    .arg(path).arg(w).arg(h), 4000);
+                    .arg(choice.path).arg(w).arg(h), 4000);
     });
     file->addSeparator();
     QAction *quit = file->addAction(QStringLiteral("Quit"));
@@ -5722,21 +5945,85 @@ void BpqMainWindow::buildMenuBar()
         connect(a, &QAction::triggered, this, [this, i]() { applyFilter(i); });
     }
     fmen->addSeparator();
-    QAction *stalta = fmen->addAction(QStringLiteral("STA/LTA (vista)"));
-    stalta->setCheckable(true);
+    m_staltaAction = fmen->addAction(QStringLiteral("STA/LTA (vista)"));
+    m_staltaAction->setCheckable(true);
     m_staltaOn = (m_cfg->filtercfg.stalta_on != 0);
-    stalta->setChecked(m_staltaOn);
+    m_staltaAction->setChecked(m_staltaOn);
     if (m_cfg->filtercfg.stalta_key)
-        stalta->setToolTip(QStringLiteral("tecla %1 (solo en picking)")
-                               .arg(QLatin1Char(m_cfg->filtercfg.stalta_key)));
-    connect(stalta, &QAction::toggled, this, [this](bool on) {
+        m_staltaAction->setToolTip(QStringLiteral("tecla %1 (solo en picking)")
+                                       .arg(QLatin1Char(m_cfg->filtercfg.stalta_key)));
+    connect(m_staltaAction, &QAction::toggled, this, [this](bool on) {
         m_staltaOn = on;
         rebuildStalta();
         updateTracesContext();
         if (m_waves) m_waves->requestRepaint();
     });
 
+    QMenu *view = mb->addMenu(QStringLiteral("&View"));
+    QAction *dark = view->addAction(QStringLiteral("Dark mode"));
+    dark->setCheckable(true);
+    dark->setChecked(ewguiqt::dark_mode(*qApp));
+    connect(dark, &QAction::toggled, this, [this](bool on) {
+        ewguiqt::set_dark_mode(*qApp, on);
+        if (m_mapPlan) m_mapPlan->requestRepaint();
+        if (m_mapProf) m_mapProf->requestRepaint();
+        if (m_waves) m_waves->requestRepaint();
+        if (m_axis) m_axis->requestRepaint();
+        if (m_magCanvas) m_magCanvas->requestRepaint();
+        if (m_magAxis) m_magAxis->requestRepaint();
+        if (m_staView && m_staView->viewport())
+            m_staView->viewport()->update();
+        renderPreview();
+    });
+
+    QMenu *ov = mb->addMenu(QStringLiteral("&Overlay"));
+    QAction *layers = ov->addAction(QStringLiteral("Layers..."));
+    connect(layers, &QAction::triggered, this, &BpqMainWindow::openOverlayLayers);
+    QAction *reloadOv = ov->addAction(QStringLiteral("Reload"));
+    connect(reloadOv, &QAction::triggered, this, [this]() {
+        bpq_map_reload(m_map);
+        if (m_mapPlan) m_mapPlan->requestRepaint();
+    });
+
+    QMenu *cols = mb->addMenu(QStringLiteral("&Colours"));
+    connect(cols->addAction(QStringLiteral("P picks")), &QAction::triggered, this,
+            [this]() { pickColour(QStringLiteral("P picks"), 0, 0); });
+    connect(cols->addAction(QStringLiteral("P auto")), &QAction::triggered, this,
+            [this]() { pickColour(QStringLiteral("P auto"), 0, 1); });
+    connect(cols->addAction(QStringLiteral("P theo")), &QAction::triggered, this,
+            [this]() { pickColour(QStringLiteral("P theo"), 0, 2); });
+    cols->addSeparator();
+    connect(cols->addAction(QStringLiteral("S picks")), &QAction::triggered, this,
+            [this]() { pickColour(QStringLiteral("S picks"), 1, 0); });
+    connect(cols->addAction(QStringLiteral("S auto")), &QAction::triggered, this,
+            [this]() { pickColour(QStringLiteral("S auto"), 1, 1); });
+    connect(cols->addAction(QStringLiteral("S theo")), &QAction::triggered, this,
+            [this]() { pickColour(QStringLiteral("S theo"), 1, 2); });
+
     QMenu *help = mb->addMenu(QStringLiteral("&Help"));
+    QAction *cmds = help->addAction(QStringLiteral("Commands..."));
+    connect(cmds, &QAction::triggered, this, [this]() {
+        QMessageBox::information(
+            this, QStringLiteral("Commands"),
+            QStringLiteral(
+                "Picking:\n"
+                "  p / s          Arm P / S pick\n"
+                "  Left click     Place pick (when armed) / zoom anchor (when disarmed)\n"
+                "  Right click    Remove manual pick\n"
+                "  Esc            Cancel armed pick\n"
+                "  0 / 1..4 / r,k,d  View filters (f = Filters dialog, t = STA/LTA)\n\n"
+                "Traces:\n"
+                "  Up/Down/PgUp/PgDn/Home/End   Scroll channels\n"
+                "  Shift+Up/Down  Vertical gain\n"
+                "  Shift+Left/Right  Time span\n"
+                "  Shift+0        Reset view\n"
+                "  Shift+Wheel    Traces per screen (1..3)\n"
+                "  Ctrl+Wheel     Time zoom\n\n"
+                "Maps:\n"
+                "  Wheel          Zoom at cursor\n"
+                "  Left drag      Pan\n"
+                "  Click marker   Select / pin origin"));
+    });
     QAction *about = help->addAction(QStringLiteral("About csnhypodbpQT"));
     connect(about, &QAction::triggered, this, [this]() {
         QMessageBox::information(
@@ -5745,6 +6032,49 @@ void BpqMainWindow::buildMenuBar()
                            "Reutiliza los nucleos puros del modulo GTK in situ;\n"
                            "no enlaza GTK, Adwaita, glib ni gio."));
     });
+}
+
+void BpqMainWindow::openOverlayLayers()
+{
+    const int n = m_map ? bpq_map_nlayers(m_map) : 0;
+    QVector<ewguiqt::OverlayLayerItem> items;
+    QVector<int> layerIdx;
+    items.reserve(n);
+    layerIdx.reserve(n);
+    for (int i = 0; i < n; i++) {
+        BpqLayerInfo li{};
+        if (bpq_map_layer_info(m_map, i, &li) != 0) continue;
+        ewguiqt::OverlayLayerItem item;
+        item.name = QString::fromUtf8(li.name);
+        item.color = QColor(int((li.rgb >> 16) & 0xff),
+                            int((li.rgb >> 8) & 0xff),
+                            int(li.rgb & 0xff));
+        item.visible = (li.visible != 0);
+        item.tooltip = QStringLiteral("polylines=%1 vertices=%2")
+                           .arg(li.polylines).arg(li.vertices);
+        items.append(item);
+        layerIdx.append(i);
+    }
+    ewguiqt::OverlayDialog dlg(items, [this, layerIdx](int row, bool on) {
+        if (row >= 0 && row < layerIdx.size()) {
+            bpq_map_set_visible(m_map, layerIdx.at(row), on ? 1 : 0);
+            if (m_mapPlan) m_mapPlan->requestRepaint();
+        }
+    }, this);
+    dlg.exec();
+}
+
+void BpqMainWindow::pickColour(const QString &title, int isS, int origin)
+{
+    if (!m_cfg) return;
+    double rgb[3] = {1.0, 0.0, 0.0};
+    bpq_config_get_pick_color(m_cfg, isS, origin, rgb);
+    const QColor cur = QColor::fromRgbF(rgb[0], rgb[1], rgb[2]);
+    const QColor nc = QColorDialog::getColor(cur, this, title);
+    if (!nc.isValid()) return;
+    const double nrgb[3] = { nc.redF(), nc.greenF(), nc.blueF() };
+    bpq_config_set_pick_color((BpqConfig *)m_cfg, isS, origin, nrgb);
+    if (m_waves) m_waves->requestRepaint();
 }
 
 /* --- ganchos de test (BPQ_MODE) ------------------------------------------- */
@@ -5859,7 +6189,7 @@ QString BpqMainWindow::dumpTree() const
                .arg((m_chkA && m_chkA->isChecked()) ? 1 : 0)
                .arg((m_chkM && m_chkM->isChecked()) ? 1 : 0)
                .arg((m_chkT && m_chkT->isChecked()) ? 1 : 0)
-               .arg(m_locCombo ? m_locCombo->currentText() : QStringLiteral("-"))
+               .arg(m_activeLoc.isEmpty() ? QStringLiteral("-") : m_activeLoc)
                .arg(m_locBusy ? 1 : 0)
                .arg(m_candValid ? 1 : 0)
                .arg(m_staModel ? m_staModel->residCount() : 0)

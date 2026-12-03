@@ -296,6 +296,31 @@ int bpq_profile_project(const BpqProfileCtx *c, int w, int h,
     return 0;
 }
 
+int bpq_profile_hit_test(const BpqProfileCtx *c, int w, int h,
+                         double mx, double my, double tol)
+{
+    CsnhypodbpFrame f;
+    int i, best = -1;
+    double bestd = 0.0;
+
+    if (!c || !c->pts || c->npts <= 0 || w <= 0 || h <= 0) return -1;
+    if (!isfinite(mx) || !isfinite(my)) return -1;
+    if (profile_view_frame(c, w, h, &f) != 0) return -1;
+    if (!isfinite(tol) || tol <= 0.0) tol = 8.0;
+
+    for (i = 0; i < c->npts; i++) {
+        const CsnhypodbpMapPt *p = &c->pts[i];
+        double sx, sy, d;
+
+        if (!isfinite(p->lon) || !isfinite(p->depth)) continue;
+        csnhypodbp_frame_project(&f, p->lon, -p->depth, &sx, &sy);
+        d = hypot(sx - mx, sy - my);
+        if (d > tol) continue;
+        if (best < 0 || d < bestd) { best = i; bestd = d; }
+    }
+    return best;
+}
+
 void bpq_profile_pan(BpqProfileCtx *c, int w, int h, double dx, double dy)
 {
     CsnhypodbpFrame f;

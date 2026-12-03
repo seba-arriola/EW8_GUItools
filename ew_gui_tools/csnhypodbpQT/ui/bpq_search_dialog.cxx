@@ -120,12 +120,45 @@ BpqSearchDialog::BpqSearchDialog(const QString &from, const QString &to,
 
     form->addRow(QStringLiteral("Origin time from"), fromRow);
     form->addRow(QStringLiteral("Origin time to"), toRow);
+
+    auto addRangeRow = [this, form](const QString &label, const char *objPrefix,
+                                    const QString &phMin, const QString &phMax,
+                                    QLineEdit **outMin, QLineEdit **outMax) {
+        auto *row = new QWidget(this);
+        auto *rl = new QHBoxLayout(row);
+        rl->setContentsMargins(0, 0, 0, 0);
+        auto *lo = new QLineEdit(row);
+        auto *hi = new QLineEdit(row);
+        lo->setObjectName(QString::fromLatin1(objPrefix) + QStringLiteral("-min"));
+        hi->setObjectName(QString::fromLatin1(objPrefix) + QStringLiteral("-max"));
+        lo->setPlaceholderText(phMin);
+        hi->setPlaceholderText(phMax);
+        lo->setMaximumWidth(100);
+        hi->setMaximumWidth(100);
+        rl->addWidget(lo, 1);
+        rl->addWidget(new QLabel(QStringLiteral(".."), row), 0);
+        rl->addWidget(hi, 1);
+        rl->addStretch(1);
+        form->addRow(label, row);
+        *outMin = lo;
+        *outMax = hi;
+    };
+
+    addRangeRow(QStringLiteral("Lat [deg]"), "search-lat",
+                QStringLiteral("-90"), QStringLiteral("90"), &m_latMin, &m_latMax);
+    addRangeRow(QStringLiteral("Lon [deg]"), "search-lon",
+                QStringLiteral("-180"), QStringLiteral("180"), &m_lonMin, &m_lonMax);
+    addRangeRow(QStringLiteral("Depth [km]"), "search-depth",
+                QStringLiteral("0"), QStringLiteral("700"), &m_depthMin, &m_depthMax);
+    addRangeRow(QStringLiteral("Magnitude"), "search-mag",
+                QStringLiteral("0.0"), QStringLiteral("9.5"), &m_magMin, &m_magMax);
+
     form->addRow(QStringLiteral("Max events"), m_max);
     lay->addLayout(form);
 
     auto *hint = new QLabel(QStringLiteral(
-        "Tiempos en UTC. El rango es obligatorio; con Max events se acota la "
-        "consulta a los mas recientes del rango."), this);
+        "Tiempos en UTC. El rango temporal es obligatorio; los filtros espaciales "
+        "y de magnitud son opcionales (vacios = sin limite)."), this);
     hint->setObjectName("search-hint");
     hint->setWordWrap(true);
     lay->addWidget(hint);
@@ -136,6 +169,14 @@ BpqSearchDialog::BpqSearchDialog(const QString &from, const QString &to,
     lay->addWidget(box);
 }
 
-QString BpqSearchDialog::fromText() const { return m_from->text().trimmed(); }
-QString BpqSearchDialog::toText() const   { return m_to->text().trimmed(); }
-int     BpqSearchDialog::maxEvents() const { return m_max->value(); }
+QString BpqSearchDialog::fromText() const     { return m_from->text().trimmed(); }
+QString BpqSearchDialog::toText() const       { return m_to->text().trimmed(); }
+int     BpqSearchDialog::maxEvents() const    { return m_max->value(); }
+QString BpqSearchDialog::latMinText() const   { return m_latMin ? m_latMin->text().trimmed() : QString(); }
+QString BpqSearchDialog::latMaxText() const   { return m_latMax ? m_latMax->text().trimmed() : QString(); }
+QString BpqSearchDialog::lonMinText() const   { return m_lonMin ? m_lonMin->text().trimmed() : QString(); }
+QString BpqSearchDialog::lonMaxText() const   { return m_lonMax ? m_lonMax->text().trimmed() : QString(); }
+QString BpqSearchDialog::depthMinText() const { return m_depthMin ? m_depthMin->text().trimmed() : QString(); }
+QString BpqSearchDialog::depthMaxText() const { return m_depthMax ? m_depthMax->text().trimmed() : QString(); }
+QString BpqSearchDialog::magMinText() const   { return m_magMin ? m_magMin->text().trimmed() : QString(); }
+QString BpqSearchDialog::magMaxText() const   { return m_magMax ? m_magMax->text().trimmed() : QString(); }

@@ -22,11 +22,9 @@
 #include <QBrush>
 #include <QColor>
 #include <QCoreApplication>
-#include <QFileDialog>
 #include <QFrame>
 #include <QHeaderView>
 #include <QImage>
-#include <QImageReader>
 #include <QLabel>
 #include <QMenu>
 #include <QMenuBar>
@@ -41,16 +39,17 @@
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
+#include "ewguiqt/export_dialog.h"
+#include "ewguiqt/overlay_dialog.h"
 #include "ewguiqt/theme.h"
 
 #include "crv_canvas_widget.h"
-#include "crv_overlay_dialog.h"
 
 CrvMainWindow::CrvMainWindow(CrvConfig *cfg, CrvCore *core, QWidget *parent)
     : QMainWindow(parent), m_cfg(cfg), m_core(core)
 {
     setWindowTitle(QStringLiteral("CSNrv - Report Viewer"));
-    resize(450, 780);
+    resize(450, 700);
     setMinimumSize(360, 480);
 
     std::memset(&m_snap, 0, sizeof m_snap);
@@ -97,6 +96,7 @@ void CrvMainWindow::buildMenu()
     QMenu *view = menuBar()->addMenu(QStringLiteral("&View"));
     m_dark = view->addAction(QStringLiteral("Dark mode"));
     m_dark->setCheckable(true);
+    m_dark->setChecked(ewguiqt::dark_mode(*qApp));
     connect(m_dark, &QAction::toggled, this, &CrvMainWindow::onToggleDark);
 
     QMenu *ov = menuBar()->addMenu(QStringLiteral("&Overlay"));
@@ -167,7 +167,8 @@ void CrvMainWindow::buildUi()
     m_mags->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_mags->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_mags->setShowGrid(false);
-    m_mags->setFixedHeight(160);
+    m_mags->setMinimumHeight(110);
+    m_mags->setMaximumHeight(160);
 
     {
         static const char *const types[4] = { "Ml", "Mwp", "Mb", "Ms" };
@@ -187,7 +188,8 @@ void CrvMainWindow::buildUi()
 
     m_canvas = new CrvCanvasWidget(this);
     m_canvas->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    m_canvas->setMinimumSize(320, 320);
+    m_canvas->setMinSizeHint(240, 200);
+    m_canvas->setMinimumSize(240, 200);
     m_canvas->setMap(m_map);
     m_canvas->setView(&m_view);
     m_canvas->setSnapshot(&m_snap);
@@ -197,9 +199,11 @@ void CrvMainWindow::buildUi()
      * zoom no cae bajo el puntero. */
     connect(m_canvas, &CrvCanvasWidget::zoomed, this,
             [this](double factor, double x, double y) {
+        if (!m_snap.has_data)
+            return;
         const qreal d = m_canvas->devicePixelRatioF();
-        crv_map_zoom_at(&m_view, int(m_canvas->width() * d),
-                        int(m_canvas->height() * d), x * d, y * d, factor);
+        crv_map_zoom_at(&m_view, qRound(m_canvas->width() * d),
+                        qRound(m_canvas->height() * d), x * d, y * d, factor);
         m_canvas->requestRepaint();
     });
     connect(m_canvas, &CrvCanvasWidget::dragged, this,
@@ -217,12 +221,6 @@ void CrvMainWindow::loadMapImage()
 {
     if (!m_cfg || !m_cfg->map_image[0])
         return;
-
-    /* Qt6 limita por defecto la decodificacion a 128 MB y el mapa 2:1 de
-     * 10800x5400 ocupa 233 MB en ARGB32: sin esto `QImage` lo RECHAZA
-     * ("exceeds the current allocation limit") y el visor queda sin fondo.
-     * El limite es global del proceso; 1 GB deja margen a mapas mayores. */
-    QImageReader::setAllocationLimit(1024);
 
     QImage img(QString::fromUtf8(m_cfg->map_image));
     if (img.isNull()) {
@@ -252,10 +250,13 @@ void CrvMainWindow::setSnapshot(const CrvSnapshot &s)
         crv_fmt_origin(s.origin_time, buf, sizeof buf);
         QString origin = QString::fromUtf8(buf);
         origin.replace(QLatin1Char('\n'), QStringLiteral("<br>"));
+        const QString accent = ewguiqt::dark_mode(*qApp)
+            ? QStringLiteral("#64b5f6")
+            : QStringLiteral("#0055a4");
         m_origin->setText(
             QStringLiteral("<span style='font-size:xx-large;font-weight:bold;"
-                           "color:#0055a4'>%1</span>")
-                .arg(origin));
+                           "color:%1'>%2</span>")
+                .arg(accent, origin));
 
         crv_fmt_coords(s.lat, s.lon, buf, sizeof buf);
         m_coords->setText(
@@ -330,11 +331,13 @@ void CrvMainWindow::refreshElapsed()
     crv_fmt_elapsed(std::time(nullptr), m_snap.origin_time, m_snap.has_data,
                     buf, sizeof buf);
     const bool none = (std::strcmp(buf, "--:--:--") == 0);
+    const bool dark = ewguiqt::dark_mode(*qApp);
+    const QString col = none ? (dark ? QStringLiteral("#a0a0a0") : QStringLiteral("gray"))
+                             : (dark ? QStringLiteral("#64b5f6") : QStringLiteral("blue"));
     m_elapsed->setText(
         QStringLiteral("<span style='font-size:24pt;font-weight:bold;"
                        "color:%1'>%2</span>")
-            .arg(none ? QStringLiteral("gray") : QStringLiteral("blue"),
-                 QString::fromUtf8(buf)));
+            .arg(col, QString::fromUtf8(buf)));
 }
 
 void CrvMainWindow::onTick()
@@ -365,34 +368,77 @@ void CrvMainWindow::onExport()
     if (!m_map || !m_canvas)
         return;
 
-    const QString path = QFileDialog::getSaveFileName(
-        this, QStringLiteral("Export view"), QString(),
-        QStringLiteral("PNG (*.png);;SVG (*.svg);;PDF (*.pdf)"));
-    if (path.isEmpty())
+    const ewguiqt::ExportChoice choice = ewguiqt::pickExportPath(this);
+    if (choice.path.isEmpty())
         return;
 
     CrvFmt fmt = CRV_FMT_PNG;
-    if (path.endsWith(QStringLiteral(".svg"), Qt::CaseInsensitive))
+    if (choice.format == ewguiqt::ExportFormat::Svg)
         fmt = CRV_FMT_SVG;
-    else if (path.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive))
+    else if (choice.format == ewguiqt::ExportFormat::Pdf)
         fmt = CRV_FMT_PDF;
 
-    const qreal d = m_canvas->devicePixelRatioF();
-    const int w = std::max(1, int(m_canvas->width() * d));
-    const int h = std::max(1, int(m_canvas->height() * d));
-    const QByteArray local = path.toLocal8Bit();
+    const qreal d = (m_canvas->devicePixelRatioF() > 0.0)
+                        ? m_canvas->devicePixelRatioF() : 1.0;
+    const QByteArray local = choice.path.toLocal8Bit();
+    int rc;
 
-    if (crv_map_export(m_map, &m_view, &m_snap, local.constData(), fmt, w, h) != 0)
+    if (fmt == CRV_FMT_PNG) {
+        const int w = std::max(1, qRound(m_canvas->width() * d));
+        const int h = std::max(1, qRound(m_canvas->height() * d));
+        rc = crv_map_export(m_map, &m_view, &m_snap, local.constData(),
+                            fmt, w, h, d);
+    } else {
+        /* SVG/PDF en puntos logicos: ajusta zoom y pan de la copia para
+         * conservar exactamente el mismo encuadre geografico que en pantalla. */
+        const int w = std::max(1, m_canvas->width());
+        const int h = std::max(1, m_canvas->height());
+        CrvMapView expView = m_view;
+        if (d != 1.0) {
+            expView.zoom /= d;
+            expView.pan_x /= d;
+            expView.pan_y /= d;
+        }
+        rc = crv_map_export(m_map, &expView, &m_snap, local.constData(),
+                            fmt, w, h, 1.0);
+    }
+
+    if (rc != 0)
         QMessageBox::warning(this, QStringLiteral("Export view"),
-                             QStringLiteral("No se pudo escribir %1").arg(path));
+                             QStringLiteral("No se pudo escribir %1").arg(choice.path));
 }
 
 void CrvMainWindow::onLayers()
 {
     if (!m_map || crv_map_nlayers(m_map) <= 0)
         return;
-    CrvOverlayDialog dlg(m_map, this,
-                         [this]() { m_canvas->requestRepaint(); });
+    const int n = crv_map_nlayers(m_map);
+    QVector<ewguiqt::OverlayLayerItem> items;
+    QVector<int> layerIdx;
+    items.reserve(n);
+    layerIdx.reserve(n);
+    for (int i = 0; i < n; ++i) {
+        CrvLayerInfo li;
+        if (crv_map_layer_info(m_map, i, &li) != 0)
+            continue;
+        ewguiqt::OverlayLayerItem item;
+        item.name = QString::fromUtf8(li.name);
+        item.color = QColor(int((li.rgb >> 16) & 0xff),
+                            int((li.rgb >> 8) & 0xff),
+                            int(li.rgb & 0xff));
+        item.visible = (li.visible != 0);
+        item.tooltip = QStringLiteral("polylines=%1 vertices=%2")
+                           .arg(li.polylines)
+                           .arg(li.vertices);
+        items.append(item);
+        layerIdx.append(i);
+    }
+    ewguiqt::OverlayDialog dlg(items, [this, layerIdx](int row, bool on) {
+        if (row >= 0 && row < layerIdx.size()) {
+            crv_map_set_visible(m_map, layerIdx.at(row), on ? 1 : 0);
+            m_canvas->requestRepaint();
+        }
+    }, this);
     dlg.exec();
     m_canvas->requestRepaint();
 }
@@ -408,10 +454,10 @@ void CrvMainWindow::onReloadOverlays()
 void CrvMainWindow::onToggleDark(bool on)
 {
     ewguiqt::set_dark_mode(*qApp, on);
-    /* La tabla pinta con el color de SU paleta: refrescarla tras el cambio. */
+    /* La tabla pinta con el color de SU paleta: refrescarla tras el cambio,
+     * junto con las etiquetas HTML que dependen del tema. */
     m_mags->setPalette(qApp->palette());
-    refreshMags();
-    m_canvas->requestRepaint();
+    setSnapshot(m_snap);
 }
 
 QString CrvMainWindow::dumpTree() const
@@ -492,8 +538,8 @@ QString CrvMainWindow::interactProbe()
     QCoreApplication::processEvents();
 
     const qreal d = m_canvas->devicePixelRatioF();
-    const int cw = int(m_canvas->width() * d);
-    const int ch = int(m_canvas->height() * d);
+    const int cw = qRound(m_canvas->width() * d);
+    const int ch = qRound(m_canvas->height() * d);
     if (cw <= 0 || ch <= 0)
         return QStringLiteral("error=canvas-sin-tamano\n");
 

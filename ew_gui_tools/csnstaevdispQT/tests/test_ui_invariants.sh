@@ -112,6 +112,17 @@ grep -q 'QSpinBox' "$DIR/ui/sev_mainwindow.cxx" \
     && ok "Events number usa QSpinBox 1..1000" \
     || bad "falta el dialogo Events number"
 
+if grep -rEn 'QComboBox|QMenuButton|GtkDropDown' "$DIR/ui" >/dev/null 2>&1; then
+    bad "ui/ usa QComboBox/desplegables prohibidos (WSLg #1299)"
+else
+    ok "sin QComboBox"
+fi
+if grep -rEn 'QSettings' "$DIR/ui" >/dev/null 2>&1; then
+    bad "ui/ usa QSettings"
+else
+    ok "sin QSettings"
+fi
+
 if [ "$fail" -eq 0 ]; then
     echo "OK: invariantes de csnstaevdispQT"
 else

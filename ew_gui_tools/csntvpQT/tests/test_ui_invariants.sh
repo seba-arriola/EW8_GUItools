@@ -95,6 +95,11 @@ if grep -rEn 'QComboBox|QMenuButton|GtkDropDown' "$DIR/ui" >/dev/null 2>&1; then
 else
     ok "sin desplegables propios"
 fi
+if grep -rEn 'QSettings' "$DIR/ui" >/dev/null 2>&1; then
+    bad "ui/ usa QSettings"
+else
+    ok "sin QSettings"
+fi
 
 # --- 6. el .d del port difiere del GTK solo en lo declarado ---------------
 QT_D="$PARAMS/csntvpqt.d"

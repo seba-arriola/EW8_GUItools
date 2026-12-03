@@ -12,10 +12,14 @@ set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
 bin=${1:-$here/../csnhypodbpQT}
+fail=0
+
+ok()  { echo "ok  : $1"; }
+bad() { echo "FAIL: $1"; fail=1; }
 
 if [ ! -x "$bin" ]; then
-    echo "SKIP: no existe $bin (construye con 'make all')"
-    exit 0
+    bad "falta $bin (compila antes de este test)"
+    exit 1
 fi
 
 if ! command -v ldd >/dev/null 2>&1; then
@@ -23,12 +27,26 @@ if ! command -v ldd >/dev/null 2>&1; then
     exit 0
 fi
 
-bad=$(ldd "$bin" 2>/dev/null | grep -Ei 'libgtk|adwaita|libgobject|libgio' || true)
-if [ -n "$bad" ]; then
-    echo "FALLA: $bin enlaza GTK/Adwaita/gobject/gio:"
-    printf '%s\n' "$bad"
-    exit 1
+FORBIDDEN='libgtk-4|libgtk-3|libgdk-|libadwaita|libgobject|libgio'
+deps=$(ldd "$bin" 2>/dev/null | awk '{print $1}')
+hit=$(printf '%s\n' "$deps" | grep -E "$FORBIDDEN" || true)
+if [ -n "$hit" ]; then
+    bad "$bin enlaza GTK/GDK/Adwaita/GObject/GIO: $(printf '%s ' $hit)"
+else
+    ok "sin GTK/GDK/Adwaita/GObject/GIO"
+fi
+if printf '%s\n' "$deps" | grep -q 'libQt6Widgets'; then
+    ok "enlaza Qt6Widgets"
+else
+    bad "no enlaza Qt6Widgets"
+fi
+if printf '%s\n' "$deps" | grep -q 'libcairo'; then
+    ok "enlaza cairo (la capa C dibuja)"
+else
+    bad "no enlaza cairo"
 fi
 
-echo "OK: sin libgtk/libadwaita/libgobject/libgio"
-exit 0
+if [ "$fail" -eq 0 ]; then
+    echo "OK: el binario Qt no arrastra GTK"
+fi
+exit "$fail"

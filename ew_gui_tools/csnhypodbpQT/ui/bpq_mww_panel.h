@@ -35,7 +35,7 @@ class QTimer;
 class BpqCanvasWidget;
 
 /* Alto comun de los cuadros de resultado (el de la GTK, +50 %). */
-#define BPQ_MWW_ROW_H 248
+#define BPQ_MWW_ROW_H 160
 
 class BpqMwwPanel : public QWidget
 {

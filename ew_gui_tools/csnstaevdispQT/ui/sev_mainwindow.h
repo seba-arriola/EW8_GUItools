@@ -6,6 +6,7 @@
 #include "sev_capi.h"
 
 class QAction;
+class QThread;
 class QTimer;
 class SevCanvasWidget;
 
@@ -52,6 +53,9 @@ private:
     QTimer *m_dataTimer = nullptr;
     QTimer *m_bgTimer = nullptr;
     QAction *m_dark = nullptr;
+    QThread *m_refreshThread = nullptr;
+    bool m_refreshBusy = false;
+    bool m_hasSnap = false;
 };
 
 #endif /* SEV_MAINWINDOW_H */

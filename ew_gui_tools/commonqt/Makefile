@@ -50,7 +50,7 @@ CW_PURE := ewgui_table_cmp
 
 # Modulos con Q_OBJECT (necesitan moc) y sin el.
 SRC_MOC := table list_select canvas
-SRC     := boot confirm theme log_view
+SRC     := boot confirm theme log_view overlay_dialog export_dialog
 
 OBJ     := $(addprefix $(BUILDDIR)/,$(SRC:=.o)) \
            $(addprefix $(BUILDDIR)/,$(SRC_MOC:=.o)) \
@@ -108,7 +108,7 @@ $(BUILDDIR)/cw_%.o: ../common/src/%.c | $(BUILDDIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILDDIR)/moc_%.cxx: include/ewguiqt/%.h | $(BUILDDIR)
-	$(QT_MOC) $(MOCFLAGS) $< -o $@
+	$(QT_MOC) $(MOCFLAGS) --output-dep-file --dep-file-path $(BUILDDIR)/$(@F).dep --dep-file-rule-name $@ $< -o $@
 
 $(BUILDDIR)/moc_%.o: $(BUILDDIR)/moc_%.cxx | $(BUILDDIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@

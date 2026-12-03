@@ -21,7 +21,6 @@
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QEvent>
-#include <QFileDialog>
 #include <QFont>
 #include <QGridLayout>
 #include <QGroupBox>
@@ -50,6 +49,7 @@
 #include <QWheelEvent>
 
 #include "ewguiqt/canvas.h"
+#include "ewguiqt/export_dialog.h"
 #include "ewguiqt/theme.h"
 
 namespace {
@@ -194,6 +194,7 @@ void TvqMainWindow::buildUi()
     g->addWidget(m_traces, 1, 0);
 
     m_scroll = new QScrollBar(Qt::Vertical, central);
+    m_scroll->setFocusPolicy(Qt::NoFocus);
     connect(m_scroll, &QScrollBar::valueChanged, this, [this](int v) {
         if (m_updating)
             return;
@@ -451,7 +452,7 @@ void TvqMainWindow::onPlace(double x, double y)
         return;
     if (!tvq_core_pick_phase(m_core))   /* sin fase armada el clic no pica */
         return;
-    if (!tvq_core_hit(m_core, (int)x, (int)y, m_traces->width(),
+    if (!tvq_core_hit(m_core, x, y, m_traces->width(),
                       m_traces->height(), m_scrollY, &row, &t))
         return;
     if (tvq_core_place_pick(m_core, row, t, tvq_core_pick_phase(m_core)))
@@ -565,10 +566,30 @@ void TvqMainWindow::onFilterOptions()
     (order == 2 ? o2 : o4)->setChecked(true);
     v->addWidget(gbOrder);
 
+    auto syncFilterFields = [rRaw, rBp, sbF1, sbF2, gbOrder]() {
+        const bool isRaw = rRaw->isChecked();
+        const bool isBp = rBp->isChecked();
+        sbF1->setEnabled(!isRaw);
+        sbF2->setEnabled(isBp);
+        gbOrder->setEnabled(!isRaw);
+    };
+    connect(rRaw, &QRadioButton::toggled, &dlg, syncFilterFields);
+    connect(rHp, &QRadioButton::toggled, &dlg, syncFilterFields);
+    connect(rLp, &QRadioButton::toggled, &dlg, syncFilterFields);
+    connect(rBp, &QRadioButton::toggled, &dlg, syncFilterFields);
+    syncFilterFields();
+
     QDialogButtonBox *bb =
         new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel,
                              &dlg);
-    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::accepted, &dlg, [&dlg, rBp, sbF1, sbF2]() {
+        if (rBp->isChecked() && sbF1->value() >= sbF2->value()) {
+            QMessageBox::warning(&dlg, QStringLiteral("Filter options"),
+                                 QStringLiteral("Band-pass requires F1 < F2."));
+            return;
+        }
+        dlg.accept();
+    });
     connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
     v->addWidget(bb);
 
@@ -607,19 +628,20 @@ void TvqMainWindow::applyColour(int role, const double rgb[3])
 
 void TvqMainWindow::onExport()
 {
-    const QString path = QFileDialog::getSaveFileName(
-        this, QStringLiteral("Export view"), QStringLiteral("csntvpqt.png"),
-        QStringLiteral("Images (*.png)"));
-    if (path.isEmpty())
+    const ewguiqt::ExportChoice choice =
+        ewguiqt::pickExportPath(this, QStringLiteral("csntvpqt.png"), false);
+    if (choice.path.isEmpty())
         return;
-    if (!grab().save(path))
+    if (!grab().save(choice.path))
         QMessageBox::warning(this, QStringLiteral("Export view"),
-                             QStringLiteral("No pude escribir %1").arg(path));
+                             QStringLiteral("No pude escribir %1").arg(choice.path));
 }
 
 void TvqMainWindow::onToggleDark(bool on)
 {
     ewguiqt::set_dark_mode(*qApp, on);
+    if (m_core)
+        tvq_core_set_dark(m_core, on ? 1 : 0);
     repaintAll();
 }
 

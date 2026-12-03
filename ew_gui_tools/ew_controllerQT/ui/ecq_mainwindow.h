@@ -34,6 +34,7 @@ class QGridLayout;
 class QScrollArea;
 
 namespace ewguiqt {
+class ColumnFitter;
 class LogView;
 class SortProxy;
 }
@@ -48,6 +49,7 @@ public:
     /* Ganchos de test (ECQ_MODE). Deterministas, sin DISPLAY de por medio. */
     QString dumpTree() const;
     QString dumpLayout() const;
+    QString runInteractTest();
     bool saveShot(const QString &path);
 
     /* Espera a que el estado aplicado llegue a `seq` (o al timeout). */
@@ -126,6 +128,9 @@ private:
     ewguiqt::LogView *m_logView = nullptr;
     int m_logPid = 0;
 
+    ewguiqt::ColumnFitter *m_modFit = nullptr;
+    ewguiqt::ColumnFitter *m_ringFit = nullptr;
+
     /* Timers */
     QTimer *m_readTimer = nullptr;
     QTimer *m_tickTimer = nullptr;
@@ -135,6 +140,7 @@ private:
     int      m_lastNoreply = -1;
     bool     m_attachedOnce = false;
     bool     m_forceTable = false;
+    bool     m_quitting = false;
 };
 
 #endif /* ECQ_MAINWINDOW_H */

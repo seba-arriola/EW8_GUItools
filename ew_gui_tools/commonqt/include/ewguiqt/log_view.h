@@ -26,7 +26,10 @@ public:
     void setStatus(const QString &message);
 
 private:
-    qint64 m_tail = 32768;   /* LOG_TAIL del modulo GTK */
+    qint64  m_tail = 32768;   /* LOG_TAIL del modulo GTK */
+    QString m_lastPath;
+    qint64  m_lastSize = -1;
+    qint64  m_lastMtimeMs = -1;
 };
 
 } /* namespace ewguiqt */

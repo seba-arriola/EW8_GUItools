@@ -133,11 +133,20 @@ int main(void)
     CHECK(pix != NULL, "buffer de pintura");
     if (pix) {
         memset(pix, 0, 400 * 400 * 4);
-        crv_map_paint_bgra(m, &v, &s, pix, 400, 400, 400 * 4);
+        crv_map_paint_bgra(m, &v, &s, pix, 400, 400, 400 * 4, 1.0);
         {
             unsigned char *p = pix + ((size_t)200 * 400 + 200) * 4;
             CHECK(p[2] > 200 && p[1] < 80 && p[0] < 80,
                   "centro rojo (BGRA)");
+        }
+        /* Con dpr=2.0 el radio del marcador de epicentro se duplica (12 px
+         * frente a 6 px en 1x): el pixel a 9 px del centro pasa a ser rojo. */
+        memset(pix, 0, 400 * 400 * 4);
+        crv_map_paint_bgra(m, &v, &s, pix, 400, 400, 400 * 4, 2.0);
+        {
+            unsigned char *p = pix + ((size_t)200 * 400 + 209) * 4;
+            CHECK(p[2] > 200 && p[1] < 80 && p[0] < 80,
+                  "marcador escalado en dpr=2.0");
         }
         free(pix);
     }
@@ -193,7 +202,7 @@ int main(void)
         snprintf(out, sizeof out, "%s.png", base);
         unlink(base);   /* el mkstemp vacio; el PNG va a <base>.png */
     }
-    CHECK(crv_map_export(m, &v, &s, out, CRV_FMT_PNG, 400, 400) == 0,
+    CHECK(crv_map_export(m, &v, &s, out, CRV_FMT_PNG, 400, 400, 1.0) == 0,
           "export PNG");
     CHECK(file_size(out) > 100, "PNG no vacio");
     unlink(out);
@@ -202,10 +211,10 @@ int main(void)
         char svg[600], pdf[600];
         snprintf(svg, sizeof svg, "/tmp/crv_export_%d.svg", (int)getpid());
         snprintf(pdf, sizeof pdf, "/tmp/crv_export_%d.pdf", (int)getpid());
-        CHECK(crv_map_export(m, &v, &s, svg, CRV_FMT_SVG, 400, 400) == 0,
+        CHECK(crv_map_export(m, &v, &s, svg, CRV_FMT_SVG, 400, 400, 1.0) == 0,
               "export SVG");
         CHECK(file_size(svg) > 100, "SVG no vacio");
-        CHECK(crv_map_export(m, &v, &s, pdf, CRV_FMT_PDF, 400, 400) == 0,
+        CHECK(crv_map_export(m, &v, &s, pdf, CRV_FMT_PDF, 400, 400, 1.0) == 0,
               "export PDF");
         CHECK(file_size(pdf) > 100, "PDF no vacio");
         unlink(svg);

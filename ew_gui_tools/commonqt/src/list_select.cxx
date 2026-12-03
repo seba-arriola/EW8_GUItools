@@ -43,8 +43,10 @@ ListSelectDialog::ListSelectDialog(const QString &title, const QStringList &labe
 void ListSelectDialog::acceptCurrent()
 {
     const int row = m_list->currentRow();
-    if (row < 0)
-        return;   /* sin seleccion no se acepta: mismo efecto que Cancel */
+    if (row < 0) {
+        reject();
+        return;
+    }
     m_chosen = row;
     accept();
 }

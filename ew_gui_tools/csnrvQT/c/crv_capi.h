@@ -242,13 +242,14 @@ void crv_map_project(const CrvMap *m, const CrvMapView *v, const CrvSnapshot *s,
                      int w, int h, double lat, double lon,
                      double *x, double *y);
 
-/* Pinta en BGRA (el buffer de ewguiqt::CanvasWidget). */
+/* Pinta en BGRA (el buffer de ewguiqt::CanvasWidget). `dpr` escala trazos,
+ * textos y marcadores (<= 0 se trata como 1.0). */
 void crv_map_paint_bgra(const CrvMap *m, const CrvMapView *v, const CrvSnapshot *s,
-                        unsigned char *bgra, int w, int h, int stride);
+                        unsigned char *bgra, int w, int h, int stride, double dpr);
 
 /* PNG/SVG/PDF re-renderizando con cairo (no `grabImage`). 0 = OK. */
 int crv_map_export(const CrvMap *m, const CrvMapView *v, const CrvSnapshot *s,
-                   const char *path, CrvFmt fmt, int w, int h);
+                   const char *path, CrvFmt fmt, int w, int h, double dpr);
 
 /* ------------------------------------------------------------------------- */
 /* Log propio del modulo                                                     */

@@ -190,14 +190,15 @@ void sev_map_pan(SevMapView *v, double dx, double dy);
 void sev_map_project(const SevMap *m, const SevMapView *v, int w, int h,
                      double lat, double lon, double *x, double *y);
 
-/* Pinta en BGRA (el buffer de ewguiqt::CanvasWidget). */
+/* Pinta en BGRA (el buffer de ewguiqt::CanvasWidget). `dpr` escala trazos,
+ * textos, marcadores y leyenda (<= 0 se trata como 1.0). */
 void sev_map_paint_bgra(const SevMap *m, const SevMapView *v,
                         const SevSnapshot *s, unsigned char *bgra,
-                        int w, int h, int stride);
+                        int w, int h, int stride, double dpr);
 
 /* PNG/SVG/PDF re-renderizando con cairo (no `grabImage`). 0 = OK. */
 int sev_map_export(const SevMap *m, const SevMapView *v, const SevSnapshot *s,
-                   const char *path, SevFmt fmt, int w, int h);
+                   const char *path, SevFmt fmt, int w, int h, double dpr);
 
 /* ------------------------------------------------------------------------- */
 /* Log propio del modulo                                                     */

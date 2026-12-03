@@ -77,7 +77,7 @@ if grep -rEn 'g_sel_name|g_log_name|sel_by_name|por_nombre' "$DIR/ui" "$DIR/c" >
 else
     ok "sin seleccion por nombre"
 fi
-grep -qE 'index\(idx\.row\(\), 1\)' "$DIR/ui/ecq_mainwindow.cxx" \
+grep -qE 'selectedRows\(1\)|index\(idx\.row\(\), 1\)' "$DIR/ui/ecq_mainwindow.cxx" \
     && ok "la seleccion sale de la columna PID" || bad "selectedPid no lee la columna 1 (PID)"
 
 # La sensibilidad de los botones sale de ecq_can().

@@ -5,11 +5,14 @@
 #include <QColor>
 #include <QPalette>
 #include <QStyle>
+#include <QStyleFactory>
+#include <QVariant>
 
 namespace ewguiqt {
 
 namespace {
 const char *kDarkProperty = "ewguiqt_dark";
+const char *kLightPaletteProperty = "ewguiqt_light_palette";
 }
 
 bool dark_mode(const QApplication &app)
@@ -22,11 +25,23 @@ void set_dark_mode(QApplication &app, bool on)
     if (dark_mode(app) == on)
         return;
 
+    if (!app.style() || app.style()->objectName().compare(QStringLiteral("fusion"), Qt::CaseInsensitive) != 0) {
+        if (QStyle *fusion = QStyleFactory::create(QStringLiteral("Fusion")))
+            app.setStyle(fusion);
+    }
+
     if (!on) {
-        app.setPalette(app.style()->standardPalette());
+        const QVariant saved = app.property(kLightPaletteProperty);
+        if (saved.canConvert<QPalette>())
+            app.setPalette(saved.value<QPalette>());
+        else
+            app.setPalette(app.style()->standardPalette());
         app.setProperty(kDarkProperty, false);
         return;
     }
+
+    if (!app.property(kLightPaletteProperty).isValid())
+        app.setProperty(kLightPaletteProperty, QVariant::fromValue(app.palette()));
 
     QPalette p;
     p.setColor(QPalette::Window, QColor(0x2b, 0x2b, 0x2b));
@@ -43,6 +58,7 @@ void set_dark_mode(QApplication &app, bool on)
     p.setColor(QPalette::Highlight, QColor(0x2d, 0x6c, 0xdf));
     p.setColor(QPalette::HighlightedText, QColor(0xff, 0xff, 0xff));
     p.setColor(QPalette::PlaceholderText, QColor(0x9a, 0x9a, 0x9a));
+    p.setColor(QPalette::Disabled, QPalette::WindowText, QColor(0x8a, 0x8a, 0x8a));
     p.setColor(QPalette::Disabled, QPalette::Text, QColor(0x8a, 0x8a, 0x8a));
     p.setColor(QPalette::Disabled, QPalette::ButtonText, QColor(0x8a, 0x8a, 0x8a));
     app.setPalette(p);

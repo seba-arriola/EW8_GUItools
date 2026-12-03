@@ -102,6 +102,17 @@ grep -q 'CRV_CHANGED_EVENT' "$DIR/ui/crv_mainwindow.cxx" \
     && ok "qid nuevo resetea zoom/pan" \
     || bad "el evento nuevo no resetea la vista"
 
+if grep -rEn 'QComboBox|QMenuButton|GtkDropDown' "$DIR/ui" >/dev/null 2>&1; then
+    bad "ui/ usa QComboBox/desplegables prohibidos (WSLg #1299)"
+else
+    ok "sin QComboBox"
+fi
+if grep -rEn 'QSettings' "$DIR/ui" >/dev/null 2>&1; then
+    bad "ui/ usa QSettings"
+else
+    ok "sin QSettings"
+fi
+
 if [ "$fail" -eq 0 ]; then
     echo "OK: invariantes de csnrvQT"
 else

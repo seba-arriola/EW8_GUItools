@@ -3,6 +3,7 @@
  */
 #include "bpq_mww_panel.h"
 
+#include <QApplication>
 #include <QElapsedTimer>
 #include <QFontDatabase>
 #include <QFormLayout>
@@ -21,6 +22,7 @@
 #include <QVBoxLayout>
 
 #include "bpq_canvas_widget.h"
+#include "ewguiqt/theme.h"
 
 BpqMwwPanel::BpqMwwPanel(QWidget *parent) : QWidget(parent)
 {
@@ -181,9 +183,14 @@ void BpqMwwPanel::setMww(BpqMww *m)
 void BpqMwwPanel::setStatus(const QString &txt, bool error)
 {
     if (!m_status) return;
+    const bool dark = qApp && ewguiqt::dark_mode(*qApp);
     m_status->setText(txt);
-    m_status->setStyleSheet(error ? QStringLiteral("color: #b00020;")
-                                  : QStringLiteral("color: #1b5e20;"));
+    if (error)
+        m_status->setStyleSheet(dark ? QStringLiteral("color: #ff6b6b;")
+                                     : QStringLiteral("color: #b00020;"));
+    else
+        m_status->setStyleSheet(dark ? QStringLiteral("color: #81c784;")
+                                     : QStringLiteral("color: #1b5e20;"));
 }
 
 void BpqMwwPanel::setBusy(bool on)

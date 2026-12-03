@@ -130,12 +130,16 @@ $(BUILDDIR)/ui_%.o: ui/%.cxx | $(BUILDDIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILDDIR)/moc_%.cxx: ui/%.h | $(BUILDDIR)
-	$(QT_MOC) $(MOCFLAGS) $< -o $@
+	$(QT_MOC) $(MOCFLAGS) --output-dep-file --dep-file-path $(BUILDDIR)/$(@F).dep --dep-file-rule-name $@ $< -o $@
 
 $(BUILDDIR)/moc_%.o: $(BUILDDIR)/moc_%.cxx | $(BUILDDIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-../commonqt/build/libewguiqt.a:
+COMMONQT_DEPS := $(wildcard ../commonqt/src/*.cxx ../commonqt/include/ewguiqt/*.h \
+                            ../commonqt/Makefile ../common/src/*.c \
+                            ../common/include/ewgui/*.h)
+
+../commonqt/build/libewguiqt.a: $(COMMONQT_DEPS)
 	$(MAKE) -C ../commonqt
 
 # --- tests ---------------------------------------------------------------

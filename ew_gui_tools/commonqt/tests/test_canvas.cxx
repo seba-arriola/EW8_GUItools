@@ -2,6 +2,7 @@
  * contenido byte a byte y NO reasigna el QImage dentro de un paint. */
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <algorithm>
 
 #include <QApplication>
@@ -48,13 +49,14 @@ int main(int argc, char **argv)
     });
 
     const QImage img = canvas.grabImage();
-    /* El buffer es de pixeles de DISPOSITIVO (DPR incluido), no logicos. */
+    /* El buffer es de pixeles de DISPOSITIVO (DPR incluido con qRound), no logicos. */
     const qreal dpr = canvas.devicePixelRatioF();
-    const QSize wantPx(std::max(1, int(200 * dpr)), std::max(1, int(100 * dpr)));
+    const QSize wantPx(std::max(1, qRound(200 * dpr)), std::max(1, qRound(100 * dpr)));
     CHECK(calls == 1, "el callback no se llamo al pedir grabImage");
     CHECK(QSize(lastW, lastH) == wantPx, "el callback no recibio el tamano del widget");
     CHECK(lastStride == img.bytesPerLine(), "el stride no es el del QImage");
     CHECK(img.size() == wantPx, "grabImage devolvio otro tamano");
+    CHECK(qFuzzyCompare(img.devicePixelRatio(), dpr), "grabImage no propago devicePixelRatio");
     CHECK(img.format() == QImage::Format_ARGB32_Premultiplied, "formato de QImage inesperado");
     CHECK(img.pixelColor(0, 0) == QColor(0x10, 0x20, 0x30), "pixel 0,0 distinto del patron");
     CHECK(img.pixelColor(img.width() - 1, img.height() - 1) == QColor(0x10, 0x20, 0x30),
@@ -79,9 +81,15 @@ int main(int argc, char **argv)
     int clicked = 0, right = 0, dragged = 0, zoomed = 0, pressed = 0, released = 0;
     int hovered = 0, left = 0;
     double lastFactor = 0;
-    QObject::connect(&canvas, &ewguiqt::CanvasWidget::clicked, [&](double, double) { clicked++; });
-    QObject::connect(&canvas, &ewguiqt::CanvasWidget::rightClicked, [&](double, double) { right++; });
-    QObject::connect(&canvas, &ewguiqt::CanvasWidget::dragged, [&](double, double) { dragged++; });
+    double lastClickX = 0, lastClickY = 0;
+    double lastRightX = 0, lastRightY = 0;
+    double lastDragDx = 0, lastDragDy = 0;
+    QObject::connect(&canvas, &ewguiqt::CanvasWidget::clicked,
+                     [&](double x, double y) { clicked++; lastClickX = x; lastClickY = y; });
+    QObject::connect(&canvas, &ewguiqt::CanvasWidget::rightClicked,
+                     [&](double x, double y) { right++; lastRightX = x; lastRightY = y; });
+    QObject::connect(&canvas, &ewguiqt::CanvasWidget::dragged,
+                     [&](double dx, double dy) { dragged++; lastDragDx = dx; lastDragDy = dy; });
     QObject::connect(&canvas, &ewguiqt::CanvasWidget::zoomed,
                      [&](double f, double, double) { zoomed++; lastFactor = f; });
     QObject::connect(&canvas, &ewguiqt::CanvasWidget::pressed, [&](double, double) { pressed++; });
@@ -147,6 +155,73 @@ int main(int argc, char **argv)
     }
     CHECK(zoomed == 1 && lastFactor > 1.19 && lastFactor < 1.21,
           "la rueda debe emitir zoomed(1.2)");
+
+    /* H8: rueda fraccional (media muesca / touchpad) usa pow(1.2, dy/120). */
+    {
+        const QPointF pos(30, 30);
+        QWheelEvent wheelHalf(pos, pos, QPoint(), QPoint(0, 60), Qt::NoButton,
+                              Qt::NoModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(&canvas, &wheelHalf);
+        const double expectHalf = std::pow(1.2, 0.5);
+        CHECK(zoomed == 2 && std::fabs(lastFactor - expectHalf) < 1e-6,
+              "media muesca debe emitir pow(1.2, 0.5)");
+
+        QWheelEvent wheelNegHalf(pos, pos, QPoint(), QPoint(0, -60), Qt::NoButton,
+                                 Qt::NoModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(&canvas, &wheelNegHalf);
+        const double expectNegHalf = std::pow(1.2, -0.5);
+        CHECK(zoomed == 3 && std::fabs(lastFactor - expectNegHalf) < 1e-6,
+              "media muesca negativa debe emitir pow(1.2, -0.5)");
+    }
+
+    /* H8: coordenadas sub-pixel (QPointF) no se truncan en clicked/rightClicked/dragged. */
+    {
+        QMouseEvent press(QEvent::MouseButtonPress, QPointF(12.75, 34.25), QPointF(12.75, 34.25),
+                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QMouseEvent release(QEvent::MouseButtonRelease, QPointF(12.75, 34.25), QPointF(12.75, 34.25),
+                            Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(&canvas, &press);
+        QApplication::sendEvent(&canvas, &release);
+        CHECK(std::fabs(lastClickX - 12.75) < 1e-6 && std::fabs(lastClickY - 34.25) < 1e-6,
+              "clicked trunco coordenadas sub-pixel");
+    }
+    {
+        QMouseEvent press(QEvent::MouseButtonPress, QPointF(5.5, 6.25), QPointF(5.5, 6.25),
+                          Qt::RightButton, Qt::RightButton, Qt::NoModifier);
+        QMouseEvent release(QEvent::MouseButtonRelease, QPointF(5.5, 6.25), QPointF(5.5, 6.25),
+                            Qt::RightButton, Qt::RightButton, Qt::NoModifier);
+        QApplication::sendEvent(&canvas, &press);
+        QApplication::sendEvent(&canvas, &release);
+        CHECK(std::fabs(lastRightX - 5.5) < 1e-6 && std::fabs(lastRightY - 6.25) < 1e-6,
+              "rightClicked trunco coordenadas sub-pixel");
+    }
+    {
+        QMouseEvent press(QEvent::MouseButtonPress, QPointF(10.25, 10.5), QPointF(10.25, 10.5),
+                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QMouseEvent move(QEvent::MouseMove, QPointF(20.75, 12.25), QPointF(20.75, 12.25),
+                         Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QMouseEvent release(QEvent::MouseButtonRelease, QPointF(20.75, 12.25), QPointF(20.75, 12.25),
+                            Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(&canvas, &press);
+        QApplication::sendEvent(&canvas, &move);
+        QApplication::sendEvent(&canvas, &release);
+        CHECK(std::fabs(lastDragDx - 10.5) < 1e-6 && std::fabs(lastDragDy - 1.75) < 1e-6,
+              "dragged trunco desplazamiento sub-pixel");
+    }
+
+    /* H8: fondo opaco cuando PaintFn no escribe pixeles (evita basura con WA_OpaquePaintEvent)
+     * y redondeo qRound() en dimensiones impares bajo DPR fraccional. */
+    {
+        ewguiqt::CanvasWidget opaque;
+        opaque.resize(201, 101);
+        opaque.setPaintFn([](unsigned char *, int, int, int) {});
+        const QImage oimg = opaque.grabImage();
+        const qreal odpr = opaque.devicePixelRatioF();
+        const QSize owant(std::max(1, qRound(201 * odpr)), std::max(1, qRound(101 * odpr)));
+        CHECK(oimg.size() == owant, "qRound no se aplico en tamano impar");
+        CHECK(qFuzzyCompare(oimg.devicePixelRatio(), odpr), "devicePixelRatio faltante en oimg");
+        CHECK(oimg.pixelColor(0, 0).alpha() == 255, "el fondo inicial debe ser opaco");
+    }
 
     /* El minimo es el declarado, no el que pida el contenido. */
     CHECK(canvas.minimumSizeHint() == QSize(160, 100), "minimumSizeHint por defecto distinto");

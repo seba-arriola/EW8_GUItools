@@ -13,6 +13,7 @@
 #include <QWheelEvent>
 
 #include <algorithm>
+#include <cmath>
 
 namespace ewguiqt {
 
@@ -53,22 +54,24 @@ void CanvasWidget::setClickSlop(int px)
     m_clickSlop = (px > 0) ? px : 2;
 }
 
-void CanvasWidget::ensureImage(const QSize &pixels)
+void CanvasWidget::ensureImage(const QSize &pixels, qreal dpr)
 {
-    if (m_img.width() == pixels.width() && m_img.height() == pixels.height())
-        return;
-    m_img = QImage(pixels, QImage::Format_ARGB32_Premultiplied);
-    m_allocs++;
+    if (m_img.width() != pixels.width() || m_img.height() != pixels.height()) {
+        m_img = QImage(pixels, QImage::Format_ARGB32_Premultiplied);
+        m_allocs++;
+    }
+    if (!qFuzzyCompare(m_img.devicePixelRatio(), dpr))
+        m_img.setDevicePixelRatio(dpr);
 }
 
 QImage CanvasWidget::grabImage() const
 {
     CanvasWidget *self = const_cast<CanvasWidget *>(this);
     const qreal dpr = self->devicePixelRatioF();
-    const QSize px(std::max(1, int(self->width() * dpr)),
-                   std::max(1, int(self->height() * dpr)));
-    self->ensureImage(px);
-    self->m_img.fill(Qt::transparent);
+    const QSize px(std::max(1, qRound(self->width() * dpr)),
+                   std::max(1, qRound(self->height() * dpr)));
+    self->ensureImage(px, dpr);
+    self->m_img.fill(self->palette().color(QPalette::Window));
     if (self->m_fn)
         self->m_fn(self->m_img.bits(), px.width(), px.height(), self->m_img.bytesPerLine());
     self->m_paints++;
@@ -88,24 +91,27 @@ QSize CanvasWidget::minimumSizeHint() const
 void CanvasWidget::resizeEvent(QResizeEvent *ev)
 {
     const qreal dpr = devicePixelRatioF();
-    ensureImage(QSize(std::max(1, int(ev->size().width() * dpr)),
-                      std::max(1, int(ev->size().height() * dpr))));
+    ensureImage(QSize(std::max(1, qRound(ev->size().width() * dpr)),
+                      std::max(1, qRound(ev->size().height() * dpr))),
+                dpr);
     QWidget::resizeEvent(ev);
 }
 
 void CanvasWidget::paintEvent(QPaintEvent *)
 {
     const qreal dpr = devicePixelRatioF();
-    const QSize px(std::max(1, int(width() * dpr)), std::max(1, int(height() * dpr)));
-    ensureImage(px);
+    const QSize px(std::max(1, qRound(width() * dpr)),
+                   std::max(1, qRound(height() * dpr)));
+    ensureImage(px, dpr);
 
-    m_img.fill(Qt::transparent);
+    m_img.fill(palette().color(QPalette::Window));
     if (m_fn)
         m_fn(m_img.bits(), px.width(), px.height(), m_img.bytesPerLine());
     m_paints++;
 
     QPainter p(this);
-    p.drawImage(QRect(0, 0, width(), height()), m_img);
+    p.setCompositionMode(QPainter::CompositionMode_Source);
+    p.drawImage(QPoint(0, 0), m_img);
 }
 
 void CanvasWidget::mousePressEvent(QMouseEvent *ev)
@@ -113,8 +119,8 @@ void CanvasWidget::mousePressEvent(QMouseEvent *ev)
     if (ev->button() == Qt::LeftButton) {
         m_pressed = true;
         m_moved = false;
-        m_last = ev->position().toPoint();
-        emit pressed(ev->position().x(), ev->position().y());
+        m_last = ev->position();
+        emit pressed(m_last.x(), m_last.y());
         ev->accept();
         return;
     }
@@ -128,14 +134,14 @@ void CanvasWidget::mousePressEvent(QMouseEvent *ev)
 
 void CanvasWidget::mouseMoveEvent(QMouseEvent *ev)
 {
-    emit hovered(ev->position().x(), ev->position().y());
+    const QPointF p = ev->position();
+    emit hovered(p.x(), p.y());
     if (m_pressed) {
-        const QPoint p = ev->position().toPoint();
-        const QPoint d = p - m_last;
-        if (d.manhattanLength() > m_clickSlop)
+        const QPointF d = p - m_last;
+        if (d.manhattanLength() > double(m_clickSlop))
             m_moved = true;
         if (m_moved) {
-            emit dragged(double(d.x()), double(d.y()));
+            emit dragged(d.x(), d.y());
             m_last = p;
             ev->accept();
             return;
@@ -149,17 +155,17 @@ void CanvasWidget::mouseReleaseEvent(QMouseEvent *ev)
     if (ev->button() == Qt::LeftButton && m_pressed) {
         m_pressed = false;
         if (!m_moved) {
-            const QPoint p = ev->position().toPoint();
-            emit clicked(double(p.x()), double(p.y()));
+            const QPointF p = ev->position();
+            emit clicked(p.x(), p.y());
         }
         emit released();
         ev->accept();
         return;
     }
     if (ev->button() == Qt::RightButton && m_rpressed) {
-        const QPoint p = ev->position().toPoint();
+        const QPointF p = ev->position();
         m_rpressed = false;
-        emit rightClicked(double(p.x()), double(p.y()));
+        emit rightClicked(p.x(), p.y());
         ev->accept();
         return;
     }
@@ -177,7 +183,8 @@ void CanvasWidget::wheelEvent(QWheelEvent *ev)
     const int dy = ev->angleDelta().y();
     if (dy != 0) {
         const QPointF p = ev->position();
-        emit zoomed(dy > 0 ? 1.2 : 1.0 / 1.2, p.x(), p.y());
+        const double factor = std::pow(1.2, double(dy) / 120.0);
+        emit zoomed(factor, p.x(), p.y());
         ev->accept();
         return;
     }

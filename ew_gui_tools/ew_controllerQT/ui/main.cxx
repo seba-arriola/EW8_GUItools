@@ -77,6 +77,8 @@ static int run_gui(QApplication &app, const QStringList &args)
                 std::fputs(win.dumpTree().toUtf8().constData(), stdout);
             } else if (std::strcmp(mode, "--layout") == 0) {
                 std::fputs(win.dumpLayout().toUtf8().constData(), stdout);
+            } else if (std::strcmp(mode, "--interact") == 0) {
+                std::fputs(win.runInteractTest().toUtf8().constData(), stdout);
             } else if (std::strcmp(mode, "--shot") == 0) {
                 const char *p = std::getenv("ECQ_SHOT");
                 const QString path = QString::fromUtf8(p && p[0] ? p : "/tmp/ecq_shot.png");

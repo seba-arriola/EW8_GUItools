@@ -19,7 +19,7 @@
 #include <functional>
 
 #include <QImage>
-#include <QPoint>
+#include <QPointF>
 #include <QSize>
 #include <QWidget>
 
@@ -72,7 +72,7 @@ protected:
     void leaveEvent(QEvent *ev) override;
 
 private:
-    void ensureImage(const QSize &pixels);
+    void ensureImage(const QSize &pixels, qreal dpr);
 
     PaintFn m_fn;
     QImage m_img;
@@ -82,7 +82,7 @@ private:
     bool m_moved = false;
     bool m_rpressed = false;
     int m_clickSlop = 2;
-    QPoint m_last;
+    QPointF m_last;
     int m_paints = 0;
     int m_allocs = 0;
 };

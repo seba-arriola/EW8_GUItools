@@ -32,6 +32,7 @@ int  crv_db_seed(CrvDb *d, int hours, CrvSnapshot *snap);
 /* --- Dibujo (crv_map.c) -------------------------------------------------- */
 
 void crv_map_draw(cairo_t *cr, int width, int height,
-                  const CrvMap *m, const CrvMapView *v, const CrvSnapshot *s);
+                  const CrvMap *m, const CrvMapView *v, const CrvSnapshot *s,
+                  double dpr);
 
 #endif /* CRV_INTERNAL_H */

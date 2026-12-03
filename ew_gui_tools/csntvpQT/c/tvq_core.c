@@ -65,6 +65,7 @@ TvqCore *tvq_core_new(const TvqConfig *cfg, char *err, size_t errlen)
     c->modid = cfg->module_id >= 0 ? (unsigned char)cfg->module_id : 0;
     c->instid = 0;
     c->zoom = 1.0;
+    c->view_scale = 1.0;
     /* Sin fase armada: el modo picada se arma con p/s y se cancela con Esc
      * (o al soltar HOLD). Un clic sin fase no pica. */
     c->pick_phase = '\0';
@@ -274,7 +275,7 @@ unsigned tvq_core_tick(TvqCore *c, double now_wall)
 
     /* La envolvente se recalcula a su cadencia (la del GTK) o cuando la UI la
      * invalida; su repintado se traduce aqui para no pintar en cada paquete. */
-    tvq_env_update(c, c->view_w - TVQ_PANEL_WIDTH, 0);
+    tvq_env_update(c, tvq_env_width(c), 0);
     if (c->env_repaint) {
         c->changed |= TVQ_CH_TRACES;
         c->env_repaint = 0;
@@ -306,7 +307,7 @@ void tvq_core_set_hold(TvqCore *c, int on)
         c->pick_phase = '\0'; /* sin HOLD no se puede picar: el modo se apaga */
     }
     tvq_env_invalidate(c);
-    tvq_env_update(c, c->view_w - TVQ_PANEL_WIDTH, 1);
+    tvq_env_update(c, tvq_env_width(c), 1);
     c->changed |= TVQ_CH_TRACES | TVQ_CH_TIME;
 }
 
@@ -375,7 +376,7 @@ void tvq_core_set_time_window_min(TvqCore *c, int m)
         return;
     ((TvqConfig *)c->cfg)->time_window_min = m;
     tvq_env_invalidate(c);
-    tvq_env_update(c, c->view_w - TVQ_PANEL_WIDTH, 1);
+    tvq_env_update(c, tvq_env_width(c), 1);
     c->changed |= TVQ_CH_TRACES | TVQ_CH_TIME;
 }
 
@@ -398,7 +399,7 @@ void tvq_core_set_filter(TvqCore *c, int type, double f1, double f2, int order)
     c->order = order;
 
     tvq_env_invalidate(c);
-    tvq_env_update(c, c->view_w - TVQ_PANEL_WIDTH, 1);
+    tvq_env_update(c, tvq_env_width(c), 1);
     c->changed |= TVQ_CH_TRACES;
 }
 
@@ -448,6 +449,14 @@ void tvq_core_set_colour(TvqCore *c, int role, const double rgb[3])
         return;
     for (int i = 0; i < 3; i++)
         c->colour[role][i] = rgb[i];
+    c->changed |= TVQ_CH_TRACES;
+}
+
+void tvq_core_set_dark(TvqCore *c, int dark)
+{
+    if (!c)
+        return;
+    c->dark_mode = dark ? 1 : 0;
     c->changed |= TVQ_CH_TRACES;
 }
 

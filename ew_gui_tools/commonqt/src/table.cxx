@@ -190,8 +190,16 @@ QVector<int> column_min_widths(QTableView *view, int padding, int maxColumnWidth
             if (cw > width)
                 width = cw;
         }
-        if (rows > 0 &&
-            (model->flags(model->index(0, c)) & Qt::ItemIsUserCheckable))
+        bool hasCheck = false;
+        for (int r = 0; r < rows; ++r) {
+            const QModelIndex ix = model->index(r, c);
+            if ((model->flags(ix) & Qt::ItemIsUserCheckable) ||
+                model->data(ix, Qt::CheckStateRole).isValid()) {
+                hasCheck = true;
+                break;
+            }
+        }
+        if (hasCheck)
             width += check;
         if (maxColumnWidth > 0 && width > maxColumnWidth)
             width = maxColumnWidth;
