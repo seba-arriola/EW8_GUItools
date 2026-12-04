@@ -18,6 +18,7 @@
 #include "bpq_capi.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,8 +32,11 @@
 #include "ewgui/wave.h"
 
 struct BpqWave {
-    WStore *store;
+    WStore         *store;
+    pthread_mutex_t mu;
 };
+
+static pthread_mutex_t g_sds_fetch_mu = PTHREAD_MUTEX_INITIALIZER;
 
 struct BpqTrace {
     EwGuiTrace *tr;
@@ -91,6 +95,7 @@ BpqWave *bpq_wave_open(const BpqConfig *cfg, char *err, size_t errn)
     if (err && errn) err[0] = '\0';
     w = (BpqWave *)calloc(1, sizeof(*w));
     if (!w) return NULL;
+    pthread_mutex_init(&w->mu, NULL);
 
     /* Sin StoreRoot queda solo el SDS (y si tampoco hay, fetch dira "sin datos"). */
     if (!cfg || !cfg->store_root[0]) return w;
@@ -108,6 +113,7 @@ void bpq_wave_close(BpqWave *w)
 {
     if (!w) return;
     if (w->store) wstore_close(w->store);
+    pthread_mutex_destroy(&w->mu);
     free(w);
 }
 
@@ -135,11 +141,13 @@ BpqTrace *bpq_wave_fetch(BpqWave *w, const BpqConfig *cfg,
     prefer_sds = csnhypodbp_sds_prefer(age_h, cfg->sds_enabled, cfg->sds_root,
                                        cfg->sds_fallback_hours);
 
-    /* 1. store, salvo que el evento sea mas viejo que la retencion. */
+    /* 1. store, salvo que el evento sea mas viejo que la retencion.
+     * `w->mu` serializa el acceso compartido desde BpqWaveWorker y BpqLocateWorker. */
     if (w && w->store && !prefer_sds) {
         WStoreTrace st;
 
         memset(&st, 0, sizeof(st));
+        pthread_mutex_lock(&w->mu);
         if (wstore_get(w->store, sta, net, chan, loc, t0, t1, &st) == 0 && st.n > 0) {
             tr = ewgui_trace_new(st.n);
             if (tr) {
@@ -155,12 +163,16 @@ BpqTrace *bpq_wave_fetch(BpqWave *w, const BpqConfig *cfg,
             }
             wstore_trace_free(&st);
         }
+        pthread_mutex_unlock(&w->mu);
     }
 
     /* 2. SDS: primero si el evento es viejo, o como respaldo del store. */
     if (!got && cfg->sds_enabled && cfg->sds_root[0]) {
-        if (csnhypodbp_sds_fetch(sta, net, chan, loc, t0, t1, &raw, &len) > 0 &&
-            raw && len > 0) {
+        int sds_rc;
+        pthread_mutex_lock(&g_sds_fetch_mu);
+        sds_rc = csnhypodbp_sds_fetch(sta, net, chan, loc, t0, t1, &raw, &len);
+        pthread_mutex_unlock(&g_sds_fetch_mu);
+        if (sds_rc > 0 && raw && len > 0) {
             /* Techo de 200 Hz: el decode recorta solo contra la capacidad. */
             const long cap = (long)((seconds + 2.0) * 200.0) + 64;
             double rate = 0.0;

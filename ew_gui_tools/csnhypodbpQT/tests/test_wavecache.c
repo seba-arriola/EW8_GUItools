@@ -11,6 +11,7 @@
  *   make -C ew_gui_tools/csnhypodbpQT test_wavecache && ./test_wavecache
  */
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,39 @@
 #include "bpq_capi.h"
 
 static int g_checks, g_fail;
+
+typedef struct {
+    BpqWaveCache *cache;
+    int           id;
+    int           ok;
+} MtArg;
+
+static void *mt_worker(void *ud)
+{
+    MtArg *a = (MtArg *)ud;
+    int32_t samples[64];
+    int i, ok = 1;
+
+    for (i = 0; i < 64; i++) samples[i] = a->id * 100 + i;
+    for (i = 0; i < 200; i++) {
+        char key[96];
+        BpqTrace *tr = bpq_trace_new(100.0 + (i % 6), 100.0, samples, 64);
+        BpqTrace *got = NULL;
+
+        if (!tr) { ok = 0; break; }
+        (void)bpq_wavecache_key(key, sizeof key, (i % 2) ? "PB01" : "PB02",
+                                "C1", "HHZ", "--", 100.0 + (i % 6), 120.0);
+        (void)bpq_wavecache_put(a->cache, key, tr);
+        if (bpq_wavecache_get(a->cache, key, &got) && got) {
+            if (bpq_trace_n(got) != 64) ok = 0;
+            bpq_trace_free(got);
+        }
+        (void)bpq_wavecache_has(a->cache, key);
+        bpq_trace_free(tr);
+    }
+    a->ok = ok;
+    return NULL;
+}
 
 #define CK(c) do {                                                        \
         g_checks++;                                                       \
@@ -164,6 +198,21 @@ int main(void)
     bpq_wavecache_stats(c, &st);
     CK(st.entries == 0 && st.bytes == 0);
     CK(bpq_wavecache_get(c, k1, &hit) == 0);
+
+    /* --- concurrencia: dos hilos compartiendo la cache -------------------- */
+    {
+        pthread_t th1, th2;
+        MtArg a1 = { c, 1, 0 };
+        MtArg a2 = { c, 2, 0 };
+
+        CK(pthread_create(&th1, NULL, mt_worker, &a1) == 0);
+        CK(pthread_create(&th2, NULL, mt_worker, &a2) == 0);
+        pthread_join(th1, NULL);
+        pthread_join(th2, NULL);
+        CK(a1.ok == 1 && a2.ok == 1);
+        bpq_wavecache_stats(c, &st);
+        CK(st.entries > 0 && st.entries <= 8);
+    }
 
     bpq_wavecache_free(c);
     bpq_trace_free(t1);

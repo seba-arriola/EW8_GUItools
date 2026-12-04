@@ -10,11 +10,18 @@
  * vendorizado, deja `run.log`) -> `csnwphase_parse`. Cualquier fallo se reporta
  * con su texto real: primero el del parser, si no el primer error del log.
  */
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "ewgui/db.h"
 #include "ewgui/db_ids.h"
@@ -30,20 +37,23 @@ struct BpqMwwResult {
 };
 
 struct BpqMww {
-    CsnwphaseCfg  cfg;
-    CsnwphaseInput in;
-    MwwOverrides  ov;
-    char           rundir[BPQ_MAX_STR];
-    char           workdir[BPQ_MAX_STR];
-    char           runerr[512];
-    char           summary[1024];
-    char          *logtxt;       /* salida completa; NULL si no hay           */
-    size_t         logcap;
-    const char    *logsrc;       /* "full_output.txt" / "run.log" / ""        */
-    BpqMwwResult   res;
-    int            have_out;
-    int            attempted;    /* 1 = ya se corrio (para Estado/Motivo)      */
-    int            seeded;
+    CsnwphaseCfg    cfg;
+    CsnwphaseInput  in;
+    MwwOverrides    ov;
+    char            rundir[BPQ_MAX_STR];
+    char            workdir[BPQ_MAX_STR];
+    char            runerr[512];
+    char            summary[1024];
+    char           *logtxt;       /* salida completa; NULL si no hay           */
+    size_t          logcap;
+    const char     *logsrc;       /* "full_output.txt" / "run.log" / ""        */
+    BpqMwwResult    res;
+    int             have_out;
+    int             attempted;    /* 1 = ya se corrio (para Estado/Motivo)      */
+    int             seeded;
+    pthread_mutex_t proc_mu;
+    pid_t           run_pgid;
+    volatile int    cancel;
 };
 
 static void copy_str(char *dst, size_t n, const char *src)
@@ -66,10 +76,12 @@ BpqMww *bpq_mww_new(const BpqConfig *cfg, char *err, size_t errn)
         if (err && errn) snprintf(err, errn, "Mww: sin memoria");
         return NULL;
     }
+    pthread_mutex_init(&m->proc_mu, NULL);
     csnwphase_resolve_path(path, sizeof(path), cfg->mww_config_file);
     if (csnwphase_cfg_load(&m->cfg, path) != 0) {
         if (err && errn)
             snprintf(err, errn, "Mww: no se pudo leer %s", path);
+        pthread_mutex_destroy(&m->proc_mu);
         free(m);
         return NULL;
     }
@@ -78,9 +90,23 @@ BpqMww *bpq_mww_new(const BpqConfig *cfg, char *err, size_t errn)
     return m;
 }
 
+void bpq_mww_cancel(BpqMww *m)
+{
+    if (!m) return;
+    pthread_mutex_lock(&m->proc_mu);
+    m->cancel = 1;
+    if (m->run_pgid > 0) {
+        kill(-m->run_pgid, SIGKILL);
+        kill(m->run_pgid, SIGKILL);
+    }
+    pthread_mutex_unlock(&m->proc_mu);
+}
+
 void bpq_mww_free(BpqMww *m)
 {
     if (!m) return;
+    bpq_mww_cancel(m);
+    pthread_mutex_destroy(&m->proc_mu);
     free(m->logtxt);
     free(m);
 }
@@ -332,6 +358,155 @@ static void build_texts(BpqMww *m)
         snprintf(m->summary, sizeof(m->summary), "Mw —   M0 %.3e N·m", o->m0);
 }
 
+/* Ejecuta `run.sh` en su propio grupo de procesos para poder matarlo (junto con
+ * wpinversion/wpinversion_gs/prep_kernels) al cancelar o cerrar la ventana.
+ * Devuelve 0 = OK, -2 = cancelado, -3 = timeout, -1 = fallo del script. */
+static int run_mww_script(BpqMww *m, const CsnwphaseCfg *cfg, double magnitude,
+                          char *err, size_t errlen)
+{
+    char script[1024], logpath[1024], line[2048];
+    FILE *log, *sf;
+    int sync_fd[2];
+    pid_t pid;
+    int status = 0, reaped = 0, cancelled = 0, timedout = 0, rc = 0;
+    time_t t0;
+
+    if (err && errlen) err[0] = '\0';
+    snprintf(script, sizeof(script), "%s/run.sh", m->rundir);
+    if (csnwphase_run_script(cfg, m->rundir, script, magnitude) != 0) {
+        if (err && errlen)
+            snprintf(err, errlen, "no se pudo escribir %s", script);
+        return -1;
+    }
+
+    snprintf(logpath, sizeof(logpath), "%s/run.log", m->rundir);
+    log = fopen(logpath, "a");
+    if (!log) {
+        if (err && errlen)
+            snprintf(err, errlen, "no se pudo abrir %s", logpath);
+        return -1;
+    }
+    fprintf(log, "\n##### run.sh (ejecucion) #####\n");
+    sf = fopen(script, "r");
+    if (sf) {
+        while (fgets(line, sizeof(line), sf))
+            fputs(line, log);
+        fclose(sf);
+    }
+    fclose(log);
+
+    if (m->cancel) {
+        if (err && errlen) snprintf(err, errlen, "cancelado");
+        return -2;
+    }
+    if (pipe(sync_fd) != 0) {
+        if (err && errlen)
+            snprintf(err, errlen, "pipe: %s", strerror(errno));
+        return -1;
+    }
+
+    pid = fork();
+    if (pid < 0) {
+        close(sync_fd[0]);
+        close(sync_fd[1]);
+        if (err && errlen)
+            snprintf(err, errlen, "fork: %s", strerror(errno));
+        return -1;
+    }
+    if (pid == 0) {
+        int lfd;
+
+        setpgid(0, 0);
+        close(sync_fd[0]);   /* sync_fd[1] queda abierto hasta que muera el grupo */
+        lfd = open(logpath, O_WRONLY | O_CREAT | O_APPEND, 0666);
+        if (lfd < 0) _exit(127);
+        if (dup2(lfd, STDOUT_FILENO) < 0 || dup2(lfd, STDERR_FILENO) < 0)
+            _exit(127);
+        if (lfd > STDERR_FILENO) close(lfd);
+        execl("/bin/sh", "sh", script, (char *)NULL);
+        _exit(127);
+    }
+
+    setpgid(pid, pid);
+    close(sync_fd[1]);
+    pthread_mutex_lock(&m->proc_mu);
+    m->run_pgid = pid;
+    if (m->cancel) {
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+        cancelled = 1;
+    }
+    pthread_mutex_unlock(&m->proc_mu);
+
+    t0 = time(NULL);
+    while (!reaped) {
+        struct pollfd pfd;
+
+        pfd.fd = sync_fd[0];
+        pfd.events = POLLIN | POLLHUP;
+        pfd.revents = 0;
+        (void)poll(&pfd, 1, 100);
+
+        pthread_mutex_lock(&m->proc_mu);
+        {
+            const pid_t w = waitpid(pid, &status, WNOHANG);
+
+            if (w == pid || (w < 0 && errno == ECHILD)) {
+                m->run_pgid = 0;
+                reaped = 1;
+            }
+            if (m->cancel) cancelled = 1;
+        }
+        pthread_mutex_unlock(&m->proc_mu);
+
+        if (reaped) break;
+        if (cancelled) break;
+        if (cfg->timeout_sec > 0 && (time(NULL) - t0) >= cfg->timeout_sec) {
+            timedout = 1;
+            break;
+        }
+    }
+
+    if (!reaped) {
+        pthread_mutex_lock(&m->proc_mu);
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+        m->run_pgid = 0;
+        pthread_mutex_unlock(&m->proc_mu);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
+    close(sync_fd[0]);
+    if (m->cancel) cancelled = 1;
+
+    if (WIFEXITED(status)) rc = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) rc = 128 + WTERMSIG(status);
+    else rc = -1;
+
+    log = fopen(logpath, "a");
+    if (log) {
+        fprintf(log, "##### fin run.sh (rc=%d) #####\n", rc);
+        fclose(log);
+    }
+
+    if (cancelled) {
+        if (err && errlen) snprintf(err, errlen, "cancelado");
+        return -2;
+    }
+    if (timedout) {
+        if (err && errlen)
+            snprintf(err, errlen, "timeout tras %d s (ver %s/run.log)",
+                     cfg->timeout_sec, m->rundir);
+        return -3;
+    }
+    if (rc != 0) {
+        if (err && errlen)
+            snprintf(err, errlen, "run.sh termino con rc=%d (ver %s/run.log)",
+                     rc, m->rundir);
+        return -1;
+    }
+    return 0;
+}
+
 BpqMwwResult *bpq_mww_run(BpqMww *m, int dry_run, char *err, size_t errn)
 {
     CsnwphaseCfg cfg;
@@ -345,6 +520,11 @@ BpqMwwResult *bpq_mww_run(BpqMww *m, int dry_run, char *err, size_t errn)
         return NULL;
     }
 
+    pthread_mutex_lock(&m->proc_mu);
+    m->cancel = 0;
+    m->run_pgid = 0;
+    pthread_mutex_unlock(&m->proc_mu);
+
     cfg = m->cfg;
     in = m->in;
     mww_over_apply(&m->ov, &in, &cfg);
@@ -355,6 +535,12 @@ BpqMwwResult *bpq_mww_run(BpqMww *m, int dry_run, char *err, size_t errn)
 
     rc = csnwphase_input_prep(&cfg, &in, m->rundir, &nsta, &ntr, ebuf,
                               sizeof(ebuf));
+    if (m->cancel) {
+        copy_str(m->runerr, sizeof(m->runerr), "cancelado");
+        build_texts(m);
+        if (err && errn) copy_str(err, errn, m->runerr);
+        return NULL;
+    }
     if (rc != 0) {
         copy_str(m->runerr, sizeof(m->runerr),
                  ebuf[0] ? ebuf : "no se pudo preparar la entrada (ondas/PZs)");
@@ -363,8 +549,17 @@ BpqMwwResult *bpq_mww_run(BpqMww *m, int dry_run, char *err, size_t errn)
         return NULL;
     }
 
-    rc = csnwphase_run(&cfg, m->rundir, dry_run, in.magnitude, ebuf,
-                       sizeof(ebuf));
+    if (dry_run)
+        rc = csnwphase_run(&cfg, m->rundir, 1, in.magnitude, ebuf, sizeof(ebuf));
+    else
+        rc = run_mww_script(m, &cfg, in.magnitude, ebuf, sizeof(ebuf));
+
+    if (rc == -2 || m->cancel) {
+        copy_str(m->runerr, sizeof(m->runerr), "cancelado");
+        build_texts(m);
+        if (err && errn) copy_str(err, errn, m->runerr);
+        return NULL;
+    }
     if (rc != 0 && ebuf[0]) copy_str(m->runerr, sizeof(m->runerr), ebuf);
 
     /* Aunque el wrapper salga != 0, si el motor dejo una solucion se muestra
@@ -444,6 +639,22 @@ int bpq_mww_result_rows(const BpqMww *m, BpqMwwResultRow *rows, int max)
 int bpq_mww_tensor_ready(const BpqMww *m)
 {
     return (m && m->have_out && m->res.out.ok && m->res.out.have_mt) ? 1 : 0;
+}
+
+void bpq_mww_ball_snapshot(const BpqMww *m, BpqMwwBallCtx *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!m || !m->have_out) return;
+    out->have_out = 1;
+    if (!m->res.out.have_mt) return;
+    out->have_mt = 1;
+    out->m_rr = m->res.out.m_rr;
+    out->m_tt = m->res.out.m_tt;
+    out->m_pp = m->res.out.m_pp;
+    out->m_rt = m->res.out.m_rt;
+    out->m_rp = m->res.out.m_rp;
+    out->m_tp = m->res.out.m_tp;
 }
 
 /* Resultado crudo para el dibujo de la playera (interno de c/). */

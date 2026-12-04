@@ -232,7 +232,7 @@ CANVAS_DEPS = $(BUILDDIR)/c_bpq_canvas.o $(BUILDDIR)/c_bpq_map.o \
 $(BUILDDIR)/test_canvas: tests/test_canvas.c $(CANVAS_DEPS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_canvas.c $(CANVAS_DEPS) \
-	    $(EWLIBS) $(PQLIBS) $(CAIRO) -lm
+	    $(EWLIBS) $(PQLIBS) $(CAIRO) -lm -lpthread
 	@chmod +x $@
 
 # Anillos + mensajes: necesita rw_mag.o (wr_mag_scnl/rd_mag) y libew_mt.a (GetKey).
@@ -281,7 +281,7 @@ WAVE_DEPS := $(BUILDDIR)/c_bpq_wave.o $(BUILDDIR)/c_bpq_sds_globals.o \
 $(BUILDDIR)/test_wave: tests/test_wave.c $(WAVE_DEPS) $(EWLIBS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_wave.c $(WAVE_DEPS) $(EWLIBS) \
-	    $(CAIRO) -lm
+	    $(CAIRO) -lm -lpthread
 	@chmod +x $@
 
 # Cache de trazas (LRU por bytes): trazas sinteticas, sin store ni SDS.
@@ -289,7 +289,7 @@ $(BUILDDIR)/test_wavecache: tests/test_wavecache.c $(WAVE_DEPS) \
                 $(BUILDDIR)/c_bpq_wavecache.o $(EWLIBS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_wavecache.c $(WAVE_DEPS) \
-	    $(BUILDDIR)/c_bpq_wavecache.o $(EWLIBS) $(CAIRO) -lm
+	    $(BUILDDIR)/c_bpq_wavecache.o $(EWLIBS) $(CAIRO) -lm -lpthread
 	@chmod +x $@
 
 # Tiempos de viaje P en capas (.crh): formulas cerradas, sin store ni SDS.
@@ -356,7 +356,7 @@ MANUAL_DEPS := $(BUILDDIR)/c_bpq_manual.o $(BUILDDIR)/bp_manual.o \
 $(BUILDDIR)/test_manual: tests/test_manual.c $(MANUAL_DEPS) $(CANVAS_DEPS) $(EWLIBS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_manual.c $(MANUAL_DEPS) \
-	    $(CANVAS_DEPS) $(EWLIBS) $(PQLIBS) $(CAIRO) -lm
+	    $(CANVAS_DEPS) $(EWLIBS) $(PQLIBS) $(CAIRO) -lm -lpthread
 	@chmod +x $@
 
 # Estado manual por evento: clave, migracion y no borrar al cambiar de solucion.
@@ -371,7 +371,7 @@ $(BUILDDIR)/test_manual_state: tests/test_manual_state.c $(BUILDDIR)/c_bpq_manua
 $(BUILDDIR)/test_traces: tests/test_traces.c $(CANVAS_DEPS) $(EWLIBS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_traces.c $(CANVAS_DEPS) \
-	    $(EWLIBS) $(PQLIBS) $(CAIRO) -lm
+	    $(EWLIBS) $(PQLIBS) $(CAIRO) -lm -lpthread
 	@chmod +x $@
 
 # Sub-pestana magnitudes (6.1): ventanas (magmarks), filas (magrow), puerta
@@ -388,14 +388,14 @@ MAG_DEPS := $(BUILDDIR)/c_bpq_magpanel.o $(BUILDDIR)/c_bpq_draw_mag.o \
 $(BUILDDIR)/test_magpanel: tests/test_magpanel.c $(MAG_DEPS) $(EWLIBS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_magpanel.c $(MAG_DEPS) \
-	    $(EWLIBS) $(PQLIBS) $(CAIRO) -lm
+	    $(EWLIBS) $(PQLIBS) $(CAIRO) -lm -lpthread
 	@chmod +x $@
 
 # Eje de tiempo comun: estilo, paso 1-2-5, banda de arrastre y gesto de release.
 $(BUILDDIR)/test_axis: tests/test_axis.c $(CANVAS_DEPS) $(EWLIBS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_axis.c $(CANVAS_DEPS) \
-	    $(EWLIBS) $(PQLIBS) $(CAIRO) -lm
+	    $(EWLIBS) $(PQLIBS) $(CAIRO) -lm -lpthread
 	@chmod +x $@
 
 # Panel Mww (6.3): config de csnwphase + overrides de la tabla + playera.
@@ -428,7 +428,7 @@ $(BUILDDIR)/mk_test_arc: tests/mk_test_arc.c $(RINGS_DEPS) | $(BUILDDIR)
 $(BUILDDIR)/test_draw_map: tests/test_draw_map.c $(CANVAS_DEPS) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_draw_map.c $(CANVAS_DEPS) \
-	    $(EWLIBS) $(PQLIBS) $(CAIRO) -lm
+	    $(EWLIBS) $(PQLIBS) $(CAIRO) -lm -lpthread
 	@chmod +x $@
 
 # AC3: bpq_capi.h es C++-safe incluso incluido DESPUES de Qt (`slots`).

@@ -67,6 +67,7 @@ private:
     void tick();                       /* "corriendo csnwphase… N s" */
 
     BpqMww         *m_mww = nullptr;
+    BpqMwwBallCtx   m_ballCtx{};
     bool            m_busy = false;
     QVector<BpqMwwParamRow> m_rows;
 

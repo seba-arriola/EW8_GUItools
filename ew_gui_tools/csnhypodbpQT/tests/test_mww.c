@@ -3,12 +3,16 @@
  * parseo de cada celda), invariante "un fallo nunca es mudo", playera y guardado
  * del tensor sin origin.
  */
+#include <errno.h>
 #include <math.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cairo.h>
@@ -366,6 +370,32 @@ int main(void)
         CK(strcmp(rr[9].value, "14") == 0);
         CK(strcmp(rr[12].value, "sí") == 0);
         CK(bpq_mww_tensor_ready(m) == 1);
+        {
+            BpqMwwBallCtx snap;
+            unsigned char *buf = (unsigned char *)calloc(160 * 160, 4);
+
+            bpq_mww_ball_snapshot(m, &snap);
+            CK(snap.have_out == 1 && snap.have_mt == 1);
+            CK(fabs(snap.m_rr - 1.0e+23) < 1.0e+15);
+            if (buf) {
+                cairo_surface_t *sf = cairo_image_surface_create_for_data(
+                    buf, CAIRO_FORMAT_ARGB32, 160, 160, 160 * 4);
+                cairo_t *cr = cairo_create(sf);
+                int dark = 0;
+
+                bpq_mww_ball_draw_ctx(cr, 160, 160, &snap);
+                cairo_destroy(cr);
+                cairo_surface_destroy(sf);
+                for (int k = 0; k < 160 * 160; k++)
+                    if (buf[k * 4] < 200 || buf[k * 4 + 1] < 200 ||
+                        buf[k * 4 + 2] < 200)
+                        dark++;
+                CK(dark > 100);
+                free(buf);
+            }
+            bpq_mww_cancel(NULL);
+            bpq_mww_cancel(m);
+        }
     }
 
     /* --- 8. sin archivos del motor: run.log completo + motivo real -------- */

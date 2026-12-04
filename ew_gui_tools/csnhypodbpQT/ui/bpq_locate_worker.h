@@ -30,7 +30,7 @@ class BpqLocateWorker : public QObject
     Q_OBJECT
 public:
     BpqLocateWorker(BpqWave *wave, const BpqConfig *cfg, const BpqStations *st,
-                    QObject *parent = nullptr);
+                    BpqWaveCache *cache, QObject *parent = nullptr);
 
     /* Corre EN el hilo del worker (QMetaObject::invokeMethod del llamador).
      * `pickOn` es un array plano de 2*nrows: [i*2] = P, [i*2+1] = S.
@@ -69,6 +69,7 @@ private:
     BpqWave           *m_wave;
     const BpqConfig   *m_cfg;
     const BpqStations *m_st;
+    BpqWaveCache      *m_cache;
     volatile int       m_cancel;
 };
 

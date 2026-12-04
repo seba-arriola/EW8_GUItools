@@ -63,7 +63,6 @@
 #include <QSignalBlocker>
 #include <QTextEdit>
 #include <QSplitter>
-#include <QStandardItemModel>
 #include <QStatusBar>
 #include <QStringList>
 #include <QTableView>
@@ -202,13 +201,6 @@ static void buildMagReqs(const BpqStations *cat, const BpqConfig *cfg,
     }
 }
 
-/* Cabeceras de las tablas que aun no tienen modelo propio (fases 3/6). Las de
- * Eventos/Origins viven en la capa C (bpq_event_header/bpq_origin_header), que es
- * donde esta el contrato de paridad con la version GTK. */
-static const char *const kStaHeaders[5]  = { "station", "dist[km]", "pick", "stat", "res" };
-static const char *const kMagHeaders[8]  = { "station", "dist[km]", "ancla", "t0[s]", "t1[s]",
-                                             "mag", "res", "stat" };
-
 static QTableView *make_view(const QString &cls)
 {
     QTableView *v = new QTableView;
@@ -231,15 +223,6 @@ static QTableView *make_view(const QString &cls)
     /* Anchos acotados: una tabla que pida mucho ancho infla el minimo de la
      * ventana (trampa T6 de WSLg). */
     v->setMinimumWidth(180);
-    return v;
-}
-
-static QTableView *make_table(const char *const *headers, int n, const QString &cls)
-{
-    QTableView *v = make_view(cls);
-    QStandardItemModel *m = new QStandardItemModel(0, n, v);
-    for (int i = 0; i < n; i++) m->setHeaderData(i, Qt::Horizontal, QString::fromUtf8(headers[i]));
-    v->setModel(m);
     return v;
 }
 
@@ -278,18 +261,14 @@ BpqMainWindow::~BpqMainWindow()
     if (m_worker) { m_worker->stop(); delete m_worker; m_worker = nullptr; }
     if (m_rings)  { bpq_rings_close(m_rings); m_rings = nullptr; }
     if (m_events) { bpq_events_free(m_events); m_events = nullptr; }
-    /* El hilo de ondas tiene que parar ANTES de cerrar el store. */
+    /* Los hilos de ondas y locate tienen que parar ANTES de liberar la cache y
+     * cerrar el store. */
     if (m_waveThread) {
         m_waveThread->quit();
         m_waveThread->wait();
         m_waveWorker = nullptr;      /* el worker se borra en QThread::finished */
         delete m_waveThread;
         m_waveThread = nullptr;
-    }
-    /* La cache la toca el worker: se libera con el hilo ya parado. */
-    if (m_waveCache) {
-        bpq_wavecache_free(m_waveCache);
-        m_waveCache = nullptr;
     }
     /* Si hay un locate en curso se pide aborto: la cadena lo ve en el proximo
      * paso y el hilo termina sin dejar el refinador huerfano. */
@@ -301,15 +280,23 @@ BpqMainWindow::~BpqMainWindow()
         delete m_locThread;
         m_locThread = nullptr;
     }
-    /* El hilo del Mww tambien es hijo de la ventana: si sigue vivo, el
-     * ~QThread aborta al destruir la ventana (y se pierde el --dump). */
+    /* La cache la comparten wave y locate: se libera con ambos hilos parados. */
+    if (m_waveCache) {
+        bpq_wavecache_free(m_waveCache);
+        m_waveCache = nullptr;
+    }
+    /* El hilo del Mww tambien es hijo de la ventana: cancelar mata el grupo de
+     * procesos de csnwphase para que wait() no bloquee el cierre. */
     if (m_mwwThread) {
+        if (m_mww) bpq_mww_cancel(m_mww);
         m_mwwThread->quit();
         m_mwwThread->wait();
         m_mwwWorker = nullptr;
         delete m_mwwThread;
         m_mwwThread = nullptr;
     }
+    if (m_mww) { bpq_mww_free(m_mww); m_mww = nullptr; }
+    if (m_magPanel) { bpq_magpanel_free(m_magPanel); m_magPanel = nullptr; }
     for (BpqTrace *t : m_traces) bpq_trace_free(t);
     m_traces.clear();
     for (BpqStaLta *s : m_stalta) bpq_stalta_free(s);
@@ -542,7 +529,7 @@ void BpqMainWindow::openData()
     /* `locate`: csnloc + refinador corren en su hilo (segundos). El worker no
      * toca el catalogo mas que en lectura (vive lo que la ventana). */
     m_locThread = new QThread(this);
-    m_locWorker = new BpqLocateWorker(m_wave, m_cfg, m_staCat);
+    m_locWorker = new BpqLocateWorker(m_wave, m_cfg, m_staCat, m_waveCache);
     m_locWorker->moveToThread(m_locThread);
     connect(m_locThread, &QThread::finished, m_locWorker, &QObject::deleteLater);
     connect(m_locWorker, &BpqLocateWorker::finished, this,
@@ -2859,7 +2846,7 @@ void BpqMainWindow::confirmCandidate()
                                 .arg(m_cand.version)
                                 .arg(m_cand.otime, 0, 'f', 3);
 
-        if (m_mww && bpq_mww_tensor_ready(m_mww) && m_mwwFor == key) {
+        if (m_mww && !m_mwwBusy && bpq_mww_tensor_ready(m_mww) && m_mwwFor == key) {
             const int mod = m_cand.mod;
             char algbuf[64];
             const char *alg = bpq_mod_label(mod, algbuf, sizeof(algbuf));
@@ -2869,7 +2856,7 @@ void BpqMainWindow::confirmCandidate()
                              ? 1
                              : 0;
             if (!msg[0]) snprintf(msg, sizeof(msg), "sin base de datos");
-        } else if (m_mww && bpq_mww_tensor_ready(m_mww)) {
+        } else if (m_mww && !m_mwwBusy && bpq_mww_tensor_ready(m_mww)) {
             snprintf(msg, sizeof(msg), "el Mww es de otra solucion (no se guarda)");
         } else {
             snprintf(msg, sizeof(msg), "sin inversion de fase W");
@@ -3571,26 +3558,23 @@ void BpqMainWindow::startMww()
                               Qt::QueuedConnection);
 }
 
-/* Cancel: el motor no expone cancelacion, asi que se DESCARTA el resultado en
- * vuelo (el hilo termina solo). La tabla queda deshabilitada mientras corre. */
+/* Cancel: mata el grupo de procesos de csnwphase (`bpq_mww_cancel`) para que
+ * el worker regrese de inmediato sin dejar motores huerfanos. `m_mwwBusy`
+ * permanece activo hasta que llega `mwwFinished` para no tocar `m_mww` en
+ * paralelo con el hilo del worker. */
 void BpqMainWindow::cancelMww()
 {
     if (!m_mwwBusy) return;
-    ++m_mwwJob;
-    m_mwwBusy = false;
-    if (m_mwwPanel) {
-        m_mwwPanel->setBusy(false);
-        m_mwwPanel->setStatus(
-            QStringLiteral("cancelado: resultado descartado (el motor sigue "
-                           "hasta terminar)"),
-            true);
-    }
+    if (m_mww) bpq_mww_cancel(m_mww);
+    statusBar()->showMessage(QStringLiteral("Mww: cancelando…"), 2000);
+    if (m_mwwPanel)
+        m_mwwPanel->setStatus(QStringLiteral("cancelando csnwphase…"), false);
 }
 
 void BpqMainWindow::mwwFinished(quint64 job, bool ok, const QString &err,
                                 double secs)
 {
-    if (job != m_mwwJob) return;      /* cancelado: se descarta */
+    if (job != m_mwwJob) return;      /* corrida obsoleta: se descarta */
     m_mwwBusy = false;
     if (m_mwwPanel) {
         m_mwwPanel->setBusy(false);
@@ -3605,6 +3589,8 @@ void BpqMainWindow::mwwFinished(quint64 job, bool ok, const QString &err,
                     .arg(QString::fromUtf8(bpq_mww_rundir(m_mww)))
                     .arg(secs, 0, 'f', 0),
                 false);
+        } else if (err == QStringLiteral("cancelado")) {
+            m_mwwPanel->setStatus(QStringLiteral("cancelado"), true);
         } else {
             m_mwwPanel->setStatus(
                 QStringLiteral("sin solucion: %1")
@@ -5501,7 +5487,7 @@ void BpqMainWindow::buildProcesarTab()
         m_splitPicking = new QSplitter(Qt::Horizontal, pk);
         m_splitPicking->setObjectName("split_picking");
 
-        m_staView = make_table(kStaHeaders, 5, "sta-table");
+        m_staView = make_view("sta-table");
         m_staModel = new BpqStationsModel(this);
         m_staProxy = new ewguiqt::SortProxy(this);
         m_staProxy->setSourceModel(m_staModel);
@@ -5590,7 +5576,7 @@ void BpqMainWindow::buildProcesarTab()
         m_splitMag = new QSplitter(Qt::Horizontal, traceRoot);
         m_splitMag->setObjectName("split_mag");
 
-        m_magView = make_table(kMagHeaders, 8, "mag-table");
+        m_magView = make_view("mag-table");
         m_magModel = new BpqMagModel(this);
         m_magProxy = new ewguiqt::SortProxy(this);
         m_magProxy->setSourceModel(m_magModel);

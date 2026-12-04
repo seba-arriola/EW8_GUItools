@@ -431,8 +431,8 @@ const int32_t *bpq_trace_filtered(const BpqTrace *t, long *n);
 typedef struct BpqStaLta BpqStaLta;
 
 /* --- cache de trazas (LRU por bytes) ------------------------------------- *
- * La usa SOLO el hilo del worker: el mapa no es thread-safe. Los contadores
- * son atomicos para que `--dump` los lea desde el hilo de la UI. */
+ * Protegida con mutex interno: la comparten BpqWaveWorker y BpqLocateWorker,
+ * y los contadores atomicos permiten que `--dump` los lea desde la UI. */
 typedef struct BpqWaveCache BpqWaveCache;
 
 typedef struct {
@@ -918,6 +918,20 @@ int     bpq_mww_result_rows(const BpqMww *m, BpqMwwResultRow *rows, int max);
 
 /* 1 si el resultado tiene mecanismo focal (se puede guardar el tensor). */
 int     bpq_mww_tensor_ready(const BpqMww *m);
+
+/* Copia plana del tensor para pintar `BPQ_SCENE_MWW_BALL` en el hilo GUI sin
+ * leer `BpqMww` en paralelo con `BpqMwwWorker`. */
+typedef struct {
+    int    have_out;
+    int    have_mt;
+    double m_rr, m_tt, m_pp, m_rt, m_rp, m_tp;
+} BpqMwwBallCtx;
+
+void    bpq_mww_ball_snapshot(const BpqMww *m, BpqMwwBallCtx *out);
+
+/* Aborta una corrida en curso matando el grupo de procesos de `run.sh`.
+ * Seguro de llamar desde el hilo GUI mientras otro hilo ejecuta `bpq_mww_run`. */
+void    bpq_mww_cancel(BpqMww *m);
 /* Guarda la solucion en la BD si falta (event + origin `<E<qid>-<hora>>:<mod>`)
  * y le cuelga su Mww y su mecanismo focal, dejandola preferida. Es el mismo
  * camino que `csnhypodbp_mww_persist` de la GTK (upsert_event / origin_if_absent

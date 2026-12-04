@@ -35,8 +35,10 @@ void bpq_mag_draw(cairo_t *cr, int w, int h, const BpqMagCtx *c);
 void bpq_mag_draw_axis(cairo_t *cr, int w, int h, const BpqMagCtx *c);
 
 /* Panel Mww (fase 6.3): playera del mecanismo focal. El resultado se pide
- * opaco (`bpq_mww_out_raw`) para que este .c sea el unico que ve csnwphase.h. */
+ * opaco (`bpq_mww_out_raw`) para que este .c sea el unico que ve csnwphase.h;
+ * la UI dibuja desde `BpqMwwBallCtx` para no compartir `BpqMww` con el worker. */
 void        bpq_mww_ball_draw(cairo_t *cr, int w, int h, const BpqMww *m);
+void        bpq_mww_ball_draw_ctx(cairo_t *cr, int w, int h, const BpqMwwBallCtx *c);
 const void *bpq_mww_out_raw(const BpqMww *m);
 
 /* Test/diagnostico: parsea un rundir ya existente y arma sus textos, sin correr

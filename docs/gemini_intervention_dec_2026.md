@@ -18,7 +18,7 @@
 ### Fase 2 — Robustez, memoria, cierre limpio y paridad funcional
 - [x] **H6.** Completar `BpqSearchDialog`, agregar aviso/botón persistente `Clear search` y menús faltantes en `csnhypodbpQT`
 - [x] **H7.** Pulir UX de `csntvpQT` (`STALE DATA`, filtros, foco de scrollbar, export), `LogView`, `ListSelectDialog` y rueda sin datos en `csnrvQT`
-- [ ] **H10.** Corregir fugas de memoria (`bpq_mww_free`, `bpq_magpanel_free`, modelos huérfanos) y concurrencia de workers en `csnhypodbpQT`
+- [x] **H10.** Corregir fugas de memoria (`bpq_mww_free`, `bpq_magpanel_free`, modelos huérfanos) y concurrencia de workers en `csnhypodbpQT`
 - [x] **H11.** Atender `TERMINATE` en `ew_controllerQT`, `SIGINT`/`SIGTERM` en `ewguiqt::boot()`, refresco no bloqueante en `csnstaevdispQT` y cotas mínimas WSLg (`Error 71`)
 
 ### Fase 3 — `commonqt`, HiDPI (`devicePixelRatio`) y Modo Oscuro transversal

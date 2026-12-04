@@ -9,9 +9,9 @@
  * Las trazas se crean en el worker y se liberan en el hilo principal con
  * bpq_trace_free: EwGuiTrace es malloc puro, sin afinidad de hilo.
  *
- * La cache (BpqWaveCache) la toca SOLO este hilo: `runJob` la consulta antes de
- * ir al store/SDS y `runPrefetch` la llena en segundo plano. El hilo principal
- * solo la libera al cerrar la ventana.
+ * La cache (BpqWaveCache) y el store (BpqWave) llevan mutex interno y se
+ * comparten con BpqLocateWorker; el hilo principal solo los libera al cerrar
+ * la ventana con ambos hilos ya detenidos.
  */
 #ifndef BPQ_WAVE_WORKER_H
 #define BPQ_WAVE_WORKER_H

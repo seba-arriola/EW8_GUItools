@@ -15,28 +15,39 @@
 
 namespace {
 
-/* Baja las trazas de `req` y arma el trace alineado. Devuelve cuantas entradas
- * quedaron (las trazas se guardan en `traces` para liberarlas despues). */
-int fetch_traces(BpqWave *wave, const BpqConfig *cfg,
-               const QVector<BpqFetchReq> &req,
-               BpqTrace **traces, CsnhypodbpTrace *trace, int max)
+/* Baja las trazas de `req` (consultando/llenando `cache`) y arma el trace
+ * alineado. Devuelve cuantas entradas quedaron (las trazas se guardan en
+ * `traces` para liberarlas despues). */
+int fetch_traces(BpqWave *wave, const BpqConfig *cfg, BpqWaveCache *cache,
+                 volatile int *cancel, const QVector<BpqFetchReq> &req,
+                 BpqTrace **traces, CsnhypodbpTrace *trace, int max)
 {
     int n = 0;
 
     for (int i = 0; i < req.size() && n < max; i++) {
         char ferr[256] = "";
+        char key[128] = "";
         const QByteArray sta = req.at(i).sta.toUtf8();
         const QByteArray net = req.at(i).net.toUtf8();
         const QByteArray chan = req.at(i).chan.toUtf8();
         const QByteArray loc = req.at(i).loc.toUtf8();
-        BpqTrace *tr;
+        BpqTrace *tr = nullptr;
 
+        if (cancel && *cancel) break;
         if (!(req.at(i).seconds > 0.0)) continue;
-        tr = wave ? bpq_wave_fetch(wave, cfg, sta.constData(),
-                                   net.constData(), chan.constData(),
-                                   loc.constData(), req.at(i).t0,
-                                   req.at(i).seconds, ferr, sizeof(ferr))
-                  : nullptr;
+        if (cache)
+            (void)bpq_wavecache_key(key, sizeof(key), sta.constData(),
+                                    net.constData(), chan.constData(),
+                                    loc.constData(), req.at(i).t0,
+                                    req.at(i).seconds);
+        if (!(key[0] && bpq_wavecache_get(cache, key, &tr))) {
+            tr = wave ? bpq_wave_fetch(wave, cfg, sta.constData(),
+                                       net.constData(), chan.constData(),
+                                       loc.constData(), req.at(i).t0,
+                                       req.at(i).seconds, ferr, sizeof(ferr))
+                      : nullptr;
+            if (tr && key[0]) bpq_wavecache_put(cache, key, tr);
+        }
 
         traces[n] = tr;
         if (!tr) continue;
@@ -59,8 +70,10 @@ void release_traces(BpqTrace **traces, int n, int max)
 }   /* namespace */
 
 BpqLocateWorker::BpqLocateWorker(BpqWave *wave, const BpqConfig *cfg,
-                                 const BpqStations *st, QObject *parent)
-    : QObject(parent), m_wave(wave), m_cfg(cfg), m_st(st), m_cancel(0)
+                                 const BpqStations *st, BpqWaveCache *cache,
+                                 QObject *parent)
+    : QObject(parent), m_wave(wave), m_cfg(cfg), m_st(st), m_cache(cache),
+      m_cancel(0)
 {
     qRegisterMetaType<BpqLocateOut *>("BpqLocateOut *");
     qRegisterMetaType<CsnhypodbpMagOut *>("CsnhypodbpMagOut *");
@@ -89,15 +102,20 @@ void BpqLocateWorker::runJob(quint64 jobId, const CsnhypodbpSolution &base,
     m_cancel = 0;
     t.start();
 
-    ntr = fetch_traces(m_wave, m_cfg, req, traces, trace, BPQ_TRACE_MAX);
-
-    ok = bpq_locate_run(m_cfg, m_st, &base, locator.constData(),
-                        rows.constData(), rows.size(),
-                        (const int (*)[2])on, autoOn, manualOn, theoOn,
-                        fixDepthKm, trace, ntr,
-                        ovr.isEmpty() ? nullptr : ovr.constData(), ovr.size(),
-                        kindMask, out, &m_cancel,
-                        err, sizeof(err)) == 1;
+    ntr = fetch_traces(m_wave, m_cfg, m_cache, &m_cancel, req, traces, trace,
+                       BPQ_TRACE_MAX);
+    if (m_cancel) {
+        std::snprintf(err, sizeof(err), "cancelado");
+        ok = false;
+    } else {
+        ok = bpq_locate_run(m_cfg, m_st, &base, locator.constData(),
+                            rows.constData(), rows.size(),
+                            (const int (*)[2])on, autoOn, manualOn, theoOn,
+                            fixDepthKm, trace, ntr,
+                            ovr.isEmpty() ? nullptr : ovr.constData(), ovr.size(),
+                            kindMask, out, &m_cancel,
+                            err, sizeof(err)) == 1;
+    }
 
     release_traces(traces, ntr, BPQ_TRACE_MAX);
     emit finished(jobId, ok, out, QString::fromUtf8(err),
@@ -118,9 +136,11 @@ void BpqLocateWorker::runMagJob(quint64 jobId, const CsnhypodbpSolution &base,
     bool ok;
 
     std::memset(out, 0, sizeof(*out));
+    m_cancel = 0;
     t.start();
 
-    ntr = fetch_traces(m_wave, m_cfg, req, traces, trace, BPQ_TRACE_MAX);
+    ntr = fetch_traces(m_wave, m_cfg, m_cache, &m_cancel, req, traces, trace,
+                       BPQ_TRACE_MAX);
     for (i = 0; i < ntr; i++) {
         const size_t l = std::strlen(trace[i].chan);
 

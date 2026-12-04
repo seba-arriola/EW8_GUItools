@@ -385,7 +385,7 @@ QString BpqMwwPanel::dumpState() const
     }
     for (QLineEdit *le : m_edit)
         if (le) entries++;
-    if (m_mww) {
+    if (m_mww && !m_busy) {
         results = bpq_mww_result_rows(m_mww, rr, BPQ_MWW_MAX_ROWS);
         src = bpq_mww_log_source(m_mww);
         bytes = QString::fromUtf8(bpq_mww_log(m_mww)).size();
@@ -403,12 +403,21 @@ QString BpqMwwPanel::dumpState() const
 
 void BpqMwwPanel::refresh()
 {
+    if (m_busy) {
+        if (m_ball) {
+            m_ball->setContext(m_mww ? &m_ballCtx : nullptr);
+            m_ball->requestRepaint();
+        }
+        return;
+    }
+
     const bool seeded = m_mww && bpq_mww_seeded(m_mww);
 
     rebuildParams();
     rebuildResultRows();
+    bpq_mww_ball_snapshot(m_mww, &m_ballCtx);
     if (m_ball) {
-        m_ball->setContext(m_mww);
+        m_ball->setContext(m_mww ? &m_ballCtx : nullptr);
         m_ball->requestRepaint();
     }
     if (m_output) {

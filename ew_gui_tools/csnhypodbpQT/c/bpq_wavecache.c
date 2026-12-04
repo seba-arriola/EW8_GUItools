@@ -18,6 +18,7 @@
 #include "bpq_capi.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +38,7 @@ struct BpqWaveCache {
     int                cap;
     size_t             max_bytes;
     unsigned long long tick;
+    pthread_mutex_t    mu;
     _Atomic int        n;
     _Atomic long long  bytes;
     _Atomic long       hits, misses, inserts, evictions, toobig;
@@ -57,6 +59,7 @@ BpqWaveCache *bpq_wavecache_new(size_t max_bytes, int max_entries)
         free(c);
         return NULL;
     }
+    pthread_mutex_init(&c->mu, NULL);
     return c;
 }
 
@@ -67,6 +70,7 @@ void bpq_wavecache_free(BpqWaveCache *c)
     if (!c) return;
     for (i = 0; i < c->cap; i++)
         if (c->e[i].tr) bpq_trace_free(c->e[i].tr);
+    pthread_mutex_destroy(&c->mu);
     free(c->e);
     free(c);
 }
@@ -148,20 +152,24 @@ static int ensure_room(BpqWaveCache *c, size_t need)
 
 int bpq_wavecache_has(const BpqWaveCache *c, const char *key)
 {
-    int i;
+    int i, found = 0;
 
     if (!c || !key) return 0;
-    for (i = 0; i < c->cap; i++)
-        if (c->e[i].tr && strcmp(c->e[i].key, key) == 0) return 1;
-    return 0;
+    pthread_mutex_lock((pthread_mutex_t *)&c->mu);
+    for (i = 0; i < c->cap; i++) {
+        if (c->e[i].tr && strcmp(c->e[i].key, key) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock((pthread_mutex_t *)&c->mu);
+    return found;
 }
 
-int bpq_wavecache_get(BpqWaveCache *c, const char *key, BpqTrace **out)
+static int wavecache_get_locked(BpqWaveCache *c, const char *key, BpqTrace **out)
 {
     int i;
 
-    if (out) *out = NULL;
-    if (!c || !key || !out) return 0;
     for (i = 0; i < c->cap; i++) {
         BpqWaveCacheEntry *e = &c->e[i];
 
@@ -178,13 +186,24 @@ int bpq_wavecache_get(BpqWaveCache *c, const char *key, BpqTrace **out)
     return 0;
 }
 
-int bpq_wavecache_put(BpqWaveCache *c, const char *key, const BpqTrace *tr)
+int bpq_wavecache_get(BpqWaveCache *c, const char *key, BpqTrace **out)
+{
+    int rc;
+
+    if (out) *out = NULL;
+    if (!c || !key || !out) return 0;
+    pthread_mutex_lock(&c->mu);
+    rc = wavecache_get_locked(c, key, out);
+    pthread_mutex_unlock(&c->mu);
+    return rc;
+}
+
+static int wavecache_put_locked(BpqWaveCache *c, const char *key, const BpqTrace *tr)
 {
     BpqTrace *copy = NULL;
     size_t sz;
     int i, slot;
 
-    if (!c || !key || !tr) return 0;
     sz = bpq_trace_bytes(tr);
     if (sz == 0) return 0;
 
@@ -230,12 +249,25 @@ int bpq_wavecache_put(BpqWaveCache *c, const char *key, const BpqTrace *tr)
     return 1;
 }
 
+int bpq_wavecache_put(BpqWaveCache *c, const char *key, const BpqTrace *tr)
+{
+    int rc;
+
+    if (!c || !key || !tr) return 0;
+    pthread_mutex_lock(&c->mu);
+    rc = wavecache_put_locked(c, key, tr);
+    pthread_mutex_unlock(&c->mu);
+    return rc;
+}
+
 void bpq_wavecache_clear(BpqWaveCache *c)
 {
     int i;
 
     if (!c) return;
+    pthread_mutex_lock(&c->mu);
     for (i = 0; i < c->cap; i++) entry_clear(c, i);
+    pthread_mutex_unlock(&c->mu);
 }
 
 void bpq_wavecache_stats(const BpqWaveCache *c, BpqWaveCacheStats *st)

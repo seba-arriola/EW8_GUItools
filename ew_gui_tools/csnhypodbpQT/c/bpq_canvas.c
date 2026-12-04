@@ -69,7 +69,7 @@ static void scene_draw(BpqScene s, cairo_t *cr, int w, int h, const void *ctx)
         return;
     }
     if (s == BPQ_SCENE_MWW_BALL && ctx) {
-        bpq_mww_ball_draw(cr, w, h, (const BpqMww *)ctx);
+        bpq_mww_ball_draw_ctx(cr, w, h, (const BpqMwwBallCtx *)ctx);
         return;
     }
     bpq_scene_draw_placeholder(cr, w, h, s);
