@@ -26,8 +26,9 @@
 
 static void scnl_copy(char *dst, size_t dsz, const char *src)
 {
+    if (!dsz) return;
     if (!src) { dst[0] = '\0'; return; }
-    snprintf(dst, dsz, "%s", src);
+    snprintf(dst, dsz, "%.*s", (int)(dsz - 1), src);
 }
 
 /* ------------------------------ offline ------------------------------ */

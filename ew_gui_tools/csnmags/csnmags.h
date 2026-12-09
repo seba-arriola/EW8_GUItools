@@ -156,12 +156,19 @@ typedef struct {
 } Tab2D;
 
 typedef struct {
+    char   sta[8];
+    double cml, cmb, cms, cmwp;
+} RegStaCorr;
+
+typedef struct {
     char   name[64];
     double latmin, latmax, lonmin, lonmax;
     char   loga0[MAG_STR], qtab[MAG_STR], stacorr[MAG_STR];
     Tab1D  loga0_tab;
     Tab1D  q_tab;
     Tab2D  q_tab2d;
+    int    n_sc;
+    RegStaCorr sc[MAG_MAX_STA];
 } RegionCalib;
 
 typedef struct {
@@ -295,6 +302,7 @@ void mag_sta_apply_corr(MagStationList *list, const char *sta_corr_file);
 
 int  mag_calib_load(const MagConfig *cfg, MagCalib *out);
 const RegionCalib *mag_calib_for(const MagCalib *c, double lat, double lon);
+const RegStaCorr  *mag_calib_stacorr(const RegionCalib *rc, const char *sta);
 void mag_calib_free(MagCalib *c);
 
 /* ============================ Fuente de onda ============================ */

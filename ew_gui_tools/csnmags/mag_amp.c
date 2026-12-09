@@ -203,6 +203,41 @@ static Biquad make_hp(double fc, double fs)
     return q;
 }
 
+/* RBJ Bandpass con ganancia pico constante de 0 dB (|H(e^{jw0})| == 1.0 exacto).
+ * Ideal para bandas angostas como Ms_20 (0.045-0.056 Hz). */
+static Biquad make_bp_0db(double f_lo, double f_hi, double fs, int reps)
+{
+    Biquad q;
+    double f0 = sqrt(f_lo * f_hi);
+    double bw = f_hi - f_lo;
+    /* Ajuste de Q por etapa para que tras `reps` pasadas los -3 dB caigan en f_lo/f_hi */
+    double q_scale = (reps >= 2) ? sqrt(sqrt(2.0) - 1.0) : 1.0;
+    double q_fac = (bw > 0.0) ? ((f0 / bw) * q_scale) : 1.0;
+    double w0 = 2.0 * M_PI * f0 / fs, c = cos(w0), s = sin(w0);
+    double alpha = s / (2.0 * q_fac), a0 = 1.0 + alpha;
+    q.b0 =  alpha / a0;
+    q.b1 =  0.0;
+    q.b2 = -alpha / a0;
+    q.a1 = (-2.0 * c) / a0;
+    q.a2 = (1.0 - alpha) / a0;
+    return q;
+}
+
+/* Magnitud |H(e^{jw})| de un biquad evaluada en frecuencia f_hz. */
+static double biquad_mag_at(const Biquad *q, double f_hz, double fs)
+{
+    double w = 2.0 * M_PI * f_hz / fs;
+    double c1 = cos(w), s1 = sin(w);
+    double c2 = cos(2.0 * w), s2 = sin(2.0 * w);
+    double nr = q->b0 + q->b1 * c1 + q->b2 * c2;
+    double ni = -(q->b1 * s1 + q->b2 * s2);
+    double dr = 1.0 + q->a1 * c1 + q->a2 * c2;
+    double di = -(q->a1 * s1 + q->a2 * s2);
+    double den = dr * dr + di * di;
+    if (den <= 0.0) return 1.0;
+    return sqrt((nr * nr + ni * ni) / den);
+}
+
 static void apply_biquad(const Biquad *q, double *x, long n)
 {
     double z1 = 0.0, z2 = 0.0;
@@ -218,15 +253,46 @@ static void apply_biquad(const Biquad *q, double *x, long n)
 
 void mag_bandpass(double *x, long n, double dt, double f_lo, double f_hi, int order)
 {
-    double fs = 1.0 / dt;
+    double fs;
     int    reps = (order >= 4) ? 2 : 1;
     int    i;
     if (!x || n <= 0 || dt <= 0.0) return;
-    if (f_lo > 0.0 && f_lo < fs / 2.0) {
+    fs = 1.0 / dt;
+
+    /* Caso pasabanda completo (ambas esquinas válidas) */
+    if (f_lo > 0.0 && f_hi > f_lo && f_hi < 0.5 * fs) {
+        if (f_hi / f_lo < 2.0) {
+            /* Banda angosta (p.ej. Ms_20 0.045-0.056 Hz): biquad resonante 0 dB */
+            Biquad bp = make_bp_0db(f_lo, f_hi, fs, reps);
+            for (i = 0; i < reps; i++) apply_biquad(&bp, x, n);
+        } else {
+            /* Banda ancha (p.ej. Mb 0.5-2.0 Hz, Ms_BB 3-60 s): cascada HP+LP
+             * renormalizada a ganancia unitaria exacta en f0 = sqrt(f_lo*f_hi). */
+            Biquad hp = make_hp(f_lo, fs);
+            Biquad lp = make_lp(f_hi, fs);
+            double f0 = sqrt(f_lo * f_hi);
+            double g1 = biquad_mag_at(&hp, f0, fs) * biquad_mag_at(&lp, f0, fs);
+            double g_tot = 1.0;
+            long j;
+            for (i = 0; i < reps; i++) {
+                apply_biquad(&hp, x, n);
+                apply_biquad(&lp, x, n);
+                g_tot *= g1;
+            }
+            if (g_tot > 1e-6) {
+                double inv_g = 1.0 / g_tot;
+                for (j = 0; j < n; j++) x[j] *= inv_g;
+            }
+        }
+        return;
+    }
+
+    /* Caso solo pasa-altos o solo pasa-bajos */
+    if (f_lo > 0.0 && f_lo < 0.5 * fs) {
         Biquad hp = make_hp(f_lo, fs);
         for (i = 0; i < reps; i++) apply_biquad(&hp, x, n);
     }
-    if (f_hi > 0.0 && f_hi < fs / 2.0) {
+    if (f_hi > 0.0 && f_hi < 0.5 * fs) {
         Biquad lp = make_lp(f_hi, fs);
         for (i = 0; i < reps; i++) apply_biquad(&lp, x, n);
     }

@@ -9,8 +9,11 @@
 
 static void norm_loc(const char *in, char *out, size_t osz)
 {
-    if (!in || in[0] == '\0' || (in[0] == '-' && in[1] == '-')) snprintf(out, osz, "--");
-    else snprintf(out, osz, "%s", in);
+    if (!osz) return;
+    if (!in || in[0] == '\0' || (in[0] == '-' && in[1] == '-'))
+        snprintf(out, osz, "--");
+    else
+        snprintf(out, osz, "%.*s", (int)(osz - 1), in);
 }
 
 int mag_sta_load(const char *path, MagStationList *out)
@@ -33,9 +36,9 @@ int mag_sta_load(const char *path, MagStationList *out)
         if (out->n >= MAG_MAX_STA) break;
         MagStation *s = &out->st[out->n];
         memset(s, 0, sizeof(*s));
-        snprintf(s->sta, sizeof(s->sta), "%s", sta);
-        snprintf(s->net, sizeof(s->net), "%s", net);
-        snprintf(s->chan, sizeof(s->chan), "%s", chan);
+        snprintf(s->sta,  sizeof(s->sta),  "%.*s", (int)(sizeof(s->sta)  - 1), sta);
+        snprintf(s->net,  sizeof(s->net),  "%.*s", (int)(sizeof(s->net)  - 1), net);
+        snprintf(s->chan, sizeof(s->chan), "%.*s", (int)(sizeof(s->chan) - 1), chan);
         norm_loc(loc, s->loc, sizeof(s->loc));
         s->lat = lat; s->lon = lon; s->elev_m = elev;
         s->gain = (n >= 8) ? gain : 1.0e9;
@@ -50,8 +53,22 @@ int mag_sta_find(const MagStationList *list, const char *sta, const char *net,
                  const char *chan, const char *loc)
 {
     int i, fallback = -1;
+    char nloc[8] = "";
     if (!list || !sta) return -1;
+    if (loc && loc[0]) norm_loc(loc, nloc, sizeof(nloc));
 
+    /* 1) Coincidencia exacta STA + NET + CHAN + LOC */
+    if (nloc[0]) {
+        for (i = 0; i < list->n; i++) {
+            const MagStation *s = &list->st[i];
+            if (strcmp(s->sta, sta) != 0) continue;
+            if (net  && net[0]  && strcmp(s->net,  net)  != 0) continue;
+            if (chan && chan[0] && strcmp(s->chan, chan) != 0) continue;
+            if (strcmp(s->loc, nloc) != 0) continue;
+            return i;
+        }
+    }
+    /* 2) Coincidencia STA + NET + CHAN */
     for (i = 0; i < list->n; i++) {
         const MagStation *s = &list->st[i];
         if (strcmp(s->sta, sta) != 0) continue;
@@ -60,7 +77,17 @@ int mag_sta_find(const MagStationList *list, const char *sta, const char *net,
         if (chan && chan[0] && strcmp(s->chan, chan) != 0) continue;
         return i;
     }
-    /* Reintento ignorando el canal (configuraciones HHZ/BHZ divergentes). */
+    /* 3) Coincidencia STA + NET + LOC (distinto canal HHZ/BHZ en mismo sensor) */
+    if (nloc[0]) {
+        for (i = 0; i < list->n; i++) {
+            const MagStation *s = &list->st[i];
+            if (strcmp(s->sta, sta) != 0) continue;
+            if (net && net[0] && strcmp(s->net, net) != 0) continue;
+            if (strcmp(s->loc, nloc) != 0) continue;
+            return i;
+        }
+    }
+    /* 4) Reintento STA + NET ignorando canal y loc */
     for (i = 0; i < list->n; i++) {
         const MagStation *s = &list->st[i];
         if (strcmp(s->sta, sta) != 0) continue;

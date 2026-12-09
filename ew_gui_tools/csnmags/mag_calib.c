@@ -11,6 +11,34 @@
  * Las tablas por defecto se cargan de Ml_LogA0Default y Mb_QTable.
  */
 
+static void load_reg_stacorr(RegionCalib *r)
+{
+    FILE *f;
+    char line[256];
+    r->n_sc = 0;
+    if (!r->stacorr[0] || strcmp(r->stacorr, "-") == 0) return;
+    f = fopen(r->stacorr, "r");
+    if (!f) return;
+    while (fgets(line, sizeof(line), f)) {
+        char sta[32];
+        double cml, cmb, cms, cmwp = 0.0;
+        int nf;
+        if (line[0] == '#' || line[0] == '\n') continue;
+        if (r->n_sc >= MAG_MAX_STA) break;
+        nf = sscanf(line, "%31s %lf %lf %lf %lf", sta, &cml, &cmb, &cms, &cmwp);
+        if (nf < 4) continue;
+        if (nf < 5) cmwp = 0.0;
+        snprintf(r->sc[r->n_sc].sta, sizeof(r->sc[0].sta), "%.*s",
+                 (int)(sizeof(r->sc[0].sta) - 1), sta);
+        r->sc[r->n_sc].cml  = cml;
+        r->sc[r->n_sc].cmb  = cmb;
+        r->sc[r->n_sc].cms  = cms;
+        r->sc[r->n_sc].cmwp = cmwp;
+        r->n_sc++;
+    }
+    fclose(f);
+}
+
 int mag_calib_load(const MagConfig *cfg, MagCalib *c)
 {
     char  line[512];
@@ -45,10 +73,21 @@ int mag_calib_load(const MagConfig *cfg, MagCalib *c)
             if (tab2d_load(r->qtab, &r->q_tab2d) < 0)
                 tab1d_load(r->qtab, &r->q_tab);
         }
+        load_reg_stacorr(r);
         c->n_reg++;
     }
     fclose(f);
     return 0;
+}
+
+const RegStaCorr *mag_calib_stacorr(const RegionCalib *rc, const char *sta)
+{
+    int i;
+    if (!rc || !sta || !sta[0]) return NULL;
+    for (i = 0; i < rc->n_sc; i++) {
+        if (strcmp(rc->sc[i].sta, sta) == 0) return &rc->sc[i];
+    }
+    return NULL;
 }
 
 const RegionCalib *mag_calib_for(const MagCalib *c, double lat, double lon)

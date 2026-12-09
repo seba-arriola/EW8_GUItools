@@ -175,51 +175,73 @@ double mag_mwp(double int_disp_nm_s, double dist_km, double delta_deg,
     return (log10(m0) - 9.1) / 1.5;
 }
 
-/* Integración bipolar de Tsuboi et al. (1995, 1999) sobre desplazamiento vertical
- * u_nm[i0..i1) ya centrado en cero pre-P. Devuelve D en nm*s.
- *   peak_mode == 0 (SeisComP/Whitmore): max(|P1|, 0.5*|P1 - P2|)
- *   peak_mode == 1 (Tsuboi 1995 puro):  max(|P1|, |P1 - P2|) */
+/* Integración bipolar de Tsuboi et al. (1995, 1999) / Whitmore et al. (2002)
+ * sobre desplazamiento vertical u_nm[i0..i1) ya centrado en cero pre-P.
+ * Calcula D = max(|I(t)|, max_{|t2-t1| <= 30 s} |I(t2) - I(t1)|) en nm*s,
+ * capturando tanto pulsos unipolares como interferencia P + pP/sP incluso
+ * cuando el segundo extremo supera en valor absoluto al primero (|P2| > |P1|),
+ * sin acumular deriva lejana a >30 s. */
 double mag_mwp_integrate(const double *u_nm, long n, long i0, long i1,
                          double dt, int peak_mode)
 {
-    long i, k1 = -1;
-    double cum = 0.0, p1 = 0.0, p1_abs = 0.0, p2 = 0.0;
-    int has_p2 = 0;
+    long len, i, w_pp;
+    double *cum = NULL;
+    long *min_q = NULL, *max_q = NULL;
+    long min_h = 0, min_t = 0, max_h = 0, max_t = 0;
+    double acc = 0.0, max_abs = 0.0, max_p2p = 0.0;
+    (void)peak_mode;
 
     if (!u_nm || dt <= 0.0) return 0.0;
     if (i0 < 0) i0 = 0;
     if (i1 > n) i1 = n;
-    if (i1 - i0 < 5) return 0.0;
+    len = i1 - i0;
+    if (len < 5) return 0.0;
 
-    /* Paso 1: encontrar extremo principal P1 de I(t) = int u_z dt */
-    for (i = i0; i < i1; i++) {
-        cum += u_nm[i] * dt;
-        if (fabs(cum) > p1_abs) {
-            p1_abs = fabs(cum);
-            p1 = cum;
-            k1 = i;
+    /* incluimos cum[0] = 0.0 (nivel pre-P en t = i0) + len puntos integrados */
+    cum   = (double *)malloc((size_t)(len + 1) * sizeof(double));
+    min_q = (long *)malloc((size_t)(len + 1) * sizeof(long));
+    max_q = (long *)malloc((size_t)(len + 1) * sizeof(long));
+    if (!cum || !min_q || !max_q) {
+        free(cum); free(min_q); free(max_q);
+        for (i = i0; i < i1; i++) {
+            acc += u_nm[i] * dt;
+            if (fabs(acc) > max_abs) max_abs = fabs(acc);
+        }
+        return max_abs;
+    }
+
+    cum[0] = 0.0;
+    for (i = 0; i < len; i++) {
+        acc += u_nm[i0 + i] * dt;
+        cum[i + 1] = acc;
+        if (fabs(acc) > max_abs) max_abs = fabs(acc);
+    }
+
+    /* Ventana máxima pP-P (~30 s cubre reflexiones pP/sP corticales e interplaca) */
+    w_pp = (long)(30.0 / dt + 0.5);
+    if (w_pp < 5) w_pp = 5;
+    if (w_pp > len + 1) w_pp = len + 1;
+
+    for (i = 0; i <= len; i++) {
+        double v = cum[i];
+        while (min_t > min_h && cum[min_q[min_t - 1]] >= v) min_t--;
+        min_q[min_t++] = i;
+        while (max_t > max_h && cum[max_q[max_t - 1]] <= v) max_t--;
+        max_q[max_t++] = i;
+
+        if (min_q[min_h] <= i - w_pp) min_h++;
+        if (max_q[max_h] <= i - w_pp) max_h++;
+
+        {
+            double p2p = cum[max_q[max_h]] - cum[min_q[min_h]];
+            if (p2p > max_p2p) max_p2p = p2p;
         }
     }
-    if (k1 < 0 || p1_abs <= 0.0) return 0.0;
 
-    /* Paso 2: encontrar extremo subsiguiente P2 de excursión opuesta (pP/sP) */
-    cum = 0.0;
-    for (i = i0; i < i1; i++) {
-        cum += u_nm[i] * dt;
-        if (i > k1) {
-            if (!has_p2) { p2 = cum; has_p2 = 1; }
-            else if (p1 > 0.0 && cum < p2) p2 = cum;
-            else if (p1 < 0.0 && cum > p2) p2 = cum;
-        }
-    }
-    if (!has_p2) return p1_abs;
-    if (peak_mode == 1) {
-        double d12 = fabs(p1 - p2);
-        return (d12 > p1_abs) ? d12 : p1_abs;
-    } else {
-        double d12_half = 0.5 * fabs(p1 - p2);
-        return (d12_half > p1_abs) ? d12_half : p1_abs;
-    }
+    free(cum);
+    free(min_q);
+    free(max_q);
+    return (max_p2p > max_abs) ? max_p2p : max_abs;
 }
 
 /* Tabla embebida ligera IASP91 de retardo (t_S - t_P) en segundos por

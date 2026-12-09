@@ -7,7 +7,7 @@
 # Respuesta instrumental autocontenida (lector PZ + FFT propia): no enlaza
 # transfer.o. Enlaza contra libew_mt.a como el resto de los csn*.
 
-CFLAGS = -O2 -g -Wall -I. -I../common/include -I../wavestore \
+CFLAGS = -O2 -g -Wall -Wextra -I. -I../common/include -I../wavestore \
          -I$(EW_HOME)/$(EW_VERSION)/include -D_LINUX -D_REENTRANT
 
 LIBS = -lm -lpthread

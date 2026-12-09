@@ -60,6 +60,24 @@ int main(void)
             assert(fabs(m) < 0.5);
         }
     }
+    /* Ganancia unitaria exacta en banda angosta Ms_20 (0.045-0.056 Hz a T=20 s) */
+    {
+        static double ms20[8000]; /* 400 s a 20 Hz */
+        double dt = 0.05, amp;
+        for (i = 0; i < 8000; i++) ms20[i] = sin(2.0 * M_PI * 0.050 * (i * dt));
+        mag_bandpass(ms20, 8000, dt, 0.045, 0.056, 4);
+        amp = mag_amp_zero2peak(ms20, 8000, 5000, 7800);
+        assert(fabs(amp - 1.0) < 0.02);
+    }
+    /* Ganancia unitaria en banda ancha Mb (0.5-2.0 Hz a T=1.0 s) */
+    {
+        double mb1[2000];
+        double dt = 0.01, amp;
+        for (i = 0; i < 2000; i++) mb1[i] = sin(2.0 * M_PI * 1.0 * (i * dt));
+        mag_bandpass(mb1, 2000, dt, 0.5, 2.0, 4);
+        amp = mag_amp_zero2peak(mb1, 2000, 800, 1900);
+        assert(fabs(amp - 1.0) < 0.015);
+    }
     printf("test_amp OK\n");
     return 0;
 }

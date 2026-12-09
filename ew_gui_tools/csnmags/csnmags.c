@@ -258,24 +258,31 @@ static void event_update_net(MagEvent *ev, int type, const MagConfig *cfg)
     }
     ev->net[type] = mag_net(vals, k, cfg->use_median, cfg->trunc_k,
                             &ev->err[type], &ev->used[type]);
-    ev->calc[type] = (ev->used[type] > 0 && isfinite(ev->net[type]) &&
-                      ev->net[type] >= -2.0 && ev->net[type] <= 10.0) ? 1 : 0;
+    if (ev->used[type] < minsta || !isfinite(ev->net[type]) ||
+        ev->net[type] < -2.0 || ev->net[type] > 10.0) {
+        ev->calc[type] = 0;
+        ev->used[type] = 0;
+        ev->net[type] = 0.0;
+        return;
+    }
+    ev->calc[type] = 1;
 }
 
 /* ------------------------------ geofísica ------------------------------ */
 
-static int chan_try(WaveSource *w, const char *sta, const char *net,
-                    const char *chan_list[], const char *loc,
-                    double t0, double t1, MagTrace *out, char *chan_out, size_t csz)
+static double sta_corr_for(const RegionCalib *rc, const MagStation *st, int type)
 {
-    int i;
-    for (i = 0; chan_list[i]; i++) {
-        if (wave_get(w, sta, net, chan_list[i], loc, t0, t1, out) == 0) {
-            if (chan_out) snprintf(chan_out, csz, "%s", chan_list[i]);
-            return 0;
-        }
+    const RegStaCorr *sc = mag_calib_stacorr(rc, st->sta);
+    if (sc) {
+        if (type == MT_ML)  return sc->cml;
+        if (type == MT_MWP) return sc->cmwp;
+        if (type == MT_MB)  return sc->cmb;
+        return sc->cms;
     }
-    return -1;
+    if (type == MT_ML)  return st->corr_ml;
+    if (type == MT_MWP) return st->corr_mwp;
+    if (type == MT_MB)  return st->corr_mb;
+    return st->corr_ms;
 }
 
 /* Deconvoluciona in-place a la respuesta objetivo con pre-filtro opcional f4.
@@ -310,11 +317,74 @@ static int deconv_ex(const MagConfig *cfg, const MagStation *st, const char *cha
     return 0;
 }
 
+/* Selecciona y deconvoluciona un canal vertical ("HHZ","BHZ", y "HNZ" ya sea
+ * siempre o sólo si un banda ancha saturó cuando `sm_only_on_clip == 1`).
+ * Exige cobertura de al menos 80% de la ventana física [win_t0, win_t1],
+ * ausencia de gaps internos (>=85%), ausencia de clipping y PZ válido.
+ * Si `f4_rel_nyq` != 0, f4[2..3] se completan a 0.80/0.96 * f_nyq. */
+static int fetch_deconv_z(MagCtx *c, const MagStation *st, const char *loc,
+                          double win_t0, double win_t1,
+                          double req_t0, double req_t1,
+                          const MagPZ *target, const double f4_in[4],
+                          int f4_rel_nyq, int sm_only_on_clip,
+                          MagTrace *tr_out, long *i0_out, long *i1_out,
+                          char *chan_out, size_t csz)
+{
+    static const char *cands[] = { "HHZ", "BHZ", "HNZ", NULL };
+    int ci, any_bb_clipped = 0;
+
+    for (ci = 0; cands[ci]; ci++) {
+        MagTrace tr;
+        long i0, i1;
+        double want_n, f4[4];
+        int is_sm = (cands[ci][1] == 'N');
+
+        if (is_sm && sm_only_on_clip && !any_bb_clipped) continue;
+        if (wave_get(&c->wave, st->sta, st->net, cands[ci], loc,
+                     req_t0, req_t1, &tr) != 0)
+            continue;
+        want_n = (win_t1 - win_t0) / tr.dt;
+        i0 = lround((win_t0 - tr.t0) / tr.dt);
+        i1 = lround((win_t1 - tr.t0) / tr.dt);
+        if (i0 < 0) i0 = 0;
+        if (i1 > tr.n) i1 = tr.n;
+        if (want_n < 5.0 || (double)(i1 - i0) < 0.80 * want_n ||
+            i1 - i0 < 5 || tr.coverage < 0.85) {
+            free(tr.x);
+            continue;
+        }
+        if (mag_trace_clipped(tr.x, tr.n, i0, i1, c->cfg.ml_clip_counts)) {
+            if (!is_sm) any_bb_clipped = 1;
+            free(tr.x);
+            continue;
+        }
+        f4[0] = f4_in[0]; f4[1] = f4_in[1];
+        if (f4_rel_nyq) {
+            double fnyq = 0.5 / tr.dt;
+            f4[2] = 0.80 * fnyq;
+            f4[3] = 0.96 * fnyq;
+        } else {
+            f4[2] = f4_in[2];
+            f4[3] = f4_in[3];
+        }
+        if (deconv_ex(&c->cfg, st, cands[ci], tr.x, tr.n, tr.dt, target, f4) != 0) {
+            free(tr.x);
+            continue;
+        }
+        *tr_out = tr;
+        *i0_out = i0;
+        *i1_out = i1;
+        if (chan_out && csz) snprintf(chan_out, csz, "%s", cands[ci]);
+        return 0;
+    }
+    return -1;
+}
+
 /* ------------------------------ magnitudes ------------------------------ */
 
 /* Evalúa una familia de canales candidatos para ML (p.ej. HHE/HH1/BHE/HNE):
- * salta canales saturados (clipping) o con gaps, deconvoluciona a WA unitaria,
- * aplica filtro de SNR pre-P y mide amplitud en [win_t0, win_t1].
+ * salta canales saturados (clipping), truncados o con gaps, deconvoluciona a WA
+ * unitaria, aplica filtro de SNR pre-P y mide amplitud en [win_t0, win_t1].
  * Devuelve 1 si encontró amplitud válida (>0) en `amp_out` (nm de suelo WA). */
 static int ml_measure_comp(MagCtx *c, const MagStation *st, const char *loc,
                            const char *chan_list[], double pick_t,
@@ -326,15 +396,17 @@ static int ml_measure_comp(MagCtx *c, const MagStation *st, const char *loc,
     for (ci = 0; chan_list[ci]; ci++) {
         MagTrace tr;
         long i0, i1, in0, in1;
-        double fnyq, f4[4], a;
+        double want_n, fnyq, f4[4], a;
         if (wave_get(&c->wave, st->sta, st->net, chan_list[ci], loc,
                      req_t0, req_t1, &tr) != 0)
             continue;
+        want_n = (win_t1 - win_t0) / tr.dt;
         i0 = lround((win_t0 - tr.t0) / tr.dt);
         i1 = lround((win_t1 - tr.t0) / tr.dt);
         if (i0 < 0) i0 = 0;
         if (i1 > tr.n) i1 = tr.n;
-        if (i1 - i0 < 5 || tr.coverage < 0.85 ||
+        if (want_n < 5.0 || (double)(i1 - i0) < 0.80 * want_n ||
+            i1 - i0 < 5 || tr.coverage < 0.85 ||
             mag_trace_clipped(tr.x, tr.n, i0, i1, c->cfg.ml_clip_counts)) {
             free(tr.x);
             continue;
@@ -400,12 +472,17 @@ static void compute_ml(MagCtx *c, MagEvent *ev, const MagStation *st,
     dist_km = (c->cfg.ml_dist_type == 0) ? hypo_km : epi_km;
     if (dist_km > c->cfg.ml_max_dist) return;
 
-    /* Ventana dependiente de distancia (anclada en S observada o teórica). */
+    /* Ventana dependiente de distancia (anclada en S observada o teórica;
+     * Lg guiada cortical usa distancia epicentral para h <= 50 km). */
     t_s_ref = (sp->has_s && sp->t_s > pick_t) ? sp->t_s : (pick_t + hypo_km / 8.0);
     v_lg = (c->cfg.ml_sg_speed > 1.0) ? c->cfg.ml_sg_speed : 3.3;
-    t_lg_end = ev->t0 + hypo_km / v_lg + 10.0;
-    win_t0 = fmax(pick_t - 0.5, t_s_ref - fmax(2.0, 0.15 * (t_s_ref - pick_t)));
-    win_t1 = fmin(pick_t + 180.0, fmax(t_s_ref + 15.0, t_lg_end));
+    t_lg_end = (ev->depth <= 50.0) ? (ev->t0 + epi_km / v_lg + 10.0) : (t_s_ref + 20.0);
+    {
+        double min_start = (c->cfg.ml_t_a < 0.0) ? (pick_t + c->cfg.ml_t_a) : (pick_t - 0.5);
+        double max_post  = (c->cfg.ml_t_b > 180.0) ? c->cfg.ml_t_b : 180.0;
+        win_t0 = fmax(min_start, t_s_ref - fmax(2.0, 0.15 * (t_s_ref - pick_t)));
+        win_t1 = fmin(pick_t + max_post, fmax(t_s_ref + 15.0, t_lg_end));
+    }
     win_ovr_apply(st->sta, MT_ML, &win_t0, &win_t1);
 
     req_t0 = fmin(pick_t - 15.0, win_t0 - 5.0);
@@ -448,7 +525,8 @@ static void compute_ml(MagCtx *c, MagEvent *ev, const MagStation *st,
         if (rc && rc->loga0_tab.n > 0)           loga0 = &rc->loga0_tab;
         else if (c->calib.loga0_global.n > 0)    loga0 = &c->calib.loga0_global;
         (*mag) = mag_ml(amp_g * gain_scale, dist_km, loga0,
-                        c->cfg.ml_c1, c->cfg.ml_c2, c->cfg.ml_c3) + st->corr_ml;
+                        c->cfg.ml_c1, c->cfg.ml_c2, c->cfg.ml_c3)
+                 + sta_corr_for(rc, st, MT_ML);
     }
     if (isfinite(*mag) && *mag >= -2.0 && *mag <= 10.0) {
         *amp_out = amp_g * ((c->cfg.wa_gain > 0.0) ? c->cfg.wa_gain : 2080.0);
@@ -462,17 +540,15 @@ static void compute_mwp(MagCtx *c, MagEvent *ev, const MagStation *st,
                         double *amp_out, double *per_out, char *chan_out,
                         size_t chan_n)
 {
-    static const char *bb_z[] = { "HHZ", "BHZ", NULL };
-    static const char *sm_z[] = { "HNZ", NULL };
     MagTrace tr;
     MagPZ disp;
+    const RegionCalib *rc;
     double pick_t = sp->t_p;
     const char *loc = sp->loc;
     double dist_deg, epi_km, dist_km, dt_sp, margin_s, t_int;
-    double win_t0, win_t1, req_t0, req_t1, f_hp, fnyq, f4[4];
+    double win_t0, win_t1, req_t0, req_t1, f_hp, f4[4];
     double int_disp, mwp_raw, mwp_val;
-    long i0, i1, in0, in1, ib0, ib1;
-    int got = 0, any_clipped = 0, ci;
+    long i0 = 0, i1 = 0, in0, in1, ib0, ib1;
     char chan[8] = "";
 
     *ok = 0; *mag = 0.0; *amp_out = 0.0; *per_out = 0.0;
@@ -497,64 +573,19 @@ static void compute_mwp(MagCtx *c, MagEvent *ev, const MagStation *st,
     req_t0 = win_t0 - 40.0;
     req_t1 = win_t1 + 10.0;
 
-    /* Preferir banda ancha no saturada; recurrir a HNZ sólo si HHZ/BHZ clipeó. */
-    for (ci = 0; bb_z[ci]; ci++) {
-        if (wave_get(&c->wave, st->sta, st->net, bb_z[ci], loc,
-                     req_t0, req_t1, &tr) != 0)
-            continue;
-        i0 = lround((win_t0 - tr.t0) / tr.dt);
-        i1 = lround((win_t1 - tr.t0) / tr.dt);
-        if (i0 < 0) i0 = 0;
-        if (i1 > tr.n) i1 = tr.n;
-        if (i1 - i0 < 5 || tr.coverage < 0.85) { free(tr.x); continue; }
-        if (mag_trace_clipped(tr.x, tr.n, i0, i1, c->cfg.ml_clip_counts)) {
-            any_clipped = 1;
-            free(tr.x);
-            continue;
-        }
-        snprintf(chan, sizeof(chan), "%s", bb_z[ci]);
-        got = 1;
-        break;
-    }
-    if (!got && any_clipped) {
-        if (wave_get(&c->wave, st->sta, st->net, sm_z[0], loc,
-                     req_t0, req_t1, &tr) == 0) {
-            i0 = lround((win_t0 - tr.t0) / tr.dt);
-            i1 = lround((win_t1 - tr.t0) / tr.dt);
-            if (i0 < 0) i0 = 0;
-            if (i1 > tr.n) i1 = tr.n;
-            if (i1 - i0 >= 5 && tr.coverage >= 0.85 &&
-                !mag_trace_clipped(tr.x, tr.n, i0, i1, c->cfg.ml_clip_counts)) {
-                snprintf(chan, sizeof(chan), "%s", sm_z[0]);
-                got = 1;
-            } else {
-                free(tr.x);
-            }
-        }
-    }
-    if (!got) return;
-
-    i0 = lround((win_t0 - tr.t0) / tr.dt);
-    i1 = lround((win_t1 - tr.t0) / tr.dt);
-    if (i0 < 0) i0 = 0;
-    if (i1 > tr.n) i1 = tr.n;
-    if (i1 - i0 < 5) { free(tr.x); return; }
-
-    fnyq = 0.5 / tr.dt;
     f_hp = (c->cfg.mwp_highpass > 0.002) ? c->cfg.mwp_highpass : 0.002;
     f4[0] = 0.5 * f_hp;
     f4[1] = f_hp;
-    f4[2] = 0.80 * fnyq;
-    f4[3] = 0.96 * fnyq;
+    f4[2] = 0.0; f4[3] = 0.0;
 
     mag_resp_make_disp(&disp, 1.0);
-    if (deconv_ex(&c->cfg, st, chan, tr.x, tr.n, tr.dt, &disp, f4) != 0) {
-        free(tr.x);
+    if (fetch_deconv_z(c, st, loc, win_t0, win_t1, req_t0, req_t1,
+                       &disp, f4, 1, 1, &tr, &i0, &i1, chan, sizeof(chan)) != 0)
         return;
-    }
 
-    /* Remoción de línea base pre-P y pasa-altos opcional */
-    ib0 = lround((win_t0 - 15.0 - tr.t0) / tr.dt);
+    /* Centrado de línea base pre-P [win_t0 - 10 s, win_t0 - 0.5 s] (el corte
+     * pasa-altos ya fue aplicado en fase cero por f4 en deconv_ex). */
+    ib0 = lround((win_t0 - 10.0 - tr.t0) / tr.dt);
     ib1 = lround((win_t0 - 0.5  - tr.t0) / tr.dt);
     if (ib0 < 0) ib0 = 0;
     if (ib1 > i0) ib1 = i0;
@@ -564,21 +595,6 @@ static void compute_mwp(MagCtx *c, MagEvent *ev, const MagStation *st,
         for (j = ib0; j < ib1; j++) base += tr.x[j];
         base /= (double)(ib1 - ib0);
         for (j = 0; j < tr.n; j++) tr.x[j] -= base;
-    }
-    if (c->cfg.mwp_highpass > 0.0)
-        mag_bandpass(tr.x, tr.n, tr.dt, c->cfg.mwp_highpass, 0.0, 2);
-
-    /* Re-centrado inmediato pre-P [win_t0 - 5 s, win_t0 - 0.5 s] */
-    ib0 = lround((win_t0 - 5.0 - tr.t0) / tr.dt);
-    ib1 = lround((win_t0 - 0.5 - tr.t0) / tr.dt);
-    if (ib0 < 0) ib0 = 0;
-    if (ib1 > i0) ib1 = i0;
-    if (ib1 - ib0 >= 5) {
-        double base = 0.0;
-        long j;
-        for (j = ib0; j < ib1; j++) base += tr.x[j];
-        base /= (double)(ib1 - ib0);
-        for (j = i0; j < i1; j++) tr.x[j] -= base;
     }
 
     /* Control de relación señal/ruido pre-P */
@@ -613,7 +629,8 @@ static void compute_mwp(MagCtx *c, MagEvent *ev, const MagStation *st,
     }
     if (dist_deg > 0.0 && (c->cfg.mwp_dist_c1 != 0.0 || c->cfg.mwp_dist_c2 != 0.0))
         mwp_val += c->cfg.mwp_dist_c1 * log10(dist_deg) + c->cfg.mwp_dist_c2;
-    mwp_val += st->corr_mwp;
+    rc = mag_calib_for(&c->calib, ev->lat, ev->lon);
+    mwp_val += sta_corr_for(rc, st, MT_MWP);
 
     *mag = mwp_val;
     if (isfinite(*mag) && *mag >= -2.0 && *mag <= 10.0) {
@@ -625,7 +642,7 @@ static void compute_mwp(MagCtx *c, MagEvent *ev, const MagStation *st,
 
 /* Régimen B: Mwpd (Lomax & Michelini 2009) disparado cuando Mwp >= Mwpd_MinMag.
  * Estima duración aparente T0 en alta frecuencia (1-5 Hz), integra en [t_P, t_P+T0]
- * y registra diagnóstico Mwpd y parámetro tsunamigénico Theta = log10(M0 / T0^3). */
+ * sin aplicar Whitmore (Mwpd no satura) y reporta Theta = log10(M0 / T0^3). */
 static void mwpd_check_event(MagCtx *c, MagEvent *ev, const MagStaPhase *sp, int nsp)
 {
     static const char *bb_z[] = { "HHZ", "BHZ", NULL };
@@ -637,12 +654,9 @@ static void mwpd_check_event(MagCtx *c, MagEvent *ev, const MagStaPhase *sp, int
 
     for (s = 0; s < nsp && nm < MAG_MAX_STA; s++) {
         const MagStation *st = &c->stas.st[sp[s].sidx];
-        MagTrace tr;
         MagPZ disp;
-        double dist_deg, epi_km, dist_km, dt_sp, win_max, t0_dur;
-        double fnyq, f4[4], int_disp, m_val;
-        long i0, i1, i_dur;
-        char chan[8] = "";
+        double dist_deg, epi_km, dist_km, dt_sp, win_max;
+        int ci;
 
         if (!sp[s].has_p) continue;
         dist_deg = mag_great_circle_deg(ev->lat, ev->lon, st->lat, st->lon);
@@ -654,41 +668,62 @@ static void mwpd_check_event(MagCtx *c, MagEvent *ev, const MagStaPhase *sp, int
         win_max = fmin(200.0, dt_sp - fmax(3.0, 0.10 * dt_sp));
         if (win_max < 20.0) continue;
 
-        if (chan_try(&c->wave, st->sta, st->net, bb_z, sp[s].loc,
-                     sp[s].t_p - 40.0, sp[s].t_p + win_max + 10.0,
-                     &tr, chan, sizeof(chan)) != 0)
-            continue;
-        i0 = lround((sp[s].t_p - tr.t0) / tr.dt);
-        i1 = lround((sp[s].t_p + win_max - tr.t0) / tr.dt);
-        if (i0 < 0) i0 = 0;
-        if (i1 > tr.n) i1 = tr.n;
-        if (i1 - i0 < 20 || tr.coverage < 0.85 ||
-            mag_trace_clipped(tr.x, tr.n, i0, i1, c->cfg.ml_clip_counts)) {
-            free(tr.x);
-            continue;
-        }
-        t0_dur = mag_mwpd_duration(tr.x, tr.n, i0, i1, tr.dt);
-        if (t0_dur < 5.0) { free(tr.x); continue; }
-        if (t0_dur > win_max) t0_dur = win_max;
-
-        fnyq = 0.5 / tr.dt;
-        f4[0] = 0.002; f4[1] = 0.004; f4[2] = 0.80 * fnyq; f4[3] = 0.96 * fnyq;
         mag_resp_make_disp(&disp, 1.0);
-        if (deconv_ex(&c->cfg, st, chan, tr.x, tr.n, tr.dt, &disp, f4) != 0) {
+        for (ci = 0; bb_z[ci]; ci++) {
+            MagTrace tr;
+            long i0, i1, i_dur, ib0, ib1;
+            double want_n, t0_dur, fnyq, f4[4], int_disp, m_val;
+
+            if (wave_get(&c->wave, st->sta, st->net, bb_z[ci], sp[s].loc,
+                         sp[s].t_p - 40.0, sp[s].t_p + win_max + 10.0, &tr) != 0)
+                continue;
+            want_n = win_max / tr.dt;
+            i0 = lround((sp[s].t_p - tr.t0) / tr.dt);
+            i1 = lround((sp[s].t_p + win_max - tr.t0) / tr.dt);
+            if (i0 < 0) i0 = 0;
+            if (i1 > tr.n) i1 = tr.n;
+            if ((double)(i1 - i0) < 0.80 * want_n || i1 - i0 < 20 ||
+                tr.coverage < 0.85 ||
+                mag_trace_clipped(tr.x, tr.n, i0, i1, c->cfg.ml_clip_counts)) {
+                free(tr.x);
+                continue;
+            }
+            t0_dur = mag_mwpd_duration(tr.x, tr.n, i0, i1, tr.dt);
+            if (t0_dur < 5.0) { free(tr.x); continue; }
+            if (t0_dur > win_max) t0_dur = win_max;
+
+            fnyq = 0.5 / tr.dt;
+            f4[0] = 0.002; f4[1] = 0.004; f4[2] = 0.80 * fnyq; f4[3] = 0.96 * fnyq;
+            if (deconv_ex(&c->cfg, st, bb_z[ci], tr.x, tr.n, tr.dt, &disp, f4) != 0) {
+                free(tr.x);
+                continue;
+            }
+            /* Centrar línea base pre-P antes de integrar la duración T0 */
+            ib0 = lround((sp[s].t_p - 15.0 - tr.t0) / tr.dt);
+            ib1 = lround((sp[s].t_p - 0.5  - tr.t0) / tr.dt);
+            if (ib0 < 0) ib0 = 0;
+            if (ib1 > i0) ib1 = i0;
+            if (ib1 - ib0 >= 5) {
+                double base = 0.0;
+                long j;
+                for (j = ib0; j < ib1; j++) base += tr.x[j];
+                base /= (double)(ib1 - ib0);
+                for (j = i0; j < tr.n; j++) tr.x[j] -= base;
+            }
+            i_dur = i0 + lround(t0_dur / tr.dt);
+            if (i_dur > tr.n) i_dur = tr.n;
+            int_disp = mag_mwp_integrate(tr.x, tr.n, i0, i_dur, tr.dt, 0);
             free(tr.x);
-            continue;
-        }
-        i_dur = i0 + lround(t0_dur / tr.dt);
-        if (i_dur > tr.n) i_dur = tr.n;
-        int_disp = mag_mwp_integrate(tr.x, tr.n, i0, i_dur, tr.dt, 0);
-        free(tr.x);
-        m_val = mag_mwp(int_disp, dist_km, dist_deg, c->cfg.mwp_rho,
-                        c->cfg.mwp_alpha, c->cfg.mwp_fp);
-        if (isfinite(m_val)) {
-            if (c->cfg.mwp_whitmore) m_val = c->cfg.mwp_lin_a * m_val + c->cfg.mwp_lin_b;
-            mwpd_vals[nm] = m_val;
-            t0_vals[nm] = t0_dur;
-            nm++;
+            m_val = mag_mwp(int_disp, dist_km, dist_deg, c->cfg.mwp_rho,
+                            c->cfg.mwp_alpha, c->cfg.mwp_fp);
+            if (isfinite(m_val)) {
+                const RegionCalib *rc = mag_calib_for(&c->calib, ev->lat, ev->lon);
+                m_val += sta_corr_for(rc, st, MT_MWP);
+                mwpd_vals[nm] = m_val;
+                t0_vals[nm] = t0_dur;
+                nm++;
+            }
+            break;
         }
     }
     if (nm >= 2) {
@@ -715,15 +750,15 @@ static void compute_mb(MagCtx *c, MagEvent *ev, const MagStation *st,
                        double *amp_out, double *per_out, char *chan_out,
                        size_t chan_n)
 {
-    static const char *hz[] = { "HHZ", "BHZ", "HNZ", NULL };
     MagTrace tr;
     MagPZ disp;
+    const RegionCalib *rc;
     double pick_t = sp->t_p;
     const char *loc = sp->loc;
     double dist_deg, dt_sp, win_t0, win_t1, req_t0, req_t1;
     double amp, per, q_val = NAN;
     double f4[4] = { 0.20, 0.40, 4.0, 6.0 };
-    long i0, i1, in0, in1;
+    long i0 = 0, i1 = 0, in0, in1;
     char chan[8] = "";
 
     *ok = 0; *mag = 0.0; *amp_out = 0.0; *per_out = 0.0;
@@ -740,24 +775,12 @@ static void compute_mb(MagCtx *c, MagEvent *ev, const MagStation *st,
 
     req_t0 = fmin(pick_t - 15.0, win_t0 - 10.0);
     req_t1 = win_t1 + 5.0;
-    if (chan_try(&c->wave, st->sta, st->net, hz, loc, req_t0, req_t1, &tr, chan, sizeof(chan)) != 0)
-        return;
-
-    i0 = lround((win_t0 - tr.t0) / tr.dt);
-    i1 = lround((win_t1 - tr.t0) / tr.dt);
-    if (i0 < 0) i0 = 0;
-    if (i1 > tr.n) i1 = tr.n;
-    if (i1 - i0 < 5 || tr.coverage < 0.85 ||
-        mag_trace_clipped(tr.x, tr.n, i0, i1, c->cfg.ml_clip_counts)) {
-        free(tr.x);
-        return;
-    }
 
     mag_resp_make_disp(&disp, 1.0);
-    if (deconv_ex(&c->cfg, st, chan, tr.x, tr.n, tr.dt, &disp, f4) != 0) {
-        free(tr.x);
+    if (fetch_deconv_z(c, st, loc, win_t0, win_t1, req_t0, req_t1,
+                       &disp, f4, 0, 0, &tr, &i0, &i1, chan, sizeof(chan)) != 0)
         return;
-    }
+
     if (c->cfg.mb.band_lo > 0.0 || c->cfg.mb.band_hi > 0.0)
         mag_bandpass(tr.x, tr.n, tr.dt, c->cfg.mb.band_lo, c->cfg.mb.band_hi, 4);
 
@@ -782,21 +805,19 @@ static void compute_mb(MagCtx *c, MagEvent *ev, const MagStation *st,
     /* Estándar IASPEI para mb: periodo físico en [0.2, 3.0] s */
     if (per < 0.2 || per > 3.0) return;
 
-    {
-        const RegionCalib *rc = mag_calib_for(&c->calib, ev->lat, ev->lon);
-        if (rc && rc->q_tab2d.nd > 0)
-            q_val = tab2d_interp(&rc->q_tab2d, dist_deg, ev->depth);
-        else if (rc && rc->q_tab.n > 0)
-            q_val = tab1d_interp(&rc->q_tab, dist_deg);
-        else if (c->calib.q_global2d.nd > 0)
-            q_val = tab2d_interp(&c->calib.q_global2d, dist_deg, ev->depth);
-        else if (c->calib.q_global.n > 0)
-            q_val = tab1d_interp(&c->calib.q_global, dist_deg);
-        else
-            return;
-    }
+    rc = mag_calib_for(&c->calib, ev->lat, ev->lon);
+    if (rc && rc->q_tab2d.nd > 0)
+        q_val = tab2d_interp(&rc->q_tab2d, dist_deg, ev->depth);
+    else if (rc && rc->q_tab.n > 0)
+        q_val = tab1d_interp(&rc->q_tab, dist_deg);
+    else if (c->calib.q_global2d.nd > 0)
+        q_val = tab2d_interp(&c->calib.q_global2d, dist_deg, ev->depth);
+    else if (c->calib.q_global.n > 0)
+        q_val = tab1d_interp(&c->calib.q_global, dist_deg);
+    else
+        return;
 
-    *mag = mag_mb_q(amp, per, q_val) + st->corr_mb;
+    *mag = mag_mb_q(amp, per, q_val) + sta_corr_for(rc, st, MT_MB);
     if (isfinite(*mag) && *mag >= -2.0 && *mag <= 10.0) {
         *amp_out = amp; *per_out = per;
         if (chan_out && chan_n) snprintf(chan_out, chan_n, "%s", chan);
@@ -809,15 +830,15 @@ static void compute_ms(MagCtx *c, MagEvent *ev, const MagStation *st,
                        double *amp_out, double *per_out, char *chan_out,
                        size_t chan_n)
 {
-    static const char *hz[] = { "HHZ", "BHZ", "HNZ", NULL };
     MagTrace tr;
     MagPZ disp;
+    const RegionCalib *rc;
     double pick_t = sp->has_p ? sp->t_p : sp->t_s;
     const char *loc = sp->loc;
-    double dist_deg, epi_km, u_min, u_max, win_t0, win_t1, req_t0, req_t1;
+    double dist_deg, epi_km, u_min, u_max, min_span, win_t0, win_t1, req_t0, req_t1;
     double amp = 0.0, per = 0.0;
     double f4[4] = { 0.010, 0.020, 0.40, 0.60 };
-    long i0, i1, in0, in1;
+    long i0 = 0, i1 = 0, in0, in1;
     char chan[8] = "";
 
     *ok = 0; *mag = 0.0; *amp_out = 0.0; *per_out = 0.0;
@@ -827,34 +848,25 @@ static void compute_ms(MagCtx *c, MagEvent *ev, const MagStation *st,
     if (c->cfg.ms_deep_corr == 0 && ev->depth > 60.0) return;
     epi_km = mag_epi_km(dist_deg);
 
-    /* Ventana de velocidad de grupo Rayleigh anclada en tiempo origen y distancia */
+    /* Ventana de velocidad de grupo Rayleigh anclada en tiempo origen y distancia,
+     * respetando Ms_Window si el usuario configura un mínimo explícito. */
     u_min = (c->cfg.ms_vel_min > 0.5) ? c->cfg.ms_vel_min : 2.6;
     u_max = (c->cfg.ms_vel_max > u_min) ? c->cfg.ms_vel_max : 4.2;
+    min_span = (c->cfg.ms_window > 60.0 && c->cfg.ms_window < 300.0)
+               ? c->cfg.ms_window : 60.0;
     win_t0 = fmax(pick_t, ev->t0 + epi_km / u_max - 30.0);
     win_t1 = ev->t0 + epi_km / u_min + 60.0;
-    if (win_t1 < win_t0 + 60.0) win_t1 = win_t0 + 60.0;
+    if (win_t1 < win_t0 + min_span) win_t1 = win_t0 + min_span;
     win_ovr_apply(st->sta, MT_MS, &win_t0, &win_t1);
 
     req_t0 = fmin(pick_t - 30.0, win_t0 - 60.0);
     req_t1 = win_t1 + 30.0;
-    if (chan_try(&c->wave, st->sta, st->net, hz, loc, req_t0, req_t1, &tr, chan, sizeof(chan)) != 0)
-        return;
-
-    i0 = lround((win_t0 - tr.t0) / tr.dt);
-    i1 = lround((win_t1 - tr.t0) / tr.dt);
-    if (i0 < 0) i0 = 0;
-    if (i1 > tr.n) i1 = tr.n;
-    if (i1 - i0 < 20 || tr.coverage < 0.85 ||
-        mag_trace_clipped(tr.x, tr.n, i0, i1, c->cfg.ml_clip_counts)) {
-        free(tr.x);
-        return;
-    }
 
     mag_resp_make_disp(&disp, 1.0);
-    if (deconv_ex(&c->cfg, st, chan, tr.x, tr.n, tr.dt, &disp, f4) != 0) {
-        free(tr.x);
+    if (fetch_deconv_z(c, st, loc, win_t0, win_t1, req_t0, req_t1,
+                       &disp, f4, 0, 0, &tr, &i0, &i1, chan, sizeof(chan)) != 0)
         return;
-    }
+    if (i1 - i0 < 20) { free(tr.x); return; }
 
     if (c->cfg.ms_variant == 1) {
         /* Ms_BB (IASPEI 2013): banda ancha 3-60 s sobre velocidad vertical (nm/s) */
@@ -904,8 +916,9 @@ static void compute_ms(MagCtx *c, MagEvent *ev, const MagStation *st,
         if (per < 16.0 || per > 25.0) return;
     }
 
+    rc = mag_calib_for(&c->calib, ev->lat, ev->lon);
     *mag = mag_ms(amp, per, dist_deg, c->cfg.ms_variant, c->cfg.ms_k1, c->cfg.ms_k2)
-           + st->corr_ms;
+           + sta_corr_for(rc, st, MT_MS);
     if (isfinite(*mag) && *mag >= -2.0 && *mag <= 10.0) {
         *amp_out = amp; *per_out = per;
         if (chan_out && chan_n) snprintf(chan_out, chan_n, "%s", chan);
@@ -1115,7 +1128,8 @@ static int parse_arc(MagCtx *c, const char *msg, int mod, MagEvent **evout)
     while (line && *line) {
         char *nl = strchr(line, '\n');
         int   len = nl ? (int)(nl - line) : (int)strlen(line);
-        if (len >= 100 && len < 150 && line[0] != '$' && line_count >= 2) {
+        while (len > 0 && line[len - 1] == '\r') len--;
+        if (len >= 34 && len < 256 && line[0] != '$' && line_count >= 1) {
             char sta[8] = {0}, net[4] = {0}, comp[6] = {0}, loc[6] = {0};
             char *p;
             snprintf(sta, sizeof(sta), "%.5s", line + 0);
@@ -1125,13 +1139,18 @@ static int parse_arc(MagCtx *c, const char *msg, int mod, MagEvent **evout)
             for (p = sta + strlen(sta) - 1; p >= sta && *p == ' '; p--) *p = '\0';
             for (p = net + strlen(net) - 1; p >= net && *p == ' '; p--) *p = '\0';
             for (p = comp + strlen(comp) - 1; p >= comp && *p == ' '; p--) *p = '\0';
+            if (!sta[0]) goto next;
             if (loc[0] == ' ' || loc[0] == '\0') snprintf(loc, sizeof(loc), "--");
             {
                 int sidx = mag_sta_find(&c->stas, sta, net, comp, loc);
                 double p_ss = 0.0, s_ss = 0.0;
+                int is_p = (line[14] == 'P' || line[14] == 'p' ||
+                            line[13] == 'P' || line[13] == 'p');
+                int is_s = (len >= 50 && (line[47] == 'S' || line[47] == 's' ||
+                                          line[46] == 'S' || line[46] == 's'));
                 if (sidx < 0) goto next;
                 /* Fase P (cols 14-15, peso col 16, segs cols 29-33) */
-                if ((line[14] == 'P' || line[14] == 'p') && line[16] != '4' &&
+                if (is_p && line[16] != '4' && line[16] != '9' &&
                     parse_arc_num_implied(line + 29, 5, 100.0, &p_ss)) {
                     double pt = epoch_from_ymdhms12(line + 17, p_ss);
                     if (pt < (*evout)->t0) pt = (*evout)->t0;
@@ -1139,7 +1158,7 @@ static int parse_arc(MagCtx *c, const char *msg, int mod, MagEvent **evout)
                     got = 1;
                 }
                 /* Fase S (cols 46-47, peso col 49, segs cols 41-45) */
-                if (len >= 50 && (line[47] == 'S' || line[47] == 's') && line[49] != '4' &&
+                if (is_s && line[49] != '4' && line[49] != '9' &&
                     parse_arc_num_implied(line + 41, 5, 100.0, &s_ss)) {
                     double stt = epoch_from_ymdhms12(line + 17, s_ss);
                     if (stt < (*evout)->t0) stt = (*evout)->t0;
@@ -1158,7 +1177,7 @@ next:
             process_station_type(c, *evout, &c->stas.st[sp[s].sidx], type, &sp[s]);
     }
     if (got && *evout) {
-        event_update_net(*evout, MT_MWP, &c->cfg);
+        for (type = 0; type < MT_N; type++) event_update_net(*evout, type, &c->cfg);
         mwpd_check_event(c, *evout, sp, nsp);
     }
     return got;
@@ -1216,7 +1235,6 @@ static void ring_run(MagCtx *c)
             msg[recsize] = '\0';
             if (parse_arc(c, msg, reclogo.mod, &ev) && ev) {
                 MSG_LOGO logo; double pref; const char *pt;
-                for (type = 0; type < MT_N; type++) event_update_net(ev, type, &c->cfg);
                 pt = pref_mag_type(c, ev, &pref);
                 logit("t", "CSNmags_Red: [ID %s] ML=%.2f (%d) | Mb=%.2f (%d) | Ms=%.2f (%d) | MWp=%.2f (%d) -> PREF: %s %.2f\n",
                       ev->event_id, ev->net[MT_ML], ev->used[MT_ML],
@@ -1284,7 +1302,6 @@ int main(int argc, char **argv)
         FILE *fp;
         char *buf;
         size_t n;
-        int type;
         MagEvent *ev = NULL;
 
         memset(&c, 0, sizeof(c));
@@ -1301,7 +1318,6 @@ int main(int argc, char **argv)
         buf[n] = '\0';
         fclose(fp);
         if (parse_arc(&c, buf, 0, &ev) && ev) {
-            for (type = 0; type < MT_N; type++) event_update_net(ev, type, &c.cfg);
             printf("ARC %s: ML=%.2f(%d) Mwp=%.2f(%d) Mb=%.2f(%d) Ms=%.2f(%d)\n",
                    ev->event_id, ev->net[MT_ML], ev->used[MT_ML],
                    ev->net[MT_MWP], ev->used[MT_MWP], ev->net[MT_MB], ev->used[MT_MB],

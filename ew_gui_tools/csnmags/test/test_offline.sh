@@ -77,4 +77,40 @@ if ! grep -qE 'ARC 9001: ML=[0-9.-]+\(1\).*Ms=0\.00\(0\)' test/tmp/arc.txt; then
     exit 1
 fi
 
+# Test ARC sin línea shadow '$' + descriptor "P " en col 13 + ventana truncada al borde
+python3 - <<'PY'
+with open("test/tmp/test.arc") as f:
+    lines = f.readlines()
+# Quitar la línea shadow '$' (línea 1) y poner "P  " en col 13..15
+p_no_shdw = list(lines[2])
+p_no_shdw[13:16] = list("P  ")
+with open("test/tmp/test_noshdw.arc", "w") as f:
+    f.write(lines[0])
+    f.write("".join(p_no_shdw))
+    f.write(lines[3])
+
+# ARC con P cerca del final del trace (T0+55 s en trace de 60 s -> ventana S truncada)
+p_trunc = list(lines[2])
+p_trunc[29:34] = list(" 7500")     # 22:13:75.00 = T0 + 55.0 s (solo quedan 5 s de traza)
+p_trunc[41:49] = list("        ")  # sin S
+with open("test/tmp/test_trunc.arc", "w") as f:
+    f.write(lines[0])
+    f.write("".join(p_trunc))
+    f.write(lines[3])
+PY
+
+./csnmags --test-arc test/csnmags_test.d test/tmp/test_noshdw.arc test/tmp/test.traces > test/tmp/arc_noshdw.txt
+if ! grep -qE 'ARC 9001: ML=[0-9.-]+\(1\)' test/tmp/arc_noshdw.txt; then
+    echo "test_offline: FALLO ARC sin shadow"
+    cat test/tmp/arc_noshdw.txt
+    exit 1
+fi
+
+./csnmags --test-arc test/csnmags_test.d test/tmp/test_trunc.arc test/tmp/test.traces > test/tmp/arc_trunc.txt
+if ! grep -q 'ML=0.00(0)' test/tmp/arc_trunc.txt; then
+    echo "test_offline: FALLO - aceptó ventana truncada al borde de tiempo real"
+    cat test/tmp/arc_trunc.txt
+    exit 1
+fi
+
 echo "test_offline OK"

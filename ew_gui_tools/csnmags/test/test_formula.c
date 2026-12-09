@@ -81,7 +81,7 @@ int main(void)
         double msbb = mag_ms(vmax, 20.0, 60.0, 1, 1.66, 0.3);
         assert(approx(ms20, msbb, 1e-9));
     }
-    /* Tabla 2D Q(Delta, h) */
+        /* Tabla 2D Q(Delta, h) */
     {
         const char *qf = "test/tmp_q2d.tab";
         FILE *f = fopen(qf, "w");
@@ -91,6 +91,19 @@ int main(void)
         assert(tab2d_load(qf, &q2) == 2);
         assert(approx(tab2d_interp(&q2, 30.0, 55.0), 6.05, 1e-6));
         remove(qf);
+    }
+    /* mag_mwp_integrate cuando |P2| > |P1| (P=+40 nm*s, pP+sP=-100 nm*s -> |P1-P2|=100) */
+    {
+        double u[1000];
+        int k;
+        double dt = 0.01, got_d;
+        memset(u, 0, sizeof(u));
+        /* [0..200): +20 nm durante 2 s -> area +40 nm*s (cum = +40) */
+        for (k = 0; k < 200; k++) u[k] = 20.0;
+        /* [400..600): -50 nm durante 2 s -> area -100 nm*s (cum = -60) */
+        for (k = 400; k < 600; k++) u[k] = -50.0;
+        got_d = mag_mwp_integrate(u, 1000, 0, 1000, dt, 0);
+        assert(approx(got_d, 100.0, 1e-6));
     }
     /* Geometría y tiempo */
     {
