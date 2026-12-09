@@ -18,9 +18,13 @@ int mag_calib_load(const MagConfig *cfg, MagCalib *c)
 
     memset(c, 0, sizeof(*c));
 
-    /* Tables por defecto */
-    tab1d_load("calib/ml_loga0_default.tab", &c->loga0_global);
-    if (cfg->mb_q_table[0]) tab1d_load(cfg->mb_q_table, &c->q_global);
+    /* Tablas globales explícitas desde configuración */
+    if (cfg->ml_loga0_table[0])
+        tab1d_load(cfg->ml_loga0_table, &c->loga0_global);
+    if (cfg->mb_q_table[0]) {
+        if (tab2d_load(cfg->mb_q_table, &c->q_global2d) < 0)
+            tab1d_load(cfg->mb_q_table, &c->q_global);
+    }
 
     if (!cfg->calib_file[0]) return 0;
     f = fopen(cfg->calib_file, "r");
@@ -35,6 +39,12 @@ int mag_calib_load(const MagConfig *cfg, MagCalib *c)
         if (sscanf(line, "%63s %lf %lf %lf %lf %255s %255s %255s",
                    r->name, &r->latmin, &r->latmax, &r->lonmin, &r->lonmax,
                    r->loga0, r->qtab, r->stacorr) < 5) continue;
+        if (r->loga0[0] && strcmp(r->loga0, "-") != 0)
+            tab1d_load(r->loga0, &r->loga0_tab);
+        if (r->qtab[0] && strcmp(r->qtab, "-") != 0) {
+            if (tab2d_load(r->qtab, &r->q_tab2d) < 0)
+                tab1d_load(r->qtab, &r->q_tab);
+        }
         c->n_reg++;
     }
     fclose(f);

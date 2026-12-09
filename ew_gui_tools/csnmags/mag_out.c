@@ -1,5 +1,6 @@
 #include "csnmags.h"
 
+#include <math.h>
 #include <string.h>
 
 /*
@@ -15,7 +16,7 @@ int mag_out_publish(SHM_INFO *region, MSG_LOGO *logo, const char *event_id,
     MAG_INFO m;
 
     if (!region || !logo || !event_id || !szmagtype) return -1;
-    if (nsta <= 0 || mag <= 0.0) return -1;
+    if (nsta <= 0 || !isfinite(mag) || mag < -2.0 || mag > 10.0) return -1;
 
     memset(&m, 0, sizeof(m));
     snprintf(m.qid, sizeof(m.qid), "%s", event_id);
@@ -44,8 +45,10 @@ int mag_out_publish(SHM_INFO *region, MSG_LOGO *logo, const char *event_id,
 
 static void json_field(FILE *out, const char *name, int has, double val, int nsta)
 {
-    if (has && val > 0.0) fprintf(out, "\"%s\":%.2f,\"n%s\":%d,", name, val, name, nsta);
-    else                  fprintf(out, "\"%s\":null,\"n%s\":0,", name, name);
+    if (has && isfinite(val) && val >= -2.0 && val <= 10.0)
+        fprintf(out, "\"%s\":%.2f,\"n%s\":%d,", name, val, name, nsta);
+    else
+        fprintf(out, "\"%s\":null,\"n%s\":0,", name, name);
 }
 
 void mag_json_emit(FILE *out, const char *event_id, double t0, double lat,

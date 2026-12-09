@@ -152,16 +152,79 @@ void mag_fft(double *re, double *im, long n, int inverse)
     if (inverse) for (i = 0; i < n; i++) { re[i] /= (double)n; im[i] /= (double)n; }
 }
 
+/* ------------------------------ pre-acondicionamiento ------------------------------ */
+
+void mag_detrend_linear(double *x, long n)
+{
+    double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0, denom, a, b;
+    long i;
+    if (!x || n <= 0) return;
+    if (n == 1) { x[0] = 0.0; return; }
+    for (i = 0; i < n; i++) {
+        double fi = (double)i;
+        sx  += fi;
+        sy  += x[i];
+        sxx += fi * fi;
+        sxy += fi * x[i];
+    }
+    denom = (double)n * sxx - sx * sx;
+    if (fabs(denom) < 1e-18) {
+        a = sy / (double)n;
+        b = 0.0;
+    } else {
+        b = ((double)n * sxy - sx * sy) / denom;
+        a = (sy - b * sx) / (double)n;
+    }
+    for (i = 0; i < n; i++) x[i] -= (a + b * (double)i);
+}
+
+void mag_taper_tukey(double *x, long n, double edge_frac)
+{
+    long m, i;
+    if (!x || n < 4 || edge_frac <= 0.0) return;
+    if (edge_frac > 0.5) edge_frac = 0.5;
+    m = (long)(edge_frac * (double)n + 0.5);
+    if (m < 2 && n >= 8) m = 2;
+    if (2 * m > n) m = n / 2;
+    for (i = 0; i < m; i++) {
+        double w = 0.5 * (1.0 - cos(M_PI * (double)i / (double)m));
+        x[i] *= w;
+        x[n - 1 - i] *= w;
+    }
+}
+
+static double cosine_4corner(double af, const double f4[4])
+{
+    double f1, f2, f3, f4c;
+    if (!f4) return 1.0;
+    f1 = f4[0]; f2 = f4[1]; f3 = f4[2]; f4c = f4[3];
+    if (f2 > f1 && f1 >= 0.0) {
+        if (af <= f1) return 0.0;
+        if (af < f2)  return 0.5 * (1.0 - cos(M_PI * (af - f1) / (f2 - f1)));
+    }
+    if (f4c > f3 && f3 > 0.0) {
+        if (af >= f4c) return 0.0;
+        if (af > f3)   return 0.5 * (1.0 + cos(M_PI * (af - f3) / (f4c - f3)));
+    }
+    return 1.0;
+}
+
 /* ------------------------------ deconvolución ------------------------------ */
 
-int mag_resp_convert(const MagPZ *orig, const MagPZ *target, double *x, long n, double dt)
+int mag_resp_convert_ex(const MagPZ *orig, const MagPZ *target, double *x,
+                        long n, double dt, const double f4[4], double taper_frac)
 {
-    long nfft, i;
+    long nfft, i, pad;
     double *re, *im, wmax = 0.0, df, wl;
 
     if (!orig || !target || !x || n < 4 || dt <= 0.0) return -1;
 
-    nfft = next_pow2(n);
+    mag_detrend_linear(x, n);
+    mag_taper_tukey(x, n, taper_frac);
+
+    pad = (taper_frac > 0.0) ? (long)(taper_frac * (double)n + 0.5) : 0;
+    if (pad < 16) pad = 16;
+    nfft = next_pow2(n + 2 * pad);
     re = (double *)calloc((size_t)nfft, sizeof(double));
     im = (double *)calloc((size_t)nfft, sizeof(double));
     if (!re || !im) { free(re); free(im); return -1; }
@@ -179,19 +242,30 @@ int mag_resp_convert(const MagPZ *orig, const MagPZ *target, double *x, long n, 
             if (mag > wmax) wmax = mag;
         }
     }
-    wl = wmax * 1.0e-3;
+    wl = wmax * 1.0e-4;
     if (wl <= 0.0) wl = 1.0e-12;
 
     for (i = 0; i < nfft; i++) {
         double f = (i <= nfft / 2) ? i * df : (double)(i - nfft) * df;
+        double af = fabs(f);
+        double w;
         MagCx ho, ht;
         double den, xr, xi, nr, ni;
+        if (i == 0) {
+            re[0] = 0.0; im[0] = 0.0;
+            continue;
+        }
+        w = cosine_4corner(af, f4);
+        if (w <= 0.0) {
+            re[i] = 0.0; im[i] = 0.0;
+            continue;
+        }
         mag_pz_eval(orig, f, &ho);
         mag_pz_eval(target, f, &ht);
         den = ho.re * ho.re + ho.im * ho.im;
         if (den < wl * wl) den = wl * wl;
-        xr = (ht.re * ho.re + ht.im * ho.im) / den;
-        xi = (ht.im * ho.re - ht.re * ho.im) / den;
+        xr = w * (ht.re * ho.re + ht.im * ho.im) / den;
+        xi = w * (ht.im * ho.re - ht.re * ho.im) / den;
         nr = re[i] * xr - im[i] * xi;
         ni = re[i] * xi + im[i] * xr;
         re[i] = nr; im[i] = ni;
@@ -201,6 +275,17 @@ int mag_resp_convert(const MagPZ *orig, const MagPZ *target, double *x, long n, 
 
     free(re); free(im);
     return 0;
+}
+
+int mag_resp_convert(const MagPZ *orig, const MagPZ *target, double *x, long n, double dt)
+{
+    double fnyq = (dt > 0.0) ? (0.5 / dt) : 50.0;
+    double f4[4];
+    f4[0] = 0.005;
+    f4[1] = 0.010;
+    f4[2] = 0.80 * fnyq;
+    f4[3] = 0.96 * fnyq;
+    return mag_resp_convert_ex(orig, target, x, n, dt, f4, 0.05);
 }
 
 int mag_resp_make_wa(MagPZ *wa, double period, double damp, double gain)

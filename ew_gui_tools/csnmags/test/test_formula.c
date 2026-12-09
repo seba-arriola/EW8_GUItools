@@ -62,7 +62,35 @@ int main(void)
         double m = mag_net(v, 5, 1, 2.0, &sig, &used);
         assert(used == 5);
         assert(m > 4.4 && m < 4.7);
-        printf("net(median) ok: %.3f (n=%d)\n", m, used);
+        assert(sig < 0.25); /* MAD escalado es inmune al outlier 9.0 */
+        printf("net(median) ok: %.3f (n=%d, MAD=%.3f)\n", m, used, sig);
+    }
+    /* Media truncada robusta con outlier extremo (inmune a masking) */
+    {
+        double v[5] = {4.2, 4.3, 4.1, 4.2, 9.8};
+        double sig; int used;
+        double m = mag_net(v, 5, 0, 2.0, &sig, &used);
+        assert(used == 4);
+        assert(approx(m, 4.2, 0.05));
+        assert(sig < 0.15);
+    }
+    /* Ms_BB (variante 1: velocidad máxima en nm/s) */
+    {
+        double vmax = 2.0 * M_PI * (1000.0 / 20.0); /* equivalente a A=1000, T=20 */
+        double ms20 = mag_ms(1000.0, 20.0, 60.0, 0, 1.66, 0.3);
+        double msbb = mag_ms(vmax, 20.0, 60.0, 1, 1.66, 0.3);
+        assert(approx(ms20, msbb, 1e-9));
+    }
+    /* Tabla 2D Q(Delta, h) */
+    {
+        const char *qf = "test/tmp_q2d.tab";
+        FILE *f = fopen(qf, "w");
+        Tab2D q2;
+        fprintf(f, "# Q2D 10 100\n20 6.0 5.5\n40 6.6 6.1\n");
+        fclose(f);
+        assert(tab2d_load(qf, &q2) == 2);
+        assert(approx(tab2d_interp(&q2, 30.0, 55.0), 6.05, 1e-6));
+        remove(qf);
     }
     /* Geometría y tiempo */
     {
@@ -71,6 +99,25 @@ int main(void)
         assert(approx(mag_epi_km(1.0), 111.1949, 1e-3));
         assert(approx(mag_ymdhms_epoch(1970, 1, 1, 0, 0, 0.0), 0.0, 1e-6));
         assert(approx(mag_ymdhms_epoch(2020, 1, 1, 0, 0, 0.0), 1577836800.0, 1e-3));
+        assert(approx(mag_ymdhms_epoch(2024, 5, 1, 12, 30, 45.678),
+                      1714566645.678, 1e-6));
+        /* ML negativa válida (sismo pequeño cercano) */
+        {
+            double ml_neg = mag_ml(2.0, 10.0, NULL, 1.11, 0.00189, -2.09);
+            assert(isfinite(ml_neg) && ml_neg < 0.0 && ml_neg > -1.0);
+        }
+        /* Entradas inválidas devuelven NAN */
+        assert(isnan(mag_ml(0.0, 10.0, NULL, 1.11, 0.00189, -2.09)));
+        assert(isnan(mag_mb(100.0, 1.0, 30.0, NULL)));
+        /* Retardo S-P IASP91 embebido */
+        {
+            double sp3 = mag_sp_delay_s(3.0, 10.0);
+            double sp30 = mag_sp_delay_s(30.0, 10.0);
+            double sp120 = mag_sp_delay_s(10.0, 120.0);
+            assert(sp3 > 30.0 && sp3 < 42.0);
+            assert(sp30 > 270.0 && sp30 < 310.0);
+            assert(sp120 > 90.0 && sp120 < 115.0);
+        }
     }
     (void)i;
     printf("test_formula OK\n");

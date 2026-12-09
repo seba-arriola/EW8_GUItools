@@ -102,17 +102,19 @@ def extract_paz(channel):
         if a0 is not None:
             a0 = a0 * (2.0 * math.pi) ** (len(poles) - len(zeros))
 
-    # A0 si falta: A0 = 1 / |prod(sn-z)/prod(sn-p)| en s=j2*pi*fn
-    if a0 is None:
-        s = complex(0.0, 2.0 * math.pi * fn)
-        num = 1.0 + 0j
-        den = 1.0 + 0j
-        for z in zeros:
-            num *= (s - z)
-        for p in poles:
-            den *= (s - p)
-        h = den / num if num != 0 else 1.0 + 0j
-        a0 = abs(h)
+    # Recomputar A0 directamente en f0 (frecuencia de InstrumentSensitivity) sobre
+    # los polos/ceros originales para evitar sesgos cuando fn != f0 en StationXML.
+    s_f0 = complex(0.0, 2.0 * math.pi * f0)
+    num = 1.0 + 0j
+    den = 1.0 + 0j
+    for z in zeros:
+        num *= (s_f0 - z)
+    for p in poles:
+        den *= (s_f0 - p)
+    if abs(num) > 0.0 and abs(den) > 0.0:
+        a0 = abs(den / num)
+    elif a0 is None:
+        a0 = 1.0
 
     if s0 is None:
         return None

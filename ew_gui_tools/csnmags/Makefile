@@ -74,8 +74,8 @@ test/test_formula: test/test_formula.c mag_formula.o
 test/test_amp: test/test_amp.c mag_amp.o mag_formula.o
 	$(CC) $(CFLAGS) -o $@ test/test_amp.c mag_amp.o mag_formula.o $(LIBS)
 
-test/test_pz: test/test_pz.c mag_response.o
-	$(CC) $(CFLAGS) -o $@ test/test_pz.c mag_response.o $(LIBS)
+test/test_pz: test/test_pz.c mag_response.o mag_formula.o
+	$(CC) $(CFLAGS) -o $@ test/test_pz.c mag_response.o mag_formula.o $(LIBS)
 
 test/test_config: test/test_config.c mag_config.o
 	$(CC) $(CFLAGS) -o $@ test/test_config.c mag_config.o $(EWLIB) $(LIBS)

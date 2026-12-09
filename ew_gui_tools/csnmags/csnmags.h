@@ -57,6 +57,7 @@ typedef struct {
     char resp_dir[MAG_STR];
     char resp_pattern[MAG_STR];   /* printf con %S %C %N %L */
     int  resp_in_meters;
+    int  allow_gain_fallback;     /* 0 = exigir PZ (recomendado), 1 = fallback gain */
     char sta_file[MAG_STR];
     char calib_file[MAG_STR];
     char sta_corr_file[MAG_STR];
@@ -78,21 +79,31 @@ typedef struct {
 
     /* ML */
     double wa_period, wa_damp, wa_gain;   /* Wood-Anderson */
-    int    ml_dist_type;                  /* 0 hipocentral, 1 epicentral */
+    int    ml_dist_type;                  /* 0 hipocentral (IASPEI), 1 epicentral */
     int    ml_amp_mode;                   /* 0 zero-to-peak, 1 peak-to-peak */
+    int    ml_horiz_mode;                 /* 0 geom (IASPEI), 1 arith, 2 max */
     double ml_slide_len;                  /* ventana deslizante p2p, s */
+    double ml_clip_counts;                /* umbral de saturación en cuentas */
     int    ml_allow_vert, ml_require2h;
     double ml_c1, ml_c2, ml_c3;           /* C(R)=c1*log10 R + c2*R + c3 */
+    char   ml_loga0_table[MAG_STR];       /* tabla -logA0 explícita (opcional) */
     double ml_snr;
     double ml_sg_speed, ml_t_a, ml_t_b;
     double ml_max_dist;
     int    ml_min_sta;
     MagGate ml;
 
-    /* Mwp */
+    /* Mwp y Mwpd */
     double mwp_t0, mwp_start_off, mwp_highpass;
     double mwp_rho, mwp_alpha, mwp_fp;
+    double mwp_snr;
+    int    mwp_peak_mode;                 /* 0 SeisComP/Whitmore, 1 Tsuboi95 */
+    int    mwp_whitmore;                  /* 1 aplica Mwp_LinCorr (Whitmore 2002) */
+    double mwp_lin_a, mwp_lin_b;          /* Mwp_corr = a*Mwp + b */
+    double mwp_dist_c1, mwp_dist_c2;      /* corrección regional c1*log10(Delta)+c2 */
     int    mwp_min_sta;
+    int    mwpd_enable;                   /* Régimen B Lomax & Michelini (2009) */
+    double mwpd_min_mag, mwpd_min_delta;
     MagGate mwp;
 
     /* Mb */
@@ -105,7 +116,9 @@ typedef struct {
     int    ms_variant;                    /* 0 Ms_20, 1 Ms_BB */
     double ms_t, ms_band_lo, ms_band_hi, ms_k1, ms_k2;
     int    ms_deep_corr;
-    double ms_window;             /* ventana de Ms, s (Ms_Window; default 400) */
+    double ms_window;             /* ventana mínima/fallback de Ms, s */
+    double ms_snr;                /* SNR mínima pre-P */
+    double ms_vel_min, ms_vel_max;/* velocidades de grupo Rayleigh, km/s */
     int    ms_min_sta;
     MagGate ms;
 
@@ -123,7 +136,7 @@ typedef struct {
 typedef struct {
     char   sta[8], net[8], chan[8], loc[8];
     double lat, lon, elev_m, gain;
-    double corr_ml, corr_mb, corr_ms;
+    double corr_ml, corr_mb, corr_ms, corr_mwp;
 } MagStation;
 
 typedef struct {
@@ -136,9 +149,19 @@ typedef struct {
 typedef struct { int n; double x[256], y[256]; } Tab1D;
 
 typedef struct {
+    int    nd, nh;
+    double d[128];
+    double h[16];
+    double v[16][128];
+} Tab2D;
+
+typedef struct {
     char   name[64];
     double latmin, latmax, lonmin, lonmax;
     char   loga0[MAG_STR], qtab[MAG_STR], stacorr[MAG_STR];
+    Tab1D  loga0_tab;
+    Tab1D  q_tab;
+    Tab2D  q_tab2d;
 } RegionCalib;
 
 typedef struct {
@@ -146,6 +169,7 @@ typedef struct {
     RegionCalib regs[32];
     Tab1D     loga0_global;   /* -logA0 por defecto (Hutton-Boore) */
     Tab1D     q_global;       /* Q(Delta) por defecto (Gutenberg-Richter) */
+    Tab2D     q_global2d;     /* Q(Delta, h) opcional si cabecera # Q2D */
 } MagCalib;
 
 /* ============================ Respuesta ============================ */
@@ -173,6 +197,7 @@ typedef struct {
     double   dt;        /* 1/samprate */
     double   samprate;
     long     n;
+    double   coverage;  /* fracción [0..1] de muestras pobladas en la traza */
     double  *x;         /* muestras (cuentas o unidades tras deconvolución) */
 } MagTrace;
 
@@ -205,11 +230,18 @@ typedef struct {
 
 double tab1d_interp(const Tab1D *t, double x);
 int    tab1d_load(const char *path, Tab1D *t);
+int    tab2d_load(const char *path, Tab2D *t);
+double tab2d_interp(const Tab2D *t, double d, double h);
+double mag_mb_q(double amp_nm, double period_s, double q_val);
 
 double mag_ml(double amp_nm, double dist_km, const Tab1D *loga0,
               double c1, double c2, double c3);
 double mag_mwp(double int_disp_nm_s, double dist_km, double delta_deg,
                double rho, double alpha, double fp);
+double mag_mwp_integrate(const double *u_nm, long n, long i0, long i1,
+                         double dt, int peak_mode);
+double mag_sp_delay_s(double delta_deg, double depth_km);
+double mag_mwpd_duration(const double *raw, long n, long i0, long i1, double dt);
 double mag_mb(double amp_nm, double period_s, double delta_deg,
               const Tab1D *qtab);
 double mag_ms(double amp_nm, double period_s, double delta_deg, int variant,
@@ -226,6 +258,9 @@ double mag_amp_peak2peak(const double *x, long n, long i0, long i1, double dt,
                          double window_s);
 double mag_amp_period(const double *x, long n, long i0, long i1, double dt);
 double mag_rms(const double *x, long n);
+double mag_rms_range(const double *x, long n, long i0, long i1);
+int    mag_trace_clipped(const double *raw, long n, long i0, long i1,
+                         double clip_thresh);
 void   mag_bandpass(double *x, long n, double dt, double f_lo, double f_hi,
                     int order);
 
@@ -235,9 +270,14 @@ int  mag_resp_load(const MagConfig *cfg, const MagStation *st, MagResponse *out)
 void mag_resp_free(MagResponse *r);
 int  mag_resp_make_wa(MagPZ *wa, double period, double damp, double gain);
 int  mag_resp_make_disp(MagPZ *disp, double gain);   /* plano, nm->1 */
+void mag_detrend_linear(double *x, long n);
+void mag_taper_tukey(double *x, long n, double edge_frac);
 /* Convierte `x` (cuentas) desde `orig` hacia la respuesta `target`. 0 si OK. */
 int  mag_resp_convert(const MagPZ *orig, const MagPZ *target,
                       double *x, long n, double dt);
+int  mag_resp_convert_ex(const MagPZ *orig, const MagPZ *target,
+                         double *x, long n, double dt,
+                         const double f4[4], double taper_frac);
 /* Evaluación/lectura expuestas para tests. */
 int  mag_pz_read(const char *path, MagPZ *out);
 int  mag_pz_eval(const MagPZ *pz, double f_hz, MagCx *out);

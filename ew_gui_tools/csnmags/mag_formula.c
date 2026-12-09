@@ -51,13 +51,108 @@ double tab1d_interp(const Tab1D *t, double x)
     return t->y[t->n - 1];
 }
 
+/* Carga tabla 2D Q(Delta, h) si la primera línea empieza por "# Q2D" seguida
+ * de las profundidades en km, y cada fila posterior es: delta q(h0) q(h1)... */
+int tab2d_load(const char *path, Tab2D *t)
+{
+    FILE *f;
+    char  line[512];
+    int   got_hdr = 0;
+
+    memset(t, 0, sizeof(*t));
+    if (!path || !path[0]) return -1;
+    f = fopen(path, "r");
+    if (!f) return -1;
+
+    while (fgets(line, sizeof(line), f)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\n' || *p == '\0') continue;
+        if (!got_hdr) {
+            if (strncmp(p, "# Q2D", 5) != 0) { fclose(f); return -1; }
+            p += 5;
+            while (*p && t->nh < 16) {
+                char *end = NULL;
+                double hv = strtod(p, &end);
+                if (end == p) break;
+                t->h[t->nh++] = hv;
+                p = end;
+            }
+            if (t->nh < 1) { fclose(f); return -1; }
+            got_hdr = 1;
+            continue;
+        }
+        if (*p == '#') continue;
+        if (t->nd >= 128) break;
+        {
+            char *end = NULL;
+            double dv = strtod(p, &end);
+            int ih;
+            if (end == p) continue;
+            p = end;
+            t->d[t->nd] = dv;
+            for (ih = 0; ih < t->nh; ih++) {
+                double qv = strtod(p, &end);
+                if (end == p) break;
+                t->v[ih][t->nd] = qv;
+                p = end;
+            }
+            if (ih == t->nh) t->nd++;
+        }
+    }
+    fclose(f);
+    return (t->nd > 0 && t->nh > 0) ? t->nd : -1;
+}
+
+double tab2d_interp(const Tab2D *t, double d, double h)
+{
+    int id = 0, ih = 0;
+    double fd = 0.0, fh = 0.0, v00, v01, v10, v11, v0, v1;
+    if (!t || t->nd <= 0 || t->nh <= 0) return NAN;
+
+    if (t->nd == 1 || d <= t->d[0]) { id = 0; fd = 0.0; }
+    else if (d >= t->d[t->nd - 1])  { id = t->nd - 2; fd = 1.0; }
+    else {
+        for (id = 0; id < t->nd - 1; id++) {
+            if (d <= t->d[id + 1]) {
+                double dx = t->d[id + 1] - t->d[id];
+                fd = (dx > 0.0) ? ((d - t->d[id]) / dx) : 0.0;
+                break;
+            }
+        }
+    }
+    if (t->nh == 1 || h <= t->h[0]) { ih = 0; fh = 0.0; }
+    else if (h >= t->h[t->nh - 1])  { ih = t->nh - 2; fh = 1.0; }
+    else {
+        for (ih = 0; ih < t->nh - 1; ih++) {
+            if (h <= t->h[ih + 1]) {
+                double dh = t->h[ih + 1] - t->h[ih];
+                fh = (dh > 0.0) ? ((h - t->h[ih]) / dh) : 0.0;
+                break;
+            }
+        }
+    }
+    if (t->nd == 1) {
+        if (t->nh == 1) return t->v[0][0];
+        return t->v[ih][0] + fh * (t->v[ih + 1][0] - t->v[ih][0]);
+    }
+    if (t->nh == 1)
+        return t->v[0][id] + fd * (t->v[0][id + 1] - t->v[0][id]);
+
+    v00 = t->v[ih][id];     v01 = t->v[ih][id + 1];
+    v10 = t->v[ih + 1][id]; v11 = t->v[ih + 1][id + 1];
+    v0 = v00 + fd * (v01 - v00);
+    v1 = v10 + fd * (v11 - v10);
+    return v0 + fh * (v1 - v0);
+}
+
 /* ------------------------------ ML ------------------------------ */
 
 double mag_ml(double amp_nm, double dist_km, const Tab1D *loga0,
               double c1, double c2, double c3)
 {
     double corr;
-    if (amp_nm <= 0.0) return 0.0;
+    if (amp_nm <= 0.0 || !isfinite(amp_nm)) return NAN;
     if (dist_km <= 0.0) dist_km = 1.0;
     if (loga0 && loga0->n > 0) corr = tab1d_interp(loga0, dist_km);
     else                       corr = c1 * log10(dist_km) + c2 * dist_km + c3;
@@ -71,23 +166,135 @@ double mag_mwp(double int_disp_nm_s, double dist_km, double delta_deg,
 {
     double r_m, disp_m, m0;
     (void)delta_deg;
-    if (int_disp_nm_s <= 0.0 || dist_km <= 0.0 || fp <= 0.0) return 0.0;
+    if (int_disp_nm_s <= 0.0 || !isfinite(int_disp_nm_s) ||
+        dist_km <= 0.0 || rho <= 0.0 || alpha <= 0.0 || fp <= 0.0) return NAN;
     r_m    = dist_km * 1000.0;
     disp_m = fabs(int_disp_nm_s) * 1.0e-9;         /* nm*s -> m*s */
     m0     = 4.0 * M_PI * rho * alpha * alpha * alpha * r_m * disp_m / fp;
-    if (m0 <= 0.0) return 0.0;
+    if (m0 <= 0.0 || !isfinite(m0)) return NAN;
     return (log10(m0) - 9.1) / 1.5;
+}
+
+/* Integración bipolar de Tsuboi et al. (1995, 1999) sobre desplazamiento vertical
+ * u_nm[i0..i1) ya centrado en cero pre-P. Devuelve D en nm*s.
+ *   peak_mode == 0 (SeisComP/Whitmore): max(|P1|, 0.5*|P1 - P2|)
+ *   peak_mode == 1 (Tsuboi 1995 puro):  max(|P1|, |P1 - P2|) */
+double mag_mwp_integrate(const double *u_nm, long n, long i0, long i1,
+                         double dt, int peak_mode)
+{
+    long i, k1 = -1;
+    double cum = 0.0, p1 = 0.0, p1_abs = 0.0, p2 = 0.0;
+    int has_p2 = 0;
+
+    if (!u_nm || dt <= 0.0) return 0.0;
+    if (i0 < 0) i0 = 0;
+    if (i1 > n) i1 = n;
+    if (i1 - i0 < 5) return 0.0;
+
+    /* Paso 1: encontrar extremo principal P1 de I(t) = int u_z dt */
+    for (i = i0; i < i1; i++) {
+        cum += u_nm[i] * dt;
+        if (fabs(cum) > p1_abs) {
+            p1_abs = fabs(cum);
+            p1 = cum;
+            k1 = i;
+        }
+    }
+    if (k1 < 0 || p1_abs <= 0.0) return 0.0;
+
+    /* Paso 2: encontrar extremo subsiguiente P2 de excursión opuesta (pP/sP) */
+    cum = 0.0;
+    for (i = i0; i < i1; i++) {
+        cum += u_nm[i] * dt;
+        if (i > k1) {
+            if (!has_p2) { p2 = cum; has_p2 = 1; }
+            else if (p1 > 0.0 && cum < p2) p2 = cum;
+            else if (p1 < 0.0 && cum > p2) p2 = cum;
+        }
+    }
+    if (!has_p2) return p1_abs;
+    if (peak_mode == 1) {
+        double d12 = fabs(p1 - p2);
+        return (d12 > p1_abs) ? d12 : p1_abs;
+    } else {
+        double d12_half = 0.5 * fabs(p1 - p2);
+        return (d12_half > p1_abs) ? d12_half : p1_abs;
+    }
+}
+
+/* Tabla embebida ligera IASP91 de retardo (t_S - t_P) en segundos por
+ * (delta_deg, depth_km) para acotar ventanas P antes de la llegada S. */
+double mag_sp_delay_s(double delta_deg, double depth_km)
+{
+    static const double D_GRID[14] = {
+        0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 10.0, 15.0, 20.0, 30.0, 40.0, 60.0, 80.0, 100.0
+    };
+    static const double H_GRID[5] = { 10.0, 50.0, 120.0, 250.0, 600.0 };
+    static const double SP_TAB[5][14] = {
+        /* h=10 km */
+        {  7.2, 13.5, 25.0, 36.2, 57.8, 88.5, 108.0, 154.0, 198.0, 294.0, 366.0, 495.0, 598.0, 665.0 },
+        /* h=50 km */
+        {  8.6, 13.8, 24.5, 35.4, 56.5, 86.8, 106.0, 151.5, 195.0, 290.0, 362.0, 490.0, 592.0, 658.0 },
+        /* h=120 km */
+        { 13.2, 16.5, 25.2, 34.8, 54.5, 83.5, 102.0, 146.5, 189.0, 283.0, 354.0, 480.0, 580.0, 645.0 },
+        /* h=250 km */
+        { 22.8, 24.5, 30.0, 37.5, 54.0, 80.0,  97.5, 139.0, 180.0, 271.0, 340.0, 462.0, 560.0, 622.0 },
+        /* h=600 km */
+        { 46.5, 47.2, 49.5, 53.0, 63.0, 81.0,  94.5, 128.0, 164.0, 244.0, 308.0, 422.0, 512.0, 570.0 }
+    };
+    int id = 0, ih = 0;
+    double fd = 0.0, fh = 0.0, v00, v01, v10, v11, v0, v1;
+
+    if (delta_deg <= D_GRID[0]) {
+        /* Escalado local proporcional a distancia hipocentral */
+        double epi = delta_deg * 111.1949;
+        double hypo = sqrt(epi * epi + depth_km * depth_km);
+        return hypo / 8.0;
+    }
+    if (delta_deg >= D_GRID[13]) { id = 12; fd = 1.0; }
+    else {
+        for (id = 0; id < 13; id++) {
+            if (delta_deg <= D_GRID[id + 1]) {
+                fd = (delta_deg - D_GRID[id]) / (D_GRID[id + 1] - D_GRID[id]);
+                break;
+            }
+        }
+    }
+    if (depth_km <= H_GRID[0]) { ih = 0; fh = 0.0; }
+    else if (depth_km >= H_GRID[4]) { ih = 3; fh = 1.0; }
+    else {
+        for (ih = 0; ih < 4; ih++) {
+            if (depth_km <= H_GRID[ih + 1]) {
+                fh = (depth_km - H_GRID[ih]) / (H_GRID[ih + 1] - H_GRID[ih]);
+                break;
+            }
+        }
+    }
+    v00 = SP_TAB[ih][id];     v01 = SP_TAB[ih][id + 1];
+    v10 = SP_TAB[ih + 1][id]; v11 = SP_TAB[ih + 1][id + 1];
+    v0 = v00 + fd * (v01 - v00);
+    v1 = v10 + fd * (v11 - v10);
+    return v0 + fh * (v1 - v0);
 }
 
 /* ------------------------------ Mb ------------------------------ */
 
+double mag_mb_q(double amp_nm, double period_s, double q_val)
+{
+    if (amp_nm <= 0.0 || !isfinite(amp_nm) || period_s <= 0.0 ||
+        !isfinite(period_s) || !isfinite(q_val))
+        return NAN;
+    return log10(amp_nm / period_s) + q_val - 3.0;
+}
+
 double mag_mb(double amp_nm, double period_s, double delta_deg, const Tab1D *qtab)
 {
     double q;
-    if (amp_nm <= 0.0 || period_s <= 0.0) return 0.0;
+    if (amp_nm <= 0.0 || !isfinite(amp_nm) || period_s <= 0.0 || !isfinite(period_s))
+        return NAN;
     if (qtab && qtab->n > 0) q = tab1d_interp(qtab, delta_deg);
-    else                     return 0.0;   /* sin tabla Q no se calcula */
-    return log10(amp_nm / period_s) + q - 3.0;
+    else                     return NAN;   /* sin tabla Q no se calcula */
+    return mag_mb_q(amp_nm, period_s, q);
 }
 
 /* ------------------------------ Ms ------------------------------ */
@@ -95,8 +302,12 @@ double mag_mb(double amp_nm, double period_s, double delta_deg, const Tab1D *qta
 double mag_ms(double amp_nm, double period_s, double delta_deg, int variant,
               double k1, double k2)
 {
-    (void)variant;
-    if (amp_nm <= 0.0 || period_s <= 0.0 || delta_deg <= 0.0) return 0.0;
+    if (amp_nm <= 0.0 || !isfinite(amp_nm) || delta_deg <= 0.0) return NAN;
+    if (variant == 1) {
+        /* Ms_BB (IASPEI 2013): amp_nm es Vmax en nm/s en banda 3-60 s */
+        return log10(amp_nm / (2.0 * M_PI)) + k1 * log10(delta_deg) + k2;
+    }
+    if (period_s <= 0.0 || !isfinite(period_s)) return NAN;
     return log10(amp_nm / period_s) + k1 * log10(delta_deg) + k2;
 }
 
@@ -118,42 +329,69 @@ static double median_of(double *a, int n)
     return (n % 2) ? tmp[n / 2] : 0.5 * (tmp[n / 2 - 1] + tmp[n / 2]);
 }
 
+static double mad_of(const double *a, int n, double med)
+{
+    double dev[MAG_MAX_STA];
+    int i;
+    if (n <= 1) return 0.0;
+    if (n > MAG_MAX_STA) n = MAG_MAX_STA;
+    for (i = 0; i < n; i++) dev[i] = fabs(a[i] - med);
+    return 1.4826 * median_of(dev, n);
+}
+
 double mag_net(const double *per_sta, int n, int use_median, double trunc_k,
                double *sigma_out, int *n_used_out)
 {
-    double sum = 0.0, mean, sd = 0.0, sum2 = 0.0;
+    double med, s_rob, sum = 0.0, mean, var = 0.0;
     int    i, used = 0;
 
     if (sigma_out)  *sigma_out = 0.0;
     if (n_used_out) *n_used_out = 0;
     if (n <= 0) return 0.0;
+    if (n > MAG_MAX_STA) n = MAG_MAX_STA;
+
+    med = median_of((double *)per_sta, n);
 
     if (use_median) {
-        mean = median_of((double *)per_sta, n);
-        for (i = 0; i < n; i++) sd += (per_sta[i] - mean) * (per_sta[i] - mean);
-        if (sigma_out) *sigma_out = (n > 1) ? sqrt(sd / n) : 0.0;
+        if (sigma_out)  *sigma_out = (n > 1) ? mad_of(per_sta, n, med) : 0.0;
         if (n_used_out) *n_used_out = n;
-        return mean;
+        return med;
     }
 
-    for (i = 0; i < n; i++) sum += per_sta[i];
-    mean = sum / n;
-    if (n > 2) {
-        for (i = 0; i < n; i++) sd += (per_sta[i] - mean) * (per_sta[i] - mean);
-        sd = sqrt(sd / n);
-        sum2 = 0.0;
+    if (n >= 3 && trunc_k > 0.0) {
+        /* Rechazo de outliers inmune al masking mediante mediana + MAD */
+        s_rob = mad_of(per_sta, n, med);
+        if (s_rob < 0.15) s_rob = 0.15;
         for (i = 0; i < n; i++) {
-            if (trunc_k <= 0.0 || fabs(per_sta[i] - mean) <= trunc_k * sd) {
-                sum2 += per_sta[i]; used++;
+            if (fabs(per_sta[i] - med) <= trunc_k * s_rob) {
+                sum += per_sta[i];
+                used++;
             }
         }
         if (used >= 2) {
-            if (sigma_out) *sigma_out = sd;
+            mean = sum / (double)used;
+            for (i = 0; i < n; i++) {
+                if (fabs(per_sta[i] - med) <= trunc_k * s_rob) {
+                    double d = per_sta[i] - mean;
+                    var += d * d;
+                }
+            }
+            if (sigma_out)  *sigma_out = sqrt(var / (double)(used - 1));
             if (n_used_out) *n_used_out = used;
-            return sum2 / used;
+            return mean;
         }
     }
-    if (sigma_out) *sigma_out = 0.0;
+
+    sum = 0.0;
+    for (i = 0; i < n; i++) sum += per_sta[i];
+    mean = sum / (double)n;
+    if (n > 1) {
+        for (i = 0; i < n; i++) {
+            double d = per_sta[i] - mean;
+            var += d * d;
+        }
+        if (sigma_out) *sigma_out = sqrt(var / (double)(n - 1));
+    }
     if (n_used_out) *n_used_out = n;
     return mean;
 }
@@ -182,7 +420,8 @@ double mag_hypo_km(double epi_km, double depth_km)
 double mag_ymdhms_epoch(int y, int m, int d, int hh, int mi, double ss)
 {
     long long yy = y;
-    unsigned long long era, yoe, doy, doe, days, secs;
+    unsigned long long era, yoe, doy, doe;
+    long long days, base_secs;
     if (m <= 2) yy -= 1;
     era = (yy >= 0 ? (unsigned long long)yy : (unsigned long long)(yy - 399)) / 400;
     yoe = (unsigned long long)(yy - (long long)(era * 400));
@@ -190,8 +429,8 @@ double mag_ymdhms_epoch(int y, int m, int d, int hh, int mi, double ss)
           + (unsigned long long)(d - 1);
     doe = yoe * 365ULL + yoe / 4ULL - yoe / 100ULL + doy;
     days = (long long)(era * 146097ULL + doe) - 719468LL;
-    secs = (unsigned long long)((long long)(hh * 3600 + mi * 60) + (long long)ss);
-    return (double)((long long)days * 86400LL + (long long)secs);
+    base_secs = days * 86400LL + (long long)hh * 3600LL + (long long)mi * 60LL;
+    return (double)base_secs + ss;
 }
 
 const char *mag_magtype_name(int imagtype)

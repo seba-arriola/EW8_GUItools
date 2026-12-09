@@ -36,7 +36,7 @@ static void emit(FILE *f, const char *sta, const char *chan)
     for (i = 0; i < NBUF; i++) {
         double t = i / 100.0;
         double v = 0.0;
-        if (t >= 2.0 && t <= 55.0) v = 1000.0 * sin(2.0 * M_PI * 1.0 * t);
+        if (t >= 5.0 && t <= 55.0) v = 1000.0 * sin(2.0 * M_PI * 1.0 * t);
         data[i] = (int32_t)(v + (i % 3 - 1));   /* +-1 cuenta de "ruido" determinista */
     }
     fwrite(&h, sizeof(h), 1, f);

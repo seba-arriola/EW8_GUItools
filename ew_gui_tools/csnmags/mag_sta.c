@@ -39,7 +39,7 @@ int mag_sta_load(const char *path, MagStationList *out)
         norm_loc(loc, s->loc, sizeof(s->loc));
         s->lat = lat; s->lon = lon; s->elev_m = elev;
         s->gain = (n >= 8) ? gain : 1.0e9;
-        s->corr_ml = s->corr_mb = s->corr_ms = 0.0;
+        s->corr_ml = s->corr_mb = s->corr_ms = s->corr_mwp = 0.0;
         out->n++;
     }
     fclose(f);
@@ -80,14 +80,18 @@ void mag_sta_apply_corr(MagStationList *list, const char *sta_corr_file)
     if (!f) return;
     while (fgets(line, sizeof(line), f)) {
         char sta[32];
-        double cml, cmb, cms;
+        double cml, cmb, cms, cmwp = 0.0;
+        int nf;
         if (line[0] == '#' || line[0] == '\n') continue;
-        if (sscanf(line, "%31s %lf %lf %lf", sta, &cml, &cmb, &cms) < 4) continue;
+        nf = sscanf(line, "%31s %lf %lf %lf %lf", sta, &cml, &cmb, &cms, &cmwp);
+        if (nf < 4) continue;
+        if (nf < 5) cmwp = 0.0;
         for (int i = 0; i < list->n; i++) {
             if (strcmp(list->st[i].sta, sta) == 0) {
                 list->st[i].corr_ml = cml;
                 list->st[i].corr_mb = cmb;
                 list->st[i].corr_ms = cms;
+                list->st[i].corr_mwp = cmwp;
             }
         }
     }

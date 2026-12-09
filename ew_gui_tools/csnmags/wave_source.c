@@ -82,15 +82,18 @@ static int scnl_match(const char *a, const char *b)
 }
 
 static int trace_get(WaveSource *w, const char *sta, const char *net,
-                    const char *chan, const char *loc, double t0, double t1,
-                    MagTrace *out)
+                     const char *chan, const char *loc, double t0, double t1,
+                     MagTrace *out)
 {
-    long   total = 0, i;
+    long   i, cap, filled = 0, n_seen = 0;
     int32_t *buf = NULL;
-    double dt = 0.0;
+    uint8_t *seen = NULL;
+    double rate = 0.0, min_t = 0.0, max_t = 0.0, req_start, req_end;
     long   maxsamp = 0;
+    int    found = 0;
 
-    out->x = NULL; out->n = 0; out->t0 = 0; out->dt = 0; out->samprate = 0;
+    memset(out, 0, sizeof(*out));
+    if (t1 <= t0) return -1;
 
     for (i = 0; i < w->nidx; i++) {
         MagTraceIndex *e = &w->idx[i];
@@ -99,39 +102,74 @@ static int trace_get(WaveSource *w, const char *sta, const char *net,
         if (!scnl_match(e->net, net)) continue;
         if (!scnl_match(e->chan, chan)) continue;
         if (!scnl_match(e->loc, loc)) continue;
+        if (e->samprate <= 0.0 || e->nsamp <= 0) continue;
         endt = e->starttime + (double)(e->nsamp - 1) / e->samprate;
         if (endt < t0 || e->starttime > t1) continue;
-        total += e->nsamp;
+        if (!found) {
+            rate = e->samprate;
+            min_t = e->starttime;
+            max_t = endt;
+            found = 1;
+        } else {
+            if (fabs(e->samprate - rate) > 1e-6) continue;
+            if (e->starttime < min_t) min_t = e->starttime;
+            if (endt > max_t) max_t = endt;
+        }
         if (e->nsamp > maxsamp) maxsamp = e->nsamp;
-        if (dt == 0.0) dt = 1.0 / e->samprate;
     }
-    if (total == 0) return -1;
+    if (!found || rate <= 0.0 || maxsamp <= 0) return -1;
 
-    out->x = (double *)malloc((size_t)total * sizeof(double));
-    if (!out->x) return -1;
-    out->dt = dt; out->samprate = 1.0 / dt;
+    req_start = (min_t > t0) ? min_t : t0;
+    req_end   = (max_t < t1) ? max_t : t1;
+    if (req_end < req_start) return -1;
 
-    buf = (int32_t *)malloc((size_t)maxsamp * sizeof(int32_t));
-    if (!buf) { free(out->x); out->x = NULL; return -1; }
+    cap = (long)llround((req_end - req_start) * rate) + 2;
+    if (cap <= 0 || cap > MAG_MAX_TRACE) return -1;
 
-    out->n = 0;
+    out->x = (double *)calloc((size_t)cap, sizeof(double));
+    seen   = (uint8_t *)calloc((size_t)cap, sizeof(uint8_t));
+    buf    = (int32_t *)malloc((size_t)maxsamp * sizeof(int32_t));
+    if (!out->x || !seen || !buf) {
+        free(out->x); free(seen); free(buf);
+        memset(out, 0, sizeof(*out));
+        return -1;
+    }
+
     for (i = 0; i < w->nidx; i++) {
         MagTraceIndex *e = &w->idx[i];
         double endt;
-        long   j;
+        long   j, off;
         if (!scnl_match(e->sta, sta)) continue;
         if (!scnl_match(e->net, net)) continue;
         if (!scnl_match(e->chan, chan)) continue;
         if (!scnl_match(e->loc, loc)) continue;
+        if (fabs(e->samprate - rate) > 1e-6) continue;
         endt = e->starttime + (double)(e->nsamp - 1) / e->samprate;
         if (endt < t0 || e->starttime > t1) continue;
         if (fseek(w->trace, e->offset, SEEK_SET) != 0) break;
         if (fread(buf, sizeof(int32_t), (size_t)e->nsamp, w->trace) != (size_t)e->nsamp) break;
-        if (out->n == 0) out->t0 = e->starttime;
-        for (j = 0; j < e->nsamp; j++) out->x[out->n++] = (double)buf[j];
+        off = lround((e->starttime - req_start) * rate);
+        for (j = 0; j < e->nsamp; j++) {
+            long k = off + j;
+            if (k < 0 || k >= cap) continue;
+            out->x[k] = (double)buf[j];
+            if (!seen[k]) { seen[k] = 1; n_seen++; }
+            if (k + 1 > filled) filled = k + 1;
+        }
     }
     free(buf);
-    return (out->n > 0) ? 0 : -1;
+    free(seen);
+    if (filled <= 0) {
+        free(out->x);
+        memset(out, 0, sizeof(*out));
+        return -1;
+    }
+    out->t0 = req_start;
+    out->n = filled;
+    out->samprate = rate;
+    out->dt = 1.0 / rate;
+    out->coverage = (double)n_seen / (double)filled;
+    return 0;
 }
 
 /* ------------------------------ store ------------------------------ */
@@ -141,7 +179,7 @@ static int store_get(WaveSource *w, const char *sta, const char *net, const char
 {
     WStoreTrace st;
 
-    out->x = NULL; out->n = 0; out->t0 = 0; out->dt = 0; out->samprate = 0;
+    memset(out, 0, sizeof(*out));
     if (!w->store) return -1;
     memset(&st, 0, sizeof(st));
     if (wstore_get((WStore *)w->store, sta, net, chan, loc, t0, t1, &st) != 0) return -1;
@@ -153,6 +191,7 @@ static int store_get(WaveSource *w, const char *sta, const char *net, const char
     out->t0 = st.t0;
     out->samprate = st.samprate;
     out->dt = 1.0 / st.samprate;
+    out->coverage = 1.0;
     wstore_trace_free(&st);
     return 0;
 }
@@ -190,10 +229,11 @@ static int sds_get(WaveSource *w, const char *sta, const char *net, const char *
     MSRecord *msr = NULL;
     char path[MAG_STR * 4];
     double rate = 0.0, day;
-    long cap = 0, filled = 0, i;
+    long cap = 0, filled = 0, n_seen = 0, i;
     double *samples = NULL;
+    uint8_t *seen = NULL;
 
-    out->x = NULL; out->n = 0; out->t0 = 0; out->dt = 0; out->samprate = 0;
+    memset(out, 0, sizeof(*out));
     if (!w->sds_enabled || !w->sds_root[0] || t1 <= t0)
         return -1;
 
@@ -215,7 +255,8 @@ static int sds_get(WaveSource *w, const char *sta, const char *net, const char *
             if (!msr || !msr->datasamples || msr->samplecnt <= 0)
                 continue;
 
-            rstart = MS_HPTIME2EPOCH(msr_starttime(msr));
+            /* Epoch con fracción de segundo (MS_HPTIME2EPOCH trunca a entero). */
+            rstart = (double)msr_starttime(msr) / (double)HPTMODULUS;
             if (rstart > t1)
                 break;              /* registros en orden: fin de la ventana */
             rsrate = msr->samprate;
@@ -229,11 +270,17 @@ static int sds_get(WaveSource *w, const char *sta, const char *net, const char *
 
             if (rate <= 0.0) {
                 rate = rsrate;
-                cap = (long)((t1 - t0) * rate) + 2;
+                cap = (long)llround((t1 - t0) * rate) + 2;
                 if (cap <= 0)
                     cap = 1;
+                if (cap > MAG_MAX_TRACE) {
+                    sds_close(&msfp, &msr);
+                    return -1;
+                }
                 samples = calloc((size_t)cap, sizeof(double));
-                if (!samples) {
+                seen = calloc((size_t)cap, sizeof(uint8_t));
+                if (!samples || !seen) {
+                    free(samples); free(seen);
                     sds_close(&msfp, &msr);
                     return -1;
                 }
@@ -253,14 +300,16 @@ static int sds_get(WaveSource *w, const char *sta, const char *net, const char *
                         samples[k] = ((double *)msr->datasamples)[i];
                     else
                         samples[k] = (double)((int32_t *)msr->datasamples)[i];
+                    if (!seen[k]) { seen[k] = 1; n_seen++; }
+                    if (k + 1 > filled)
+                        filled = k + 1;
                 }
-                if (off + rn > filled)
-                    filled = off + rn;
             }
         }
         sds_close(&msfp, &msr);
     }
 
+    free(seen);
     if (!samples || rate <= 0.0 || filled <= 0) {
         free(samples);
         return -1;
@@ -270,6 +319,7 @@ static int sds_get(WaveSource *w, const char *sta, const char *net, const char *
     out->t0 = t0;
     out->samprate = rate;
     out->dt = 1.0 / rate;
+    out->coverage = (double)n_seen / (double)filled;
     return 0;
 }
 
