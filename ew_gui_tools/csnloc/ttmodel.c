@@ -77,8 +77,9 @@ static int fill_depth_row(TTModel *m, int idep, FILE *err, FILE *tbl)
     int    iprint[3] = {0, 0, 1};
     int    n, k, j, n_rows = 0;
 
-    strcpy(phlst[0], "basic");
-    brnset(1, phlst, iprint, err);
+    strcpy(phlst[0], "P");
+    strcpy(phlst[1], "S");
+    brnset(2, phlst, iprint, err);
 
     /* La correccion de profundidad de taulib lee integrales del .tbl. */
     depset(dep, usrc, err, tbl);
@@ -92,12 +93,16 @@ static int fill_depth_row(TTModel *m, int idep, FILE *err, FILE *tbl)
         for (j = 0; j < n; j++) {
             if (tt[j] <= 0.0) continue;
             /* Familia P: primera llegada de la rama directa (P, Pn, Pg,
-             * Pdiff, PKP...); S: S, Sn, Sg, SKS... Solo fases DOWNGOING
-             * (inicial mayuscula). Las upgoing (prefijo minuscula, p. ej.
-             * sPn) llegan junto a la familia P y contaminaban la tabla S. */
+             * Pdiff, PKP...); S: S, Sn, Sg, Sdiff, SKS... Solo fases con
+             * inicial mayuscula (incluye upgoing directas de taulib; excluye
+             * reflexiones de superficie pP/sP/sPn/pS/sS y conversiones ScP/SKP). */
             if (ph_out[j][0] == 'P') {
                 if (best_p < 0.0 || tt[j] < best_p) best_p = tt[j];
-            } else if (ph_out[j][0] == 'S') {
+            } else if (ph_out[j][0] == 'S' &&
+                       strncmp(ph_out[j], "ScP", 3) != 0 &&
+                       strncmp(ph_out[j], "SKP", 3) != 0 &&
+                       strncmp(ph_out[j], "SKKP", 4) != 0 &&
+                       strncmp(ph_out[j], "SP", 2) != 0) {
                 if (best_s < 0.0 || tt[j] < best_s) best_s = tt[j];
             }
         }
@@ -130,15 +135,18 @@ int TTModel_Init(TTModel *m, const char *tau_dir, const char *model,
     if (dmax <= dmin) dmax = 180.0;
     m->dk_step = dstep;
     m->k_max   = dmax;
-    m->nk      = (int)floor(dmax / dstep) + 2;   /* +1 margen de interpolacion */
+    m->nk      = (int)floor(dmax / dstep) + 1;
+    if (m->nk < 2) m->nk = 2;
     m->nd      = N_DEPTHS;
 
     m->depth = (double *)malloc(sizeof(double) * m->nd);
     if (!m->depth) return -1;
     for (i = 0; i < m->nd; i++) m->depth[i] = g_depths[i];
     for (i = 0; i < CSLOC_NPHASE; i++) {
-        m->tt[i] = (double *)calloc((size_t)(m->nd * m->nk), sizeof(double));
+        int c, ncells = m->nd * m->nk;
+        m->tt[i] = (double *)malloc((size_t)ncells * sizeof(double));
         if (!m->tt[i]) { TTModel_Free(m); return -1; }
+        for (c = 0; c < ncells; c++) m->tt[i][c] = -1.0;
     }
 
     /* taulib abre <model>.hed/.tbl desde el cwd y usa nombres cortos
@@ -173,7 +181,7 @@ int TTModel_Init(TTModel *m, const char *tau_dir, const char *model,
     }
 
     if (tbl) fclose(tbl);
-    fclose(err);
+    if (err && err != stderr) fclose(err);
     return ret;
 }
 
@@ -198,12 +206,13 @@ int TTModel_Predict(TTModel *m, double delta_deg, double depth_km,
     int    d0, d1, k0, k1;
     double v00, v01, v10, v11, t0, t1, d0v, d1v;
 
-    if (!m || !m->tt[phase] || m->nd < 2 || m->nk < 2) return -1;
-    if (phase < 0 || phase >= CSLOC_NPHASE) return -1;
+    if (!m || phase < 0 || phase >= CSLOC_NPHASE || !m->tt[phase] ||
+        m->nd < 2 || m->nk < 2 || !t_sec)
+        return -1;
 
     if (delta_deg < 0.0) delta_deg = -delta_deg;
     ki = delta_deg / m->dk_step;
-    if (ki > (double)(m->nk - 2)) ki = (double)(m->nk - 2);
+    if (ki > (double)(m->nk - 1)) ki = (double)(m->nk - 1);
 
     if (depth_km < m->depth[0]) depth_km = m->depth[0];
     if (depth_km > m->depth[m->nd - 1]) depth_km = m->depth[m->nd - 1];
@@ -219,11 +228,13 @@ int TTModel_Predict(TTModel *m, double delta_deg, double depth_km,
     fd = (depth_km - m->depth[d0]) / (m->depth[d1] - m->depth[d0]);
     fk = ki - (double)k0;
     if (fk < 0.0) fk = 0.0;
+    if (fk > 1.0) fk = 1.0;
 
     v00 = m->tt[phase][d0 * m->nk + k0];
     v01 = m->tt[phase][d0 * m->nk + k1];
     v10 = m->tt[phase][d1 * m->nk + k0];
     v11 = m->tt[phase][d1 * m->nk + k1];
+    if (v00 < 0.0 || v01 < 0.0 || v10 < 0.0 || v11 < 0.0) return -1;
 
     t0  = v00 + (v01 - v00) * fk;          /* interpolacion en distancia   */
     t1  = v10 + (v11 - v10) * fk;
@@ -231,20 +242,24 @@ int TTModel_Predict(TTModel *m, double delta_deg, double depth_km,
     d1v = t1;
     *t_sec = d0v + (d1v - d0v) * fd;
 
-    /* Derivada dT/dDelta por diferencias finitas (para residuales/refinado). */
+    /* Derivada dT/dDelta por diferencias finitas sobre nodos enteros. */
     if (dtdd) {
         double dk = m->dk_step;
-        double ka = ki - 1.0, kb = ki + 1.0;
-        double ta, tb, va0, vb0, va1, vb1;
-        if (ka < 0.0) ka = 0.0;
-        if (kb > (double)(m->nk - 1)) kb = (double)(m->nk - 1);
-        va0 = m->tt[phase][d0 * m->nk + (int)floor(ka)];
-        vb0 = m->tt[phase][d0 * m->nk + (int)floor(kb)];
-        va1 = m->tt[phase][d1 * m->nk + (int)floor(ka)];
-        vb1 = m->tt[phase][d1 * m->nk + (int)floor(kb)];
-        ta = (va0 + (va1 - va0) * fd);
-        tb = (vb0 + (vb1 - vb0) * fd);
-        *dtdd = (tb - ta) / ((kb - ka) * dk);
+        int ka = (k0 > 0) ? (k0 - 1) : 0;
+        int kb = (k1 < m->nk - 1) ? (k1 + 1) : (m->nk - 1);
+        double va0 = m->tt[phase][d0 * m->nk + ka];
+        double vb0 = m->tt[phase][d0 * m->nk + kb];
+        double va1 = m->tt[phase][d1 * m->nk + ka];
+        double vb1 = m->tt[phase][d1 * m->nk + kb];
+        if (va0 >= 0.0 && vb0 >= 0.0 && va1 >= 0.0 && vb1 >= 0.0 && kb > ka) {
+            double ta = va0 + (va1 - va0) * fd;
+            double tb = vb0 + (vb1 - vb0) * fd;
+            *dtdd = (tb - ta) / ((double)(kb - ka) * dk);
+        } else {
+            *dtdd = ((t1 - t0) != 0.0 || v01 != v00)
+                    ? (((v01 - v00) + ((v11 - v10) - (v01 - v00)) * fd) / dk)
+                    : 0.0;
+        }
     }
     return 0;
 }

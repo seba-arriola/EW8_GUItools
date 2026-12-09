@@ -96,7 +96,12 @@ int main(void)
     /* Mismo candidato de partida: epicentro verdadero, z en un NODO (0). */
     memset(&h_small, 0, sizeof(h_small));
     h_small.lat = tr_lat_g; h_small.lon = tr_lon;
-    h_small.depth_km = 0.0; h_small.t0 = t0; h_small.nphases = npick;
+    h_small.depth_km = 0.0; h_small.t0 = t0;
+    h_small.nphases = (npick < CSLOC_MAX_PHASES) ? npick : CSLOC_MAX_PHASES;
+    {
+        int i;
+        for (i = 0; i < h_small.nphases; i++) h_small.phase_idx[i] = i;
+    }
     h_big = h_small;
 
     h_fixed = h_small;
@@ -125,6 +130,32 @@ int main(void)
           "profundidad fija: z no se mueve aunque la caja sea amplia");
     CHECK(fabs(h_fixed.lat - tr_lat_g) < 0.1 && fabs(h_fixed.lon - tr_lon) < 0.1,
           "profundidad fija: lat/lon se siguen refinando");
+
+    /* H-03: cuando el candidato apunta a picks desplazados en la ventana
+       (picks[10..10+k-1], con picks[0..9] llenos de ruido viejo t0-95 s),
+       RefineHypo debe usar exclusivamente h->phase_idx[] y alcanzar RMS~0. */
+    {
+        Pick noisy_win[CSLOC_MAX_PICKS];
+        HypoCandidate h_off;
+        int i, k = (npick < 8) ? npick : 8;
+        for (i = 0; i < 10; i++) {
+            noisy_win[i] = picks[i % npick];
+            noisy_win[i].t_epoch = t0 - 95.0 - i * 1.7;
+        }
+        for (i = 0; i < k; i++) noisy_win[10 + i] = picks[i];
+
+        memset(&h_off, 0, sizeof(h_off));
+        h_off.lat = tr_lat_g + 0.04;
+        h_off.lon = tr_lon - 0.04;
+        h_off.depth_km = 55.0;
+        h_off.t0 = t0 + 1.2;
+        h_off.nphases = k;
+        for (i = 0; i < k; i++) h_off.phase_idx[i] = 10 + i;
+
+        RefineHypo(&h_off, &st, noisy_win, &tt, &cfg_big);
+        CHECK(fabs(h_off.t0 - t0) < 0.25 && h_off.rms_sec < 0.2,
+              "H-03: RefineHypo usa phase_idx[] e ignora ruido al inicio de window");
+    }
 
     TTModel_Free(&tt);
 

@@ -36,9 +36,13 @@ int live_assoc_pick(const LiveSeed *s, const Pick *p, TTModel *tt,
     if (p->manual) return 0;
     if (p->phase != CSLOC_PHASE_P && p->phase != CSLOC_PHASE_S) return 0;
 
-    /* Una picada no puede ser anterior al origen mas alla de la tolerancia.
-       lookback_sec acota solo el futuro (P/S de estaciones lejanas). */
-    if (p->t_epoch < s->t0 - cfg->res_p_sec) return 0;
+    /* Una picada no puede ser anterior al origen mas alla de la tolerancia de
+       su propia fase. lookback_sec acota solo el futuro. */
+    {
+        double tol_pre = (p->phase == CSLOC_PHASE_S) ? cfg->res_s_sec
+                                                     : cfg->res_p_sec;
+        if (tol_pre > 0.0 && p->t_epoch < s->t0 - tol_pre) return 0;
+    }
     if (cfg->lookback_sec > 0.0 && (p->t_epoch - s->t0) > cfg->lookback_sec)
         return 0;
 
@@ -76,11 +80,37 @@ static uint64_t fnv1a(uint64_t h, const void *buf, size_t n)
     return h;
 }
 
-/* Agrega una fase al ARC deduplicando por (estacion, fase): la ultima gana.
-   Devuelve -1 si no cabe. */
-static int arc_add_pick(CsnhypodbpSolution *sol, int *n,
+/* Calcula |residual| de una picada (sta, phase_char, t_epoch) respecto del seed.
+   Si la estacion no esta en metadata o falla TT, devuelve un valor grande. */
+static double seed_pick_abs_resid(const LiveSeed *s, TTModel *tt,
+                                  const StationList *st, const char *sta,
+                                  char phase_char, double t_epoch)
+{
+    int sidx, ph;
+    double slat, delta, tpred = 0.0;
+
+    if (!s || !tt || !st || !sta) return 1e9;
+    sidx = Stations_Find(st, sta);
+    if (sidx < 0) return 1e9;
+    ph = (phase_char == 'S' || phase_char == 's') ? CSLOC_PHASE_S : CSLOC_PHASE_P;
+    slat = geo_to_geoc(s->lat);
+    delta = TT_GreatCircleDeg(slat, s->lon,
+                              st->lat_geoc_sta[sidx], st->st[sidx].lon);
+    if (TTModel_Predict(tt, delta, s->depth, ph, &tpred, NULL) != 0)
+        return 1e9;
+    return fabs(t_epoch - (s->t0 + tpred));
+}
+
+/* Agrega una fase al ARC deduplicando por (estacion, fase):
+   - Una fase manual del seed (`locked_manual`) no es pisada nunca por una
+     automatica.
+   - Entre fases automaticas de la misma (estacion, fase), gana la de menor
+     |residual| (o re-pick del mismo canal). */
+static int arc_add_pick(CsnhypodbpSolution *sol, double *best_abs_res,
+                        unsigned char *locked_manual, int *n,
                         const char *sta, const char *net, const char *chan,
-                        const char *loc, char phase, double t_epoch)
+                        const char *loc, char phase, double t_epoch,
+                        int is_manual, double abs_resid)
 {
     int k, found = -1;
 
@@ -96,7 +126,17 @@ static int arc_add_pick(CsnhypodbpSolution *sol, int *n,
             break;
         }
     }
-    if (found < 0) {
+    if (found >= 0) {
+        if (locked_manual[found] && !is_manual) return 0;
+        if (!is_manual &&
+            strcmp(sol->picks[found].chan, chan) != 0 &&
+            abs_resid >= best_abs_res[found])
+            return 0;
+        if (!is_manual &&
+            strcmp(sol->picks[found].chan, chan) == 0 &&
+            abs_resid > best_abs_res[found] + 1e-6)
+            return 0;
+    } else {
         if (*n >= CSNHYPODBP_MAX_PICKS) return -1;
         found = (*n)++;
     }
@@ -107,8 +147,10 @@ static int arc_add_pick(CsnhypodbpSolution *sol, int *n,
     snprintf(sol->picks[found].loc, sizeof(sol->picks[found].loc), "%s", loc);
     sol->picks[found].phase = phase;
     sol->picks[found].t_pick = t_epoch;
-    sol->picks[found].manual = 0;
+    sol->picks[found].manual = is_manual ? 1 : 0;
     sol->picks[found].residual = NAN;   /* el residual lo produce el motor */
+    best_abs_res[found] = abs_resid;
+    locked_manual[found] = is_manual ? 1 : 0;
     return 0;
 }
 
@@ -120,12 +162,16 @@ static int build_arc_impl(const LiveSeed *s,
                           LivePickSet *set_out, int *nph_out)
 {
     CsnhypodbpSolution sol;
+    double best_abs_res[CSNHYPODBP_MAX_PICKS];
+    unsigned char locked_manual[CSNHYPODBP_MAX_PICKS];
     uint64_t h = 1469598103934665603ULL;
     int i, n = 0;
 
     if (!s || !tt || !st || !cfg || !arc || arcn < 512) return -1;
 
     memset(&sol, 0, sizeof(sol));
+    memset(best_abs_res, 0, sizeof(best_abs_res));
+    memset(locked_manual, 0, sizeof(locked_manual));
     sol.qid     = s->qid;
     sol.otime   = s->t0;
     sol.lat     = s->lat;
@@ -140,13 +186,16 @@ static int build_arc_impl(const LiveSeed *s,
        son el nucleo coherente del ARC. NO se filtran por LiveStations: una
        estacion fuera de la lista de metadata no rompe al motor (la salta con
        "SKIP PHASE CARD"), pero descartarla aqui puede dejar el ARC por debajo
-       del minimo para localizar. Medido: un seed de 6 fases quedaba en 3. */
+       del minimo para localizar. Las picadas manuales del seed quedan protegidas. */
     for (i = 0; i < nseed; i++) {
         const CsnhypodbpPick *sp = &seed_picks[i];
+        double ares;
 
         if (sp->phase != 'P' && sp->phase != 'S') continue;
-        (void)arc_add_pick(&sol, &n, sp->sta, sp->net, sp->chan, sp->loc,
-                           sp->phase, sp->t_pick);
+        ares = seed_pick_abs_resid(s, tt, st, sp->sta, sp->phase, sp->t_pick);
+        (void)arc_add_pick(&sol, best_abs_res, locked_manual, &n,
+                           sp->sta, sp->net, sp->chan, sp->loc,
+                           sp->phase, sp->t_pick, sp->manual ? 1 : 0, ares);
     }
 
     /* 2) Picadas del buffer asociadas por tiempo de viaje al seed. */
@@ -157,8 +206,9 @@ static int build_arc_impl(const LiveSeed *s,
 
         if (live_assoc_pick(s, p, tt, st, cfg, &resid) != 1) continue;
         phase = p->phase_name[0] ? p->phase_name[0] : 'P';
-        (void)arc_add_pick(&sol, &n, p->sta, p->net, p->chan, p->loc,
-                           phase, p->t_epoch);
+        (void)arc_add_pick(&sol, best_abs_res, locked_manual, &n,
+                           p->sta, p->net, p->chan, p->loc,
+                           phase, p->t_epoch, 0, fabs(resid));
     }
 
     if (n <= 0) return -1;

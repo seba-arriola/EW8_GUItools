@@ -126,6 +126,46 @@ int main(void)
         CHECK(matched[0] && matched[1], "CA3: ambos eventos correctamente asociados");
     }
 
+    /* H-02: dos eventos separados por 45 s en la misma ventana + una picada de
+       ruido 60 s antes del primero (span total > 105 s): el histograma de t0
+       debe cubrir todo el rango y detectar ambos sismos. */
+    {
+        int np2 = 0;
+        memset(&picks[np2], 0, sizeof(Pick));
+        snprintf(picks[np2].sta, sizeof(picks[np2].sta), "%s", st.st[0].sta);
+        strcpy(picks[np2].net, "C"); strcpy(picks[np2].chan, "BHZ");
+        strcpy(picks[np2].loc, "--");
+        picks[np2].phase = CSLOC_PHASE_P; strcpy(picks[np2].phase_name, "P");
+        picks[np2].t_epoch = t0 - 60.0;
+        picks[np2].weight = 1;
+        np2++;
+
+        for (e = 0; e < 2; e++) {
+            double ev_t0 = t0 + (e == 1 ? 45.0 : 0.0);
+            for (i = 0; i < st.n; i++) {
+                double delta = TT_GreatCircleDeg(geoc(ev_lat[e]), ev_lon[e],
+                                                 st.lat_geoc_sta[i], st.st[i].lon);
+                double tp;
+                if (TTModel_Predict(&tt, delta, ev_dep[e], CSLOC_PHASE_P,
+                                    &tp, NULL) != 0)
+                    continue;
+                memset(&picks[np2], 0, sizeof(Pick));
+                snprintf(picks[np2].sta, sizeof(picks[np2].sta), "%s", st.st[i].sta);
+                strcpy(picks[np2].net, "C"); strcpy(picks[np2].chan, "BHZ");
+                strcpy(picks[np2].loc, "--");
+                picks[np2].phase = CSLOC_PHASE_P;
+                strcpy(picks[np2].phase_name, "P");
+                picks[np2].t_epoch = ev_t0 + tp;
+                picks[np2].weight = 1;
+                np2++;
+            }
+        }
+        nev = BackProject(&grid, &st, picks, np2, &tt, &cfg,
+                          cand, CSLOC_MAX_EVENTS, 4);
+        CHECK(nev == 2,
+              "H-02: detecta 2 eventos separados 45 s pese a ruido 60 s previo");
+    }
+
     TTModel_Free(&tt);
     Grid_Free(&grid);
 

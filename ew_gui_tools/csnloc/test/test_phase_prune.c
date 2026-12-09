@@ -62,6 +62,13 @@ int main(void)
     CHECK(EventRegistry_AddPhase(&e, &p, &cfg) == 1,
           "re-pick con tiempo distinto si se incorpora");
 
+    /* H-06: un residual negativo grosero (picada adelantada -8.5 s) tambien
+       debe podarse con fabs(r) > tol. */
+    e.residual[e.nphases_stored - 1] = -8.5;
+    removed = EventRegistry_PrunePhases(&e, &cfg);
+    CHECK(removed == 1 && e.nphases_stored == 2,
+          "H-06: poda fase adelantada con residual negativo (-8.5 s)");
+
     if (fails) { printf("\n%d FALLOS\n", fails); return 1; }
     printf("\nOK test_phase_prune\n");
     return 0;

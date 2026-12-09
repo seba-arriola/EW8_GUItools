@@ -47,6 +47,17 @@ int GridSet_Load(GridSet *gs, const CSLocParams *cfg, const StationList *st)
         gs->n++;
     }
 
+    /* Orden estable por nivel ascendente (GLOBAL -> REGIONAL -> LOCAL). */
+    for (i = 1; i < gs->n; i++) {
+        Grid key = gs->g[i];
+        int  j = i - 1;
+        while (j >= 0 && gs->g[j].level > key.level) {
+            gs->g[j + 1] = gs->g[j];
+            j--;
+        }
+        gs->g[j + 1] = key;
+    }
+
     return (gs->n > 0) ? 0 : -1;
 }
 

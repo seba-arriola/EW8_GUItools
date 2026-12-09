@@ -144,6 +144,8 @@ int Grid_BuildAxes(Grid *g)
         for (i = 0; i < g->nz; i++) g->depth[i] = g->depth_min + i * g->depth_step;
         if (g->depth[g->nz - 1] > g->depth_max) g->depth[g->nz - 1] = g->depth_max;
     }
+    g->depth_min = g->depth[0];
+    g->depth_max = g->depth[g->nz - 1];
 
     return 0;
 }
@@ -293,22 +295,26 @@ int Grid_PrecomputeStations(Grid *g, const StationList *st)
             for (s = 0; s < st->n; s++) { td[s] = 0.0; ti[s] = s; }
             nsel = st->n;
         } else {
-            /* Seleccion por distancia APROXIMADA (equirectangular, sin trig);
-               la distancia exacta se calcula en runtime al apilar. */
-            double clat_node = cos(g->lat[iy] * RAD);
-            double rdeg = (g->sta_max_dist_km > 0.0)
-                          ? g->sta_max_dist_km / KM_PER_DEG : 0.0;
+            /* Seleccion por distancia APROXIMADA (equirectangular, sin trig),
+               usando latitud geocentrica en ambos extremos y escalando el
+               prefiltro longitudinal por 1/cos(lat). */
+            double clat_node = fabs(cos(g->lat[iy] * RAD));
+            double clat_safe = (clat_node > 0.1) ? clat_node : 0.1;
+            double rdeg_lat  = (g->sta_max_dist_km > 0.0)
+                               ? (g->sta_max_dist_km / KM_PER_DEG) : 0.0;
+            double rdeg_lon  = (rdeg_lat > 0.0) ? (rdeg_lat / clat_safe) : 0.0;
             for (s = 0; s < st->n; s++) {
-                double dlat = (st->st[s].lat - g->lat[iy]) * KM_PER_DEG;
+                double dlat_deg = st->lat_geoc_sta[s] - g->lat[iy];
+                double dlat = dlat_deg * KM_PER_DEG;
                 double dlon = st->st[s].lon - g->lon[ix];
                 double dlon_km, d;
 
                 while (dlon > 180.0) dlon -= 360.0;
                 while (dlon < -180.0) dlon += 360.0;
 
-                if (rdeg > 0.0 &&
-                    (fabs(st->st[s].lat - g->lat[iy]) > rdeg ||
-                     fabs(dlon) > rdeg))
+                if (rdeg_lat > 0.0 &&
+                    (fabs(dlat_deg) > rdeg_lat ||
+                     fabs(dlon) > rdeg_lon))
                     continue;
 
                 dlon_km = dlon * KM_PER_DEG * clat_node;

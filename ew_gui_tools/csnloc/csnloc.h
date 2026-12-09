@@ -455,6 +455,11 @@ int  EventRegistry_Upsert(EventRegistry *r, const HypoCandidate *c,
                           unsigned long id_base, double now_epoch,
                           unsigned long *id_out,
                           unsigned int *ver_out, int *manual_out);
+/* Materializa la solucion vigente (hipocentro + fases acumuladas/podadas)
+   del evento `id` en un HypoCandidate autocontenido para formatear/emitir. */
+int  EventRegistry_GetById(const EventRegistry *r, unsigned long id,
+                           HypoCandidate *cand_out, Pick *picks_out,
+                           int max_picks);
 
 /* state.c */
 int  State_Save(const char *path, const EventRegistry *r);

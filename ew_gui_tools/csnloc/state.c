@@ -112,6 +112,10 @@ int State_Load(const char *path, EventRegistry *r)
                 if (sscanf(line + 2, "%7s %3s %7s %3s %d %lf %d %lf %d",
                            p->sta, p->net, p->chan, p->loc, &p->phase,
                            &p->t_epoch, &p->weight, &resid, &manual) >= 8) {
+                    if (p->phase != CSLOC_PHASE_P && p->phase != CSLOC_PHASE_S)
+                        continue;
+                    snprintf(p->phase_name, sizeof(p->phase_name), "%s",
+                             (p->phase == CSLOC_PHASE_S) ? "S" : "P");
                     p->manual = manual ? 1 : 0;
                     if (p->manual) e->has_manual = 1;
                     e->residual[e->nphases_stored] = resid;
@@ -131,6 +135,10 @@ int State_Load(const char *path, EventRegistry *r)
                 if (sscanf(line + 2, "%7s %3s %7s %3s %d %lf %d %d",
                            p->sta, p->net, p->chan, p->loc, &p->phase,
                            &p->t_epoch, &p->weight, &manual) >= 7) {
+                    if (p->phase != CSLOC_PHASE_P && p->phase != CSLOC_PHASE_S)
+                        continue;
+                    snprintf(p->phase_name, sizeof(p->phase_name), "%s",
+                             (p->phase == CSLOC_PHASE_S) ? "S" : "P");
                     p->manual = manual ? 1 : 0;
                     if (p->manual) e->has_manual = 1;
                     e->npruned++;

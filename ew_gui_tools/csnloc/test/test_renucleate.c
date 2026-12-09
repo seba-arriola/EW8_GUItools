@@ -56,7 +56,15 @@ static int build_grid(Grid *g, const StationList *st, double node_km,
     g->lat_min -= margin; g->lat_max += margin;
     g->lon_min -= margin; g->lon_max += margin;
     g->node_km = node_km;
-    g->depth_min = 0.0; g->depth_max = dmax; g->depth_step = dstep;
+    /* H-09: usar DepthLayers (como en produccion) sin inicializar depth_min/max
+       a mano, verificando que Grid_BuildAxes + renucleate cubren z=30 km. */
+    {
+        int k = 0;
+        double d;
+        for (d = 0.0; d <= dmax && k < CSLOC_MAX_GRID_DEPTHS; d += dstep)
+            g->depth_layers[k++] = d;
+        g->n_depth_layers = k;
+    }
     g->sta_max_dist_km = 0.0; g->num_stations_per_node = 0;
     g->level = GRID_LEVEL_LOCAL;
     return Grid_BuildAxes(g);
@@ -145,6 +153,13 @@ int main(void)
     CHECK(r == 1 && v2 == 2, "re-nucleo emite version 2");
     CHECK(id2 == id1, "mismo id tras re-nucleo");
     CHECK(reg.ev[0].nphases_stored == 6, "6 fases acumuladas");
+    {
+        HypoCandidate exp_c;
+        Pick exp_p[CSLOC_MAX_PHASES];
+        CHECK(EventRegistry_GetById(&reg, id2, &exp_c, exp_p, CSLOC_MAX_PHASES) == 0 &&
+              exp_c.nphases == 6 && fabs(exp_c.lat - reg.ev[0].lat) < 1e-9,
+              "H-05: EventRegistry_GetById exporta solucion y 6 fases acumuladas");
+    }
 
     /* El hipocentro re-nucleado debe estar cerca del verdadero. */
     {

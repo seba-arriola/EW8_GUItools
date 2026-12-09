@@ -52,6 +52,16 @@ static void log_warn(const char *fmt, ...)
 /* Helpers                                                                    */
 /* ------------------------------------------------------------------------- */
 
+#ifndef RAD
+#define RAD 0.017453292519943
+#endif
+
+static double geoc_to_geo_deg(double lat_geoc)
+{
+    double g = lat_geoc * RAD;
+    return atan(tan(g) / 0.993277) / RAD;
+}
+
 /* Mismo SCNL (red/canal/loc incluidos). */
 static int same_scnl(const Pick *a, const Pick *b)
 {
@@ -352,7 +362,7 @@ int EventRegistry_PrunePhases(EventRecord *e, const CSLocParams *cfg)
         /* La primera estacion solo se poda con residual grosero (2x). */
         if (first) tol *= 2.0;
 
-        if (r > tol) {
+        if (fabs(r) > tol) {
             /* Guardar en la lista de podadas para no re-incorporar. */
             if (e->npruned < CSLOC_MAX_PHASES)
                 e->pruned[e->npruned++] = e->phases[i];
@@ -407,13 +417,15 @@ static int renucleate(EventRecord *e, const StationList *st, TTModel *tt,
     if (!grids || grids->n <= 0) return 0;
 
     /* Elegir la grilla mas fina (mayor nivel) que cubra el evento en lat/lon
-       Y en profundidad. Si el evento es profundo y la grilla no lo cubre, no
-       re-nuclear (RefineHypo sigue siendo valido). */
+       (geografica) Y en profundidad (usando el eje construido g->depth[]). */
     for (i = 0; i < grids->n; i++) {
         const Grid *g = &grids->g[i];
-        if (!Grid_ContainsLL(g, e->lat, e->lon, 2.0)) continue;
-        if (e->depth_km < g->depth_min - 5.0 ||
-            e->depth_km > g->depth_max + 5.0) continue;
+        double lat_geo = geoc_to_geo_deg(e->lat);
+        double dmin = (g->nz > 0 && g->depth) ? g->depth[0] : g->depth_min;
+        double dmax = (g->nz > 0 && g->depth) ? g->depth[g->nz - 1] : g->depth_max;
+        if (!Grid_ContainsLL(g, lat_geo, e->lon, 2.0)) continue;
+        if (e->depth_km < dmin - 5.0 ||
+            e->depth_km > dmax + 5.0) continue;
         if (!best || g->level > best->level) best = g;
     }
     if (!best) return 0;
@@ -429,22 +441,35 @@ static int renucleate(EventRecord *e, const StationList *st, TTModel *tt,
     }
     if (best_i < 0) return 0;
 
-    /* Refinar el candidato re-nucleado. */
-    if (RefineHypo(&cand[best_i], st, e->phases, tt, cfg) != 0) return 0;
+    /* Refinar sobre TODAS las fases acumuladas del evento partiendo de la
+       semilla re-nucleada, manteniendo residual[] alineado con e->phases[]. */
+    {
+        HypoCandidate h_all;
+        memset(&h_all, 0, sizeof(h_all));
+        h_all.lat = cand[best_i].lat;
+        h_all.lon = cand[best_i].lon;
+        h_all.depth_km = cand[best_i].depth_km;
+        h_all.t0 = cand[best_i].t0;
+        h_all.score = cand[best_i].score;
+        h_all.grid_level = best->level;
+        h_all.nphases = e->nphases_stored;
+        for (i = 0; i < e->nphases_stored; i++) h_all.phase_idx[i] = i;
 
-    /* Actualizar el hipocentro del evento con el re-nucleado. */
-    e->lat = cand[best_i].lat;
-    e->lon = cand[best_i].lon;
-    e->depth_km = cand[best_i].depth_km;
-    e->t0 = cand[best_i].t0;
-    e->nphases = cand[best_i].nphases;
-    e->rms_sec = cand[best_i].rms_sec;
-    e->gap_deg = cand[best_i].gap_deg;
-    e->dmin_km = cand[best_i].dmin_km;
-    e->score = cand[best_i].score;
-    e->grid_level = best->level;
-    for (i = 0; i < e->nphases_stored; i++)
-        e->residual[i] = cand[best_i].residual[i];
+        if (RefineHypo(&h_all, st, e->phases, tt, cfg) != 0) return 0;
+
+        e->lat = h_all.lat;
+        e->lon = h_all.lon;
+        e->depth_km = h_all.depth_km;
+        e->t0 = h_all.t0;
+        e->nphases = h_all.nphases;
+        e->rms_sec = h_all.rms_sec;
+        e->gap_deg = h_all.gap_deg;
+        e->dmin_km = h_all.dmin_km;
+        e->score = cand[best_i].score;
+        e->grid_level = best->level;
+        for (i = 0; i < e->nphases_stored; i++)
+            e->residual[i] = (i < h_all.nphases) ? h_all.residual[i] : 0.0;
+    }
     return 1;
 }
 
@@ -564,7 +589,33 @@ int EventRegistry_Upsert(EventRegistry *r, const HypoCandidate *c,
     /* Evento existente: incorporar fases nuevas / re-picks. */
     {
         EventRecord *e = &r->ev[idx];
+        EventRecord  prev_ev;
         int changed = 0, i, nnew = 0, npruned_before, got_manual = 0;
+
+        /* Asociador ya emitido: no se refina ni se poda incrementalmente; solo
+           se corrige con el MISMO id si el candidato completo trae claramente
+           mas fases (EmitImproveMinPicks) y es publicable. */
+        if (cfg->AssociateOnly && e->emitted) {
+            e->last_update_wall = now_epoch;
+            if (cfg->EmitImproveMinPicks < 1) return 0;
+            if (CSLoc_Emittable(c, cfg) &&
+                c->nphases >= e->nphases + cfg->EmitImproveMinPicks) {
+                log_warn("csnloc: [ev %lu] correccion v%u -> v%u "
+                         "(nph %d -> %d, gap %.0f -> %.0f)\n",
+                         e->id, e->version, e->version + 1,
+                         e->nphases, c->nphases, e->gap_deg, c->gap_deg);
+                e->version++;
+                seed_phases(e, c, window, nwin);
+                store_hypo(e, c);
+                if (id_out)  *id_out = e->id;
+                if (ver_out) *ver_out = e->version;
+                if (manual_out) *manual_out = e->has_manual;
+                return 1;
+            }
+            return 0;
+        }
+
+        prev_ev = *e;
 
         for (i = 0; i < c->nphases; i++) {
             int pi = c->phase_idx[i];
@@ -581,8 +632,6 @@ int EventRegistry_Upsert(EventRegistry *r, const HypoCandidate *c,
             }
         }
 
-        /* El evento sigue vivo mientras se detecte. El ancla (t0/lat/lon) NO
-           se toca: t0_detect quedo congelado en la creacion y no se usa. */
         e->last_update_wall = now_epoch;
 
         if (shared > 0)
@@ -592,35 +641,12 @@ int EventRegistry_Upsert(EventRegistry *r, const HypoCandidate *c,
                          TT_GreatCircleDeg(c->lat, c->lon,
                                            e->lat, e->lon) * 111.195);
 
-        /* Asociador: la solucion ya se emitio; no se refina ni se poda. Se
-           corrige con el MISMO id solo si el candidato trae claramente mas
-           fases (EmitImproveMinPicks) y es publicable: el caso de un ancla
-           preliminar pobre que madura en la ventana siguiente. El ancla pasa
-           al hipocentro corregido para no volver a duplicar. */
-        if (cfg->AssociateOnly && e->emitted) {
-            if (cfg->EmitImproveMinPicks < 1) return 0;
-            if (CSLoc_Emittable(c, cfg) &&
-                c->nphases >= e->nphases + cfg->EmitImproveMinPicks) {
-                log_warn("csnloc: [ev %lu] correccion v%u -> v%u "
-                         "(nph %d -> %d, gap %.0f -> %.0f)\n",
-                         e->id, e->version, e->version + 1,
-                         e->nphases, c->nphases, e->gap_deg, c->gap_deg);
-                e->version++;
-                store_hypo(e, c);
-                if (id_out)  *id_out = e->id;
-                if (ver_out) *ver_out = e->version;
-                if (manual_out) *manual_out = e->has_manual;
-                return 1;
-            }
-            return 0;
-        }
-
         if (!changed) return 0;   /* sin picks nuevos: no hacer nada */
 
-        /* Re-localizar con el conjunto acumulado. */
+        /* Re-localizar con el conjunto acumulado, podar outliers y re-refinar. */
         {
             HypoCandidate h;
-            int rc;
+            int rc, nrem;
 
             memset(&h, 0, sizeof(h));
             h.lat = e->lat; h.lon = e->lon; h.depth_km = e->depth_km;
@@ -631,27 +657,88 @@ int EventRegistry_Upsert(EventRegistry *r, const HypoCandidate *c,
             h.nphases = e->nphases_stored;
 
             rc = RefineHypo(&h, st, e->phases, tt, cfg);
-            if (rc != 0) return 0;
+            if (rc != 0) {
+                *e = prev_ev;
+                e->last_update_wall = now_epoch;
+                return 0;
+            }
 
-            /* Residuales contra la solucion nueva. */
             for (i = 0; i < e->nphases_stored; i++)
-                e->residual[i] = h.residual[i];
+                e->residual[i] = (i < h.nphases) ? h.residual[i] : 0.0;
 
-            /* Politica de aceptacion: si la solucion nueva no mejora (ni
-               empeora dentro del umbral), no se emite version nueva. Una
-               picada manual FUERZA la emision para propagar la marca. */
-            if (!got_manual && !EventRegistry_Accept(e, &h, cfg)) {
+            npruned_before = e->npruned;
+            nrem = EventRegistry_PrunePhases(e, cfg);
+            if (nrem > 0) {
+                if ((cfg->MinPhasesPerEvent > 0 &&
+                     e->nphases_stored < cfg->MinPhasesPerEvent) ||
+                    e->nphases_stored <= 0) {
+                    Pick saved_pruned[CSLOC_MAX_PHASES];
+                    int  saved_npruned = e->npruned;
+                    memcpy(saved_pruned, e->pruned, sizeof(saved_pruned));
+                    *e = prev_ev;
+                    memcpy(e->pruned, saved_pruned, sizeof(saved_pruned));
+                    e->npruned = saved_npruned;
+                    e->last_update_wall = now_epoch;
+                    return 0;
+                }
+                /* Recalcular hipocentro, RMS y gap sin las fases podadas. */
+                memset(&h, 0, sizeof(h));
+                h.lat = e->lat; h.lon = e->lon; h.depth_km = e->depth_km;
+                h.t0 = e->t0;
+                h.grid_level = e->grid_level;
+                for (i = 0; i < e->nphases_stored; i++)
+                    h.phase_idx[i] = i;
+                h.nphases = e->nphases_stored;
+                if (RefineHypo(&h, st, e->phases, tt, cfg) != 0) {
+                    *e = prev_ev;
+                    e->last_update_wall = now_epoch;
+                    return 0;
+                }
+                for (i = 0; i < e->nphases_stored; i++)
+                    e->residual[i] = (i < h.nphases) ? h.residual[i] : 0.0;
+
+                /* Si solo entro un outlier que se podo de inmediato y el
+                   conjunto sobreviviente es identico al previo, no re-emitir. */
+                if (!got_manual && e->nphases_stored == prev_ev.nphases_stored) {
+                    int same_all = 1;
+                    for (i = 0; i < e->nphases_stored; i++) {
+                        if (!same_sta_phase(&e->phases[i], &prev_ev.phases[i]) ||
+                            fabs(e->phases[i].t_epoch - prev_ev.phases[i].t_epoch) >= 0.001 ||
+                            e->phases[i].manual != prev_ev.phases[i].manual) {
+                            same_all = 0;
+                            break;
+                        }
+                    }
+                    if (same_all) {
+                        Pick saved_pruned[CSLOC_MAX_PHASES];
+                        int  saved_npruned = e->npruned;
+                        memcpy(saved_pruned, e->pruned, sizeof(saved_pruned));
+                        *e = prev_ev;
+                        memcpy(e->pruned, saved_pruned, sizeof(saved_pruned));
+                        e->npruned = saved_npruned;
+                        e->last_update_wall = now_epoch;
+                        return 0;
+                    }
+                }
+            }
+
+            /* Politica de aceptacion contra la solucion previa vigente. */
+            if (!got_manual && prev_ev.emitted &&
+                !EventRegistry_Accept(&prev_ev, &h, cfg)) {
+                Pick saved_pruned[CSLOC_MAX_PHASES];
+                int  saved_npruned = e->npruned;
                 log_decision(cfg, "csnloc: [ev %lu] version RECHAZADA "
                                   "(nph=%d rms=%.2f gap=%.0f vs nph=%d "
                                   "rms=%.2f gap=%.0f)\n",
                              e->id, h.nphases, h.rms_sec, h.gap_deg,
-                             e->nphases, e->rms_sec, e->gap_deg);
+                             prev_ev.nphases, prev_ev.rms_sec, prev_ev.gap_deg);
+                memcpy(saved_pruned, e->pruned, sizeof(saved_pruned));
+                *e = prev_ev;
+                memcpy(e->pruned, saved_pruned, sizeof(saved_pruned));
+                e->npruned = saved_npruned;
+                e->last_update_wall = now_epoch;
                 return 0;
             }
-
-            /* Poda por calidad: solo si la solucion nueva es mejor. */
-            npruned_before = e->npruned;
-            EventRegistry_PrunePhases(e, cfg);
 
             /* Hipocentro vigente = refinado con las fases que sobrevivieron. */
             h.nphases = e->nphases_stored;
@@ -668,13 +755,20 @@ int EventRegistry_Upsert(EventRegistry *r, const HypoCandidate *c,
                 renucleate(e, st, tt, grids, cfg);
             }
 
-            /* Si aun no se habia publicado (retenido) y sigue sin ser
-               publicable, no se emite: se actualiza el registro y se espera. */
-            if (!e->emitted && !CSLoc_Emittable(&h, cfg)) {
-                log_decision(cfg, "csnloc: [ev %lu] sigue retenido (nph=%d "
-                                  "rms=%.2f gap=%.0f)\n",
-                             e->id, e->nphases, e->rms_sec, e->gap_deg);
-                return 0;
+            /* Evaluar publicabilidad sobre el estado FINAL de `e` (post-poda y
+               post-renucleate), no sobre `h` previo. */
+            {
+                HypoCandidate cur;
+                memset(&cur, 0, sizeof(cur));
+                cur.nphases = e->nphases;
+                cur.rms_sec = e->rms_sec;
+                cur.gap_deg = e->gap_deg;
+                if (!e->emitted && !CSLoc_Emittable(&cur, cfg)) {
+                    log_decision(cfg, "csnloc: [ev %lu] sigue retenido (nph=%d "
+                                      "rms=%.2f gap=%.0f)\n",
+                                 e->id, e->nphases, e->rms_sec, e->gap_deg);
+                    return 0;
+                }
             }
 
             e->version++;
@@ -689,4 +783,39 @@ int EventRegistry_Upsert(EventRegistry *r, const HypoCandidate *c,
             return 1;
         }
     }
+}
+
+int EventRegistry_GetById(const EventRegistry *r, unsigned long id,
+                          HypoCandidate *cand_out, Pick *picks_out,
+                          int max_picks)
+{
+    int i, k, n;
+
+    if (!r || !cand_out || !picks_out || max_picks <= 0) return -1;
+    for (i = 0; i < r->n; i++) {
+        const EventRecord *e = &r->ev[i];
+        if (e->id != id) continue;
+        memset(cand_out, 0, sizeof(*cand_out));
+        cand_out->id         = e->id;
+        cand_out->t0         = e->t0;
+        cand_out->lat        = e->lat;
+        cand_out->lon        = e->lon;
+        cand_out->depth_km   = e->depth_km;
+        cand_out->rms_sec    = e->rms_sec;
+        cand_out->gap_deg    = e->gap_deg;
+        cand_out->dmin_km    = e->dmin_km;
+        cand_out->score      = e->score;
+        cand_out->grid_level = e->grid_level;
+        n = e->nphases_stored;
+        if (n > CSLOC_MAX_PHASES) n = CSLOC_MAX_PHASES;
+        if (n > max_picks) n = max_picks;
+        for (k = 0; k < n; k++) {
+            picks_out[k] = e->phases[k];
+            cand_out->phase_idx[k] = k;
+            cand_out->residual[k]  = e->residual[k];
+        }
+        cand_out->nphases = n;
+        return 0;
+    }
+    return -1;
 }

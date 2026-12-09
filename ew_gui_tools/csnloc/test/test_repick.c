@@ -54,6 +54,35 @@ int main(void)
         CHECK(n == 1 && strcmp(out[0].sta, "X1") == 0, "snapshot solo ventana");
     }
 
+    /* H-14: timestamp corrupto en el futuro (reloj GPS en 2099) se filtra en
+       Snapshot y se purga en Prune; y al llenar la capacidad se desaloja el
+       pick mas antiguo en lugar de descartar los nuevos. */
+    {
+        PickBuffer bf;
+        Pick fut = mk("FUT1", 4000000000.0);
+        Pick out[4];
+        int i;
+
+        PickBuffer_Init(&bf, 3, 10.0);
+        PickBuffer_AddOrReplace(&bf, &fut);
+        CHECK(PickBuffer_Snapshot(&bf, 1200.0, 120.0, out, 4) == 0,
+              "H-14: snapshot ignora pick con timestamp en el futuro");
+        PickBuffer_Prune(&bf, 1200.0, 300.0);
+        CHECK(bf.n == 0, "H-14: prune elimina pick con timestamp en el futuro");
+
+        for (i = 0; i < 5; i++) {
+            char sname[8];
+            Pick px;
+            snprintf(sname, sizeof(sname), "S%d", i);
+            px = mk(sname, 1100.0 + i * 10.0);
+            CHECK(PickBuffer_AddOrReplace(&bf, &px) == 1, "insercion con rotacion FIFO");
+        }
+        CHECK(bf.n == 3 && strcmp(bf.items[0].sta, "S2") == 0 &&
+              strcmp(bf.items[2].sta, "S4") == 0,
+              "H-14: al llenarse desaloja los mas antiguos y conserva recientes");
+        PickBuffer_Free(&bf);
+    }
+
     PickBuffer_Free(&b);
     if (fails) { printf("\n%d FALLOS\n", fails); return 1; }
     printf("\nOK test_repick\n");

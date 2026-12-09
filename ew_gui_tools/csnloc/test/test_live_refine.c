@@ -214,6 +214,55 @@ int main(void)
         }
     }
 
+    /* H-12: (a) una fase manual en el seed no es reemplazada por una picada
+       automatica con peor residual, y entre dos canales automaticos gana el
+       de menor |residual|; (b) al llenarse max_events, live_new desaloja el
+       evento mas antiguo en vez de pisar siempre el slot 0. */
+    {
+        LiveSeed ls;
+        CsnhypodbpPick sp;
+        Pick bad_auto[2];
+        CsnhypodbpSolution parsed;
+        LivePickSet lset;
+        int nph_b = 0;
+
+        ls.qid = 555; ls.version = 1; ls.t0 = 1000.0;
+        ls.lat = 0.0; ls.lon = 0.0; ls.depth = 300.0;
+
+        memset(&sp, 0, sizeof(sp));
+        strcpy(sp.sta, "TST01"); strcpy(sp.net, "CX");
+        strcpy(sp.chan, "HHZ"); strcpy(sp.loc, "--");
+        sp.phase = 'P';
+        sp.t_pick = 1000.0 + tp + 0.15;
+        sp.manual = 1;
+
+        bad_auto[0] = mkpick(CSLOC_PHASE_P, 1000.0 + tp + 2.40);
+        strcpy(bad_auto[0].chan, "HNZ");
+        bad_auto[1] = mkpick(CSLOC_PHASE_P, 1000.0 + tp + 0.05);
+        strcpy(bad_auto[1].chan, "BHZ");
+
+        CHECK(live_build_arc_seeded(&ls, &sp, 1, bad_auto, 2, &tt, &st,
+                                    &assoc, arc, sizeof(arc), &lset, &nph_b) == 0 &&
+              csnhypodbp_parse_solution(arc, strlen(arc), 0, &parsed) == 0 &&
+              parsed.npicks == 1 &&
+              fabs(parsed.picks[0].t_pick - sp.t_pick) < 0.02,
+              "H-12a: fase manual del seed no es pisada por automaticas");
+
+        /* Sin seed manual: entre HNZ (+2.40s) y BHZ (+0.05s) gana BHZ aunque
+           HNZ venga despues. */
+        {
+            Pick rev[2];
+            rev[0] = bad_auto[1]; /* +0.05 s primero */
+            rev[1] = bad_auto[0]; /* +2.40 s despues */
+            CHECK(live_build_arc(&ls, rev, 2, &tt, &st, &assoc, arc,
+                                 sizeof(arc), &lset, &nph_b) == 0 &&
+                  csnhypodbp_parse_solution(arc, strlen(arc), 0, &parsed) == 0 &&
+                  parsed.npicks == 1 &&
+                  strcmp(parsed.picks[0].chan, "BHZ") == 0,
+                  "H-12b: canal automatico con peor residual no pisa al mejor");
+        }
+    }
+
     live_refine_free(r);
     TTModel_Free(&tt);
     if (fails) { printf("\n%d FALLOS\n", fails); return 1; }

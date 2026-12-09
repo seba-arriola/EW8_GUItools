@@ -144,6 +144,23 @@ int main(void)
     CHECK(buf[122] == ' ', "'-' -> BMTYPI en blanco");
     picks[0].pref_mag = 0;
 
+    /* Centesimas de t0 (.74), acarreo de 59.997 -> minuto siguiente 00.00 en fase,
+       y saturacion de dmin >= 1000 km sin desplazar columnas fijas. */
+    h.t0 = t0_epoch() + 0.74;       /* 16:37:36.74 */
+    h.dmin_km = 1450.0;             /* debe saturar a 999 en 45..47 */
+    picks[0].t_epoch = t0_epoch() + 23.997; /* 16:37:59.997 -> 16:38:00.00 */
+    buf[0] = '\0';
+    CHECK(FormatHYP2000ARC(&h, &st, picks, &cfg, 42UL, 3U, 0, buf, sizeof(buf)) == 0,
+          "formatea centesimas, acarreo 60.00 y dmin>=1000");
+    CHECK(strncmp(buf, "2026030916373674", 16) == 0,
+          "centesimas .74 preservadas en t0 del ARC");
+    CHECK(strncmp(buf + 45, "999  50", 7) == 0,
+          "dmin>=1000 satura a 999 sin desplazar rms_100");
+    nl1 = strchr(buf, '\n');
+    nl2 = nl1 ? strchr(nl1 + 1, '\n') : NULL;
+    CHECK(nl2 && strncmp(nl2 + 1 + 17, "20260309163800.00", 17) == 0,
+          "59.997s acarrea limpio a 16:38:00.00 (nunca 60.00)");
+
     if (fails) { printf("\n%d FALLOS\n", fails); return 1; }
     printf("\nOK test_hypo_format\n");
     return 0;

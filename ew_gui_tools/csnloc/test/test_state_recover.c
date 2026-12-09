@@ -56,6 +56,10 @@ int main(void)
     CHECK(strcmp(b.ev[0].phases[0].sta, "BO03") == 0, "fase 0 conservada");
     CHECK(strcmp(b.ev[0].phases[1].sta, "GO01") == 0, "fase 1 conservada");
     CHECK(b.ev[0].phases[1].phase == CSLOC_PHASE_S, "fase S conservada");
+    CHECK(strcmp(b.ev[0].phases[0].phase_name, "P") == 0 &&
+          strcmp(b.ev[0].phases[1].phase_name, "S") == 0 &&
+          strcmp(b.ev[0].pruned[0].phase_name, "P") == 0,
+          "H-15: phase_name reconstruido al cargar estado");
     CHECK(b.ev[0].npruned == 1, "1 fase podada conservada");
     CHECK(strcmp(b.ev[0].pruned[0].sta, "XX01") == 0, "fase podada conservada");
 

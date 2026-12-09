@@ -235,12 +235,13 @@ static void status(CSLocCtx *ctx, unsigned char type, short ierr, const char *no
     tport_putmsg(&ctx->OutRegion, &logo, (long)strlen(msg), msg);
 }
 
+static volatile sig_atomic_t g_sig_terminate = 0;
+
 static void sig_handler(int sig)
 {
     (void)sig;
-    /* Deja que el loop principal vea TERMINATE via tport_getflag. */
-    fprintf(stderr, "csnloc: señal recibida, terminando...\n");
-    _exit(0);
+    /* Async-signal-safe: deja que el loop principal guarde estado y cierre limpio. */
+    g_sig_terminate = 1;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -516,78 +517,78 @@ static void process_window(CSLocCtx *ctx, double now_epoch)
         pick_sidx[i] = Stations_Find(&ctx->stations, window[i].sta);
     g_t_snap += now_mono() - t0;
 
-    /* Buffer de eventos en heap: un slot por grilla, porque las grillas de un
-       mismo nivel trabajan en paralelo y cada una escribe en el suyo. */
-    events = (HypoCandidate *)calloc(
-                 (size_t)(ctx->grids.n > 0 ? ctx->grids.n : 1) * CSLOC_MAX_EVENTS,
-                 sizeof(HypoCandidate));
-    if (!events) return;
+    /* Buffer acumulado de candidatos en todas las grillas. */
+    {
+        int max_all = (ctx->grids.n > 0 ? ctx->grids.n : 1) * CSLOC_MAX_EVENTS;
+        events = (HypoCandidate *)calloc((size_t)max_all, sizeof(HypoCandidate));
+        if (!events) return;
 
-    /* Cascada de gruesa a fina. Cada grilla activa se nuclea y ensambla por
-       separado (las nucleaciones de resoluciones distintas no son comparables);
-       luego los eventos se deduplican. Las grillas finas se activan por
-       cobertura de estaciones o por cercania a un evento de nivel mas grueso. */
-    for (lev = GRID_LEVEL_GLOBAL; lev <= GRID_LEVEL_LOCAL; lev++) {
-        GridJob   jobs[CSLOC_MAX_GRIDS];
-        pthread_t tids[CSLOC_MAX_GRIDS];
-        int       gidx[CSLOC_MAX_GRIDS];
-        int       ng = 0, k, npar;
+        /* Cascada de gruesa a fina. Cada nivel usa un buffer temporal propio
+           (`level_out`) por worker y luego anexa a `events[nall..]`, evitando
+           pisar eventos de niveles mas gruesos sin importar el orden en .d. */
+        for (lev = GRID_LEVEL_GLOBAL; lev <= GRID_LEVEL_LOCAL; lev++) {
+            GridJob        jobs[CSLOC_MAX_GRIDS];
+            pthread_t      tids[CSLOC_MAX_GRIDS];
+            int            gidx[CSLOC_MAX_GRIDS];
+            int            ng = 0, k, npar;
+            HypoCandidate *level_out;
 
-        /* 1) Activacion, en orden de grilla y con los candidatos acumulados de
-              los niveles mas gruesos. Como la regla (b) de Grid_IsActive solo
-              mira niveles mas gruesos, ninguna grilla de este nivel influye en
-              las demas: se puede resolver todo antes de paralelizar. */
-        for (gi = 0; gi < ctx->grids.n && ng < CSLOC_MAX_GRIDS; gi++) {
-            Grid *g = &ctx->grids.g[gi];
-            if (g->level != lev) continue;
-            if (!Grid_IsActive(g, window, pick_sidx, nwin, &ctx->stations,
-                               &ctx->cfg, events, nall))
-                continue;
-            gidx[ng++] = gi;
-        }
-        if (ng <= 0) continue;
+            for (gi = 0; gi < ctx->grids.n && ng < CSLOC_MAX_GRIDS; gi++) {
+                Grid *g = &ctx->grids.g[gi];
+                if (g->level != lev) continue;
+                if (!Grid_IsActive(g, window, pick_sidx, nwin, &ctx->stations,
+                                   &ctx->cfg, events, nall))
+                    continue;
+                gidx[ng++] = gi;
+            }
+            if (ng <= 0) continue;
 
-        /* 2) Cada grilla activa nuclea y ensambla en su propio slot. El
-              presupuesto de hilos se reparte: si hay varias grillas en vuelo,
-              cada retroproyeccion va con 1 hilo para no sobre-suscribir. */
-        npar = (ng < ctx->cfg.NumThreads) ? ng : ctx->cfg.NumThreads;
-        if (npar < 1) npar = 1;
-        for (k = 0; k < ng; k++) {
-            GridJob *j = &jobs[k];
-            j->g        = &ctx->grids.g[gidx[k]];
-            j->st       = &ctx->stations;
-            j->win      = window;
-            j->nwin     = nwin;
-            j->tt       = &ctx->tt;
-            j->cfg      = &ctx->cfg;
-            j->out      = events + (size_t)gidx[k] * CSLOC_MAX_EVENTS;
-            j->max_out  = CSLOC_MAX_EVENTS;
-            j->nthreads = ctx->cfg.NumThreads / npar;
-            if (j->nthreads < 1) j->nthreads = 1;
-            j->ne       = 0;
-            j->t_bp     = 0.0;
-            j->t_as     = 0.0;
-        }
-        if (npar <= 1) {
-            for (k = 0; k < ng; k++) grid_worker(&jobs[k]);
-        } else {
-            for (k = 0; k < ng; k++)
-                pthread_create(&tids[k], NULL, grid_worker, &jobs[k]);
-            for (k = 0; k < ng; k++)
-                pthread_join(tids[k], NULL);
-        }
-        for (k = 0; k < ng; k++) {
-            g_t_bproj   += jobs[k].t_bp;
-            g_t_assemble += jobs[k].t_as;
-        }
+            level_out = (HypoCandidate *)calloc(
+                            (size_t)ng * CSLOC_MAX_EVENTS, sizeof(HypoCandidate));
+            if (!level_out) continue;
 
-        /* 3) Compactar en orden de grilla: mismo orden que la version serial. */
-        for (k = 0; k < ng; k++) {
-            if (jobs[k].ne <= 0) continue;
-            if (jobs[k].out != events + nall)
-                memmove(events + nall, jobs[k].out,
-                        (size_t)jobs[k].ne * sizeof(HypoCandidate));
-            nall += jobs[k].ne;
+            npar = (ng < ctx->cfg.NumThreads) ? ng : ctx->cfg.NumThreads;
+            if (npar < 1) npar = 1;
+            for (k = 0; k < ng; k++) {
+                GridJob *j = &jobs[k];
+                j->g        = &ctx->grids.g[gidx[k]];
+                j->st       = &ctx->stations;
+                j->win      = window;
+                j->nwin     = nwin;
+                j->tt       = &ctx->tt;
+                j->cfg      = &ctx->cfg;
+                j->out      = level_out + (size_t)k * CSLOC_MAX_EVENTS;
+                j->max_out  = CSLOC_MAX_EVENTS;
+                j->nthreads = ctx->cfg.NumThreads / npar;
+                if (j->nthreads < 1) j->nthreads = 1;
+                j->ne       = 0;
+                j->t_bp     = 0.0;
+                j->t_as     = 0.0;
+            }
+            if (npar <= 1) {
+                for (k = 0; k < ng; k++) grid_worker(&jobs[k]);
+            } else {
+                for (k = 0; k < ng; k++)
+                    pthread_create(&tids[k], NULL, grid_worker, &jobs[k]);
+                for (k = 0; k < ng; k++)
+                    pthread_join(tids[k], NULL);
+            }
+            for (k = 0; k < ng; k++) {
+                g_t_bproj    += jobs[k].t_bp;
+                g_t_assemble += jobs[k].t_as;
+            }
+
+            /* Anexar en orden de grilla al acumulador global. */
+            for (k = 0; k < ng; k++) {
+                int ncopy = jobs[k].ne;
+                if (ncopy <= 0) continue;
+                if (nall + ncopy > max_all) ncopy = max_all - nall;
+                if (ncopy <= 0) break;
+                memcpy(events + nall, jobs[k].out,
+                       (size_t)ncopy * sizeof(HypoCandidate));
+                nall += ncopy;
+            }
+            free(level_out);
         }
     }
 
@@ -665,22 +666,36 @@ static void process_window(CSLocCtx *ctx, double now_epoch)
         g_t_registry += now_mono() - t0;
         if (id_out >= ctx->id_base + ctx->seq) ctx->seq++;
 
-        cand[i].id = id_out;
+        {
+            HypoCandidate emit_cand;
+            Pick          emit_picks[CSLOC_MAX_PHASES];
+            const HypoCandidate *hc = &cand[i];
+            const Pick          *hp = window;
+            int                  nhp = nwin;
 
-        t0 = now_mono();
-        if (FormatHYP2000ARC(&cand[i], &ctx->stations, window, &ctx->cfg,
-                             id_out, ver_out, manual_out, arc, sizeof(arc)) != 0) {
+            cand[i].id = id_out;
+            if (EventRegistry_GetById(&ctx->events, id_out, &emit_cand,
+                                      emit_picks, CSLOC_MAX_PHASES) == 0) {
+                hc  = &emit_cand;
+                hp  = emit_picks;
+                nhp = emit_cand.nphases;
+            }
+
+            t0 = now_mono();
+            if (FormatHYP2000ARC(hc, &ctx->stations, hp, &ctx->cfg,
+                                 id_out, ver_out, manual_out, arc, sizeof(arc)) != 0) {
+                g_t_format += now_mono() - t0;
+                continue;
+            }
             g_t_format += now_mono() - t0;
-            continue;
+
+            if (ctx->cfg.DumpHypo)
+                logit("t", "csnloc: --- HYP2000ARC evento %lu-%u ---\n%s"
+                           "csnloc: --- fin HYP2000ARC evento %lu-%u ---\n",
+                      id_out, ver_out, arc, id_out, ver_out);
+
+            emit_hypo(ctx, hc, hp, nhp, ver_out, arc);
         }
-        g_t_format += now_mono() - t0;
-
-        if (ctx->cfg.DumpHypo)
-            logit("t", "csnloc: --- HYP2000ARC evento %lu-%u ---\n%s"
-                       "csnloc: --- fin HYP2000ARC evento %lu-%u ---\n",
-                  id_out, ver_out, arc, id_out, ver_out);
-
-        emit_hypo(ctx, &cand[i], window, nwin, ver_out, arc);
     }
 
     g_nwin++;
@@ -921,7 +936,7 @@ int main(int argc, char **argv)
     }
 
     /* --- buffers --- */
-    PickBuffer_Init(&ctx.picks, CSLOC_MAX_PICKS, ctx.cfg.RePickWindowSec);
+    PickBuffer_Init(&ctx.picks, CSLOC_MAX_PICKS * 4, ctx.cfg.RePickWindowSec);
     EventRegistry_Init(&ctx.events);
     EventRegistry_SetLogCallback(csnloc_log_cb);
 
@@ -972,9 +987,13 @@ int main(int argc, char **argv)
     getlogo[0].mod    = MOD_WILDCARD;
     getlogo[0].type   = ctx.TypePickSCNL;
 
-    while (!ctx.Terminate &&
+    while (!ctx.Terminate && !g_sig_terminate &&
            tport_getflag(&ctx.OutRegion) != TERMINATE &&
-           tport_getflag(&ctx.OutRegion) != ctx.MyPid) {
+           tport_getflag(&ctx.OutRegion) != ctx.MyPid &&
+           tport_getflag(&inRegion) != TERMINATE &&
+           tport_getflag(&inRegion) != ctx.MyPid) {
+        int drained = 0;
+
         time(&timeNow);
 
         if (timeNow - timeLastBeat >= ctx.cfg.HeartbeatInt) {
@@ -982,23 +1001,33 @@ int main(int argc, char **argv)
             status(&ctx, ctx.TypeHeartBeat, 0, "");
         }
 
-        res = tport_getmsg(&inRegion, getlogo, 1, &reclogo, &recsize,
-                           msg, sizeof(msg) - 1);
-        if (res == GET_OK || res == GET_MISS) {
-            if (res == GET_OK) {
+        /* Drenar todos los picks pendientes antes de evaluar la ventana,
+           aceptando tambien los codigos de aviso que entregan mensaje valido. */
+        while (drained < 1024 && !g_sig_terminate) {
+            res = tport_getmsg(&inRegion, getlogo, 1, &reclogo, &recsize,
+                               msg, sizeof(msg) - 1);
+            if (res == GET_NONE) break;
+            drained++;
+            if (res == GET_TOOBIG || res == GET_ERR_FIRST_BYTE) {
+                logit("et", "csnloc: tport_getmsg error (%d), size=%ld\n",
+                      res, recsize);
+                continue;
+            }
+            if (res != GET_OK) {
+                logit("t", "csnloc: aviso secuencia tport_getmsg (%d)\n", res);
+            }
+            if (recsize > 0 && recsize <= (long)sizeof(msg) - 1) {
                 Pick p;
-                if (recsize > 0 && recsize < (long)sizeof(msg) - 1) {
-                    msg[recsize] = '\0';
-                    if (PickSCNL_Parse(msg, (int)recsize, &p) == 0) {
-                        PickBuffer_AddOrReplace(&ctx.picks, &p);
-                    } else if (ctx.cfg.Debug) {
-                        logit("t", "csnloc: pick descartado (malformado)\n");
-                    }
+                msg[recsize] = '\0';
+                if (PickSCNL_Parse(msg, (int)recsize, &p) == 0) {
+                    PickBuffer_AddOrReplace(&ctx.picks, &p);
+                } else if (ctx.cfg.Debug) {
+                    logit("t", "csnloc: pick descartado (malformado)\n");
                 }
             }
-        } else {
-            sleep_ew(50);
         }
+        if (drained == 0)
+            sleep_ew(50);
 
         /* Cada AssocWindowSec/2 se poda y se intenta localizar. */
         if (timeNow - timeLastCheck >= (int)(ctx.cfg.AssocWindowSec / 2.0) + 1) {
@@ -1008,6 +1037,9 @@ int main(int argc, char **argv)
                 process_window(&ctx, (double)timeNow);
         }
     }
+
+    if (ctx.state_path[0])
+        State_Save(ctx.state_path, &ctx.events);
 
     logit("t", "csnloc: terminando (insertados=%lu reemplazados=%lu)\n",
           ctx.picks.n_inserted, ctx.picks.n_replaced);

@@ -259,10 +259,12 @@ test/gen_offline_picks: test/gen_offline_picks.c ttmodel.o stations.o $(TAUOBJS)
 # Diagnostico ASan del modulo completo: make asan-csnloc PICKS=<archivo.picks>
 asan-csnloc:
 	$(CC) -O1 -g -Wall -fsanitize=address -fno-omit-frame-pointer \
-	      -I$(EW_HOME)/$(EW_VERSION)/include -D_LINUX -D_REENTRANT \
+	      -I$(EW_HOME)/$(EW_VERSION)/include -I../common/include \
+	      -I../csnhypodbp -D_LINUX -D_REENTRANT \
 	      -o csnloc_asan csnloc.c pick_scln.c pick_buffer.c stations.c \
 	      ttmodel.c grid.c gridset.c backprojection.c dbscan.c refine.c \
-	      hypo_out.c taulib_csnloc.c $(EWLIBS) $(LIBS)
+	      hypo_out.c event_registry.c state.c taulib_csnloc.c \
+	      ../csnhypodbp/csnhypodbp_locator.c $(EWLIBS) $(LIBS)
 	cd $(EW_PARAMS) && ASAN_OPTIONS=detect_leaks=0 $(CURDIR)/csnloc_asan csnloc.d $(PICKS)
 
 # Test del modo offline (reloj virtual). Requiere EW_PARAMS/EW_LOG:

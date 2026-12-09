@@ -43,6 +43,29 @@ static double norm_lon(double lon)
     return lon;
 }
 
+static int clamp_int(int v, int lo, int hi)
+{
+    return (v < lo) ? lo : (v > hi) ? hi : v;
+}
+
+/* Redondea epoch UTC a centesimas enteras ANTES de gmtime_r, evitando
+   perdida de fraccion y evitando imprimir segundos "60.00" sin acarrear minuto. */
+static int epoch_to_tm_cs(double epoch, struct tm *out_tm, int *out_cs)
+{
+    long long total_cs;
+    time_t    sec;
+    int       cs;
+
+    if (!isfinite(epoch) || !out_tm || !out_cs) return -1;
+    total_cs = (long long)llround(epoch * 100.0);
+    sec = (time_t)(total_cs / 100LL);
+    cs  = (int)(total_cs % 100LL);
+    if (cs < 0) { cs += 100; sec -= 1; }
+    if (!gmtime_r(&sec, out_tm)) return -1;
+    *out_cs = cs;
+    return 0;
+}
+
 int FormatHYP2000ARC(const HypoCandidate *h, const StationList *st,
                      const Pick *picks, const CSLocParams *cfg,
                      unsigned long event_id, unsigned int version,
@@ -53,8 +76,8 @@ int FormatHYP2000ARC(const HypoCandidate *h, const StationList *st,
     char    temp_id[16];
     char    temp_ver[24];
     double  lat_geo;
-    time_t  t0;
     struct tm tmv;
+    int     t0_cs = 0;
     char    lat_dir, lon_dir;
     int     lat_deg, lon_deg, lat_min_100, lon_min_100;
     int     z_100, s_100, nps, gap, dmin_i, rms_100;
@@ -65,13 +88,8 @@ int FormatHYP2000ARC(const HypoCandidate *h, const StationList *st,
 
     buf[0] = '\0';
 
-    /* t0 es epoch (UTC). */
-    t0 = (time_t)h->t0;
-    {
-        struct tm *pg = gmtime(&t0);
-        if (!pg) return -1;
-        tmv = *pg;
-    }
+    /* t0 es epoch (UTC), con centesimas redondeadas antes de gmtime_r. */
+    if (epoch_to_tm_cs(h->t0, &tmv, &t0_cs) != 0) return -1;
 
     lat_geo = geo_to_geographic(h->lat);
     lat_dir = (lat_geo >= 0.0) ? 'N' : 'S';
@@ -79,6 +97,8 @@ int FormatHYP2000ARC(const HypoCandidate *h, const StationList *st,
     lat_min_100 = (int)((fabs(lat_geo) - lat_deg) * 60.0 * 100.0 + 0.5);
     /* Evita 60.00' por redondeo. */
     if (lat_min_100 >= 6000) { lat_deg += 1; lat_min_100 -= 6000; }
+    lat_deg = clamp_int(lat_deg, 0, 90);
+    lat_min_100 = clamp_int(lat_min_100, 0, 5999);
 
     {
         double lon_geo = norm_lon(h->lon);
@@ -86,16 +106,17 @@ int FormatHYP2000ARC(const HypoCandidate *h, const StationList *st,
         lon_deg = (int)fabs(lon_geo);
         lon_min_100 = (int)((fabs(lon_geo) - lon_deg) * 60.0 * 100.0 + 0.5);
         if (lon_min_100 >= 6000) { lon_deg += 1; lon_min_100 -= 6000; }
+        lon_deg = clamp_int(lon_deg, 0, 180);
+        lon_min_100 = clamp_int(lon_min_100, 0, 5999);
     }
 
-    z_100 = (int)(h->depth_km * 100.0 + 0.5);
-    s_100 = (int)(tmv.tm_sec * 100.0 + 0.5);
-    if (s_100 >= 6000) { s_100 -= 6000; /* el minuto ya lo maneja gmtime */ }
+    z_100   = clamp_int((int)llround(h->depth_km * 100.0), 0, 99999);
+    s_100   = clamp_int(tmv.tm_sec * 100 + t0_cs, 0, 5999);
 
-    nps = h->nphases;
-    gap = (int)(h->gap_deg + 0.5);
-    dmin_i = (int)(h->dmin_km + 0.5);
-    rms_100 = (int)(h->rms_sec * 100.0 + 0.5);
+    nps     = clamp_int(h->nphases, 0, 999);
+    gap     = clamp_int((int)llround(h->gap_deg), 0, 360);
+    dmin_i  = clamp_int((int)llround(h->dmin_km), 0, 999);
+    rms_100 = clamp_int((int)llround(h->rms_sec * 100.0), 0, 9999);
 
     final_id = event_id % 2147000000UL;
     snprintf(temp_id, sizeof(temp_id), "%010lu", final_id);
@@ -136,7 +157,11 @@ int FormatHYP2000ARC(const HypoCandidate *h, const StationList *st,
         int k;
 
         for (k = 0; k < h->nphases && k < CSLOC_MAX_PHASES; k++) {
-            const Pick *pk = &picks[h->phase_idx[k]];
+            int pki = h->phase_idx[k];
+            const Pick *pk;
+
+            if (pki < 0 || pki >= CSLOC_MAX_PICKS) continue;
+            pk = &picks[pki];
 
             if (pk->pref_mag && pk->pref_mag != '-') {
                 line[EWGUI_ARC_BMTYPI_OFF] = pk->pref_mag;
@@ -167,10 +192,8 @@ int FormatHYP2000ARC(const HypoCandidate *h, const StationList *st,
     for (i = 0; i < h->nphases; i++) {
         int    pi = h->phase_idx[i];
         const  Pick *p;
-        time_t pt;
         struct tm ptm;
-        int    py, pm, pd, ph, pmn;
-        double psec;
+        int    py, pm, pd, ph, pmn, pcs = 0, psec_i;
         const  char *loc_str;
         int    sidx;
         double sta_lat, sta_lon;
@@ -179,16 +202,11 @@ int FormatHYP2000ARC(const HypoCandidate *h, const StationList *st,
         if (pi < 0 || pi >= CSLOC_MAX_PICKS) continue;
         p = &picks[pi];
 
-        pt = (time_t)p->t_epoch;
-        {
-            struct tm *pg = gmtime(&pt);
-            if (!pg) continue;
-            ptm = *pg;
-        }
+        if (epoch_to_tm_cs(p->t_epoch, &ptm, &pcs) != 0) continue;
         py = ptm.tm_year + 1900; pm = ptm.tm_mon + 1; pd = ptm.tm_mday;
-        ph = ptm.tm_hour; pmn = ptm.tm_min; psec = (double)ptm.tm_sec;
-        /* Fraccion de segundo desde el epoch original. */
-        psec += (p->t_epoch - floor(p->t_epoch));
+        ph = ptm.tm_hour; pmn = ptm.tm_min;
+        psec_i = clamp_int(ptm.tm_sec, 0, 59);
+        pcs    = clamp_int(pcs, 0, 99);
 
         loc_str = (p->loc[0] != '\0' && strcmp(p->loc, "--") != 0) ? p->loc : "--";
         phase_char = (p->phase == CSLOC_PHASE_S) ? 'S' : 'P';
@@ -218,8 +236,8 @@ int FormatHYP2000ARC(const HypoCandidate *h, const StationList *st,
            (hyloc.for:211). */
         line[16] = (phase_char == 'S') ? '4' : '0';
 
-        snprintf(temp, sizeof(temp), "%04d%02d%02d%02d%02d%05.2f",
-                 py, pm, pd, ph, pmn, psec);
+        snprintf(temp, sizeof(temp), "%04d%02d%02d%02d%02d%02d.%02d",
+                 py, pm, pd, ph, pmn, psec_i, pcs);
         memcpy(&line[17], temp, 17);
 
         /* La S va ADEMAS en sus columnas canonicas del ARC: tiempo S (41-45),
@@ -231,7 +249,7 @@ int FormatHYP2000ARC(const HypoCandidate *h, const StationList *st,
            (write_obs) y las GUIs. */
         if (phase_char == 'S') {
             char sec[8];
-            snprintf(sec, sizeof(sec), "%05.2f", psec);
+            snprintf(sec, sizeof(sec), "%02d.%02d", psec_i, pcs);
             memcpy(&line[41], sec, 5);
             line[46] = 'S';
             line[47] = ' ';

@@ -589,7 +589,7 @@ make -C ew_gui_tools/csnloc repeat
 
 ## 4. Checklist de Aceptación Final para el Agente Ejecutor
 
-- [ ] `make -C ew_gui_tools/csnloc clean && make -C ew_gui_tools/csnloc` compila sin warnings (`-Wall`) e instala `csnloc` con `install_bin.sh`.
-- [ ] `make -C ew_gui_tools/csnloc check` pasa los 28 binarios/scripts de test más los nuevos casos de regresión agregados para `H-01`, `H-02`, `H-03`, `H-04`, `H-06`, `H-07`, `H-09`, `H-11` y `H-12`.
-- [ ] `make -C ew_gui_tools/csnloc repeat` pasa las 5 corridas deterministas con 1 y N hilos.
-- [ ] En modo offline (`csnloc test/csnloc_offline.d <picks>`), los `t_epoch`, `t0` y el `HYP2000ARC` conservan milisegundos/centésimas reales y detectan eventos separados por `30–90 s` dentro de una misma ventana con ruido de fondo.
+- [x] `make -C ew_gui_tools/csnloc clean && make -C ew_gui_tools/csnloc` compila sin warnings (`-Wall`) e instala `csnloc` con `install_bin.sh`.
+- [x] `make -C ew_gui_tools/csnloc check` pasa los 28 binarios/scripts de test más los nuevos casos de regresión agregados para `H-01`, `H-02`, `H-03`, `H-04`, `H-06`, `H-07`, `H-09`, `H-11` y `H-12`.
+- [x] `make -C ew_gui_tools/csnloc repeat` pasa las 5 corridas deterministas con 1 y N hilos.
+- [x] En modo offline (`csnloc test/csnloc_offline.d <picks>`), los `t_epoch`, `t0` y el `HYP2000ARC` conservan milisegundos/centésimas reales y detectan eventos separados por `30–90 s` dentro de una misma ventana con ruido de fondo.

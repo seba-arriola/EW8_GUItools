@@ -23,7 +23,7 @@
 
 #define KM_PER_DEG   111.195
 #define T0_STEP      1.0      /* paso del histograma de t0 (s)              */
-#define T0_MAX_BINS  4096
+#define T0_MAX_BINS  8192
 #define T0_MAX_TT    900.0    /* viaje maximo considerado (s)               */
 
 /* ------------------------------------------------------------------------- */
@@ -38,6 +38,7 @@ typedef struct {
     const Pick        *picks;
     int                npick;
     const int         *pick_sidx;  /* indice de estacion por pick (-1)        */
+    const unsigned char *pick_keep;/* 1 si el pick no es duplicado multicanal */
     const int         *pick_head;  /* CSR inverso: estacion -> primer pick    */
     const int         *pick_next;  /* siguiente pick de la misma estacion     */
     TTModel           *tt;
@@ -251,18 +252,24 @@ int AssembleCandidates(const HypoCandidate *cand, int ncand,
     }
 
     /*
-     * FASE 1: ordenar los clusters por evidencia (score y nucleaciones) y
-     * refinar su posicion con un promedio ponderado por score de sus
-     * nucleaciones. Las mejores hipotesis se ensamblan primero.
+     * FASE 1: evaluar TODOS los clusters antes de truncar a CSLOC_MAX_CAND,
+     * para que ruido superficial abundante no descarte clusters profundos de
+     * alto score.
      */
     {
-        int order[CSLOC_MAX_CAND];
-        int ncl2 = (nclusters < CSLOC_MAX_CAND) ? nclusters : CSLOC_MAX_CAND;
+        int *order = (int *)malloc(sizeof(int) * (size_t)nclusters);
+        int  ncl2 = (nclusters < CSLOC_MAX_CAND) ? nclusters : CSLOC_MAX_CAND;
+        HypoCandidate *cl_all = (HypoCandidate *)calloc((size_t)nclusters,
+                                                        sizeof(HypoCandidate));
         HypoCandidate *cl = (HypoCandidate *)calloc((size_t)ncl2,
                                                     sizeof(HypoCandidate));
-        if (!cl) { free(avg); free(counts); free(feat); free(labels); return 0; }
+        if (!order || !cl_all || !cl) {
+            free(order); free(cl_all); free(cl);
+            free(avg); free(counts); free(feat); free(labels);
+            return 0;
+        }
 
-        for (c = 0; c < ncl2; c++) {
+        for (c = 0; c < nclusters; c++) {
             /* El representante del cluster es la nucleacion con MAYOR score,
                no el promedio: una cresta de apilamiento amplia promediada
                daria una posicion intermedia inexistente. */
@@ -272,21 +279,25 @@ int AssembleCandidates(const HypoCandidate *cand, int ncand,
                 if (labels[i] != c) continue;
                 if (cand[i].score > best_s) { best_s = cand[i].score; best_i = i; }
             }
-            if (best_i >= 0) cl[c] = cand[best_i];
-            else             cl[c] = avg[c];
-            cl[c].score = best_s;
+            if (best_i >= 0) cl_all[c] = cand[best_i];
+            else             cl_all[c] = avg[c];
+            cl_all[c].score = best_s;
             order[c] = c;
         }
-        /* Ordenamiento por score descendente (insercion). */
-        for (i = 1; i < ncl2; i++) {
+        /* Ordenamiento por score descendente sobre TODOS los clusters. */
+        for (i = 1; i < nclusters; i++) {
             int key = order[i];
             int j = i - 1;
-            while (j >= 0 && cl[order[j]].score < cl[key].score) {
+            while (j >= 0 && cl_all[order[j]].score < cl_all[key].score) {
                 order[j + 1] = order[j];
                 j--;
             }
             order[j + 1] = key;
         }
+        for (i = 0; i < ncl2; i++) cl[i] = cl_all[order[i]];
+        free(cl_all);
+        free(order);
+
         pthread_mutex_lock(&g_asm_mx);
         g_asm_av += asm_now() - t0;
         pthread_mutex_unlock(&g_asm_mx);
@@ -294,12 +305,10 @@ int AssembleCandidates(const HypoCandidate *cand, int ncand,
         /*
          * FASE 2: asignacion EXCLUSIVA y codiciosa.
          *
-         * Se procesan las hipotesis en orden de score descendente. Cada
-         * hipotesis reclama los picks libres que caen en su curva de tiempos
-         * dentro de res_tol, respetando unicidad estacion+fase. Como las
-         * hipotesis con mas evidencia reclaman primero, los eventos reales
-         * se quedan con sus fases y los fragmentos espurios de la misma
-         * cresta quedan por debajo de MinPhasesPerEvent y se descartan.
+         * Se procesan las hipotesis ya ordenadas por score descendente
+         * (cl[0 .. ncl2-1]). Cada hipotesis reclama los picks libres dentro de
+         * res_tol, respetando unicidad estacion+fase y prefiriendo picadas
+         * manuales o de menor |residual| cuando coexisten varios canales.
          */
         {
             int    *owner;
@@ -313,34 +322,47 @@ int AssembleCandidates(const HypoCandidate *cand, int ncand,
             t0 = asm_now();
 
             for (i = 0; i < ncl2; i++) {
-                int cc = order[i];
-                int claimed[CSLOC_MAX_PHASES];
-                int nclaimed = 0;
+                int    claimed[CSLOC_MAX_PHASES];
+                double claimed_res[CSLOC_MAX_PHASES];
+                int    nclaimed = 0;
 
-                for (p = 0; p < npick && nclaimed < CSLOC_MAX_PHASES; p++) {
+                for (p = 0; p < npick; p++) {
                     double tpred, delta, resid;
-                    int    dup = 0;
+                    int    dup = -1;
                     if (owner[p] != -1) continue;
                     __atomic_fetch_add(&g_tt_calls, 1, __ATOMIC_RELAXED);
-                    if (predict_tt(tt, st, &picks[p], cl[cc].lat, cl[cc].lon,
-                                   cl[cc].depth_km, &tpred, &delta) != 0)
+                    if (predict_tt(tt, st, &picks[p], cl[i].lat, cl[i].lon,
+                                   cl[i].depth_km, &tpred, &delta) != 0)
                         continue;
                     /* Gatillo: no usar estaciones mas lejanas que
                        MaxAssocDistKm (0 = sin tope). */
                     if (cfg->MaxAssocDistKm > 0.0 &&
                         delta * KM_PER_DEG > cfg->MaxAssocDistKm)
                         continue;
-                    resid = picks[p].t_epoch - (cl[cc].t0 + tpred);
+                    resid = picks[p].t_epoch - (cl[i].t0 + tpred);
                     if (fabs(resid) > res_tol) continue;
                     for (k = 0; k < nclaimed; k++) {
                         if (strcmp(picks[claimed[k]].sta, picks[p].sta) == 0 &&
                             picks[claimed[k]].phase == picks[p].phase) {
-                            dup = 1;
+                            dup = k;
                             break;
                         }
                     }
-                    if (dup) continue;
-                    claimed[nclaimed++] = p;
+                    if (dup >= 0) {
+                        const Pick *prev_p = &picks[claimed[dup]];
+                        if (picks[p].manual > prev_p->manual ||
+                            (picks[p].manual == prev_p->manual &&
+                             fabs(resid) < fabs(claimed_res[dup]))) {
+                            claimed[dup] = p;
+                            claimed_res[dup] = resid;
+                        }
+                        continue;
+                    }
+                    if (nclaimed < CSLOC_MAX_PHASES) {
+                        claimed[nclaimed] = p;
+                        claimed_res[nclaimed] = resid;
+                        nclaimed++;
+                    }
                 }
 
                 if (nclaimed < cfg->MinPhasesPerEvent) continue;
@@ -354,7 +376,23 @@ int AssembleCandidates(const HypoCandidate *cand, int ncand,
                         if (picks[claimed[k]].phase == CSLOC_PHASE_P) np++;
                     if (np < cfg->MinPPhases) continue;
                 }
-                for (k = 0; k < nclaimed; k++) owner[claimed[k]] = cc;
+                for (k = 0; k < nclaimed; k++) owner[claimed[k]] = i;
+                /* Consumir canales alternativos del MISMO arribo en la misma
+                   estacion (ej. HHZ + HNZ con |dt| <= 1.0 s y distinto canal)
+                   para que no armen un fragmento fantasma. Dos arribos en el
+                   mismo canal pertenecen a trenes/sismos distintos y quedan libres. */
+                for (p = 0; p < npick; p++) {
+                    if (owner[p] != -1) continue;
+                    for (k = 0; k < nclaimed; k++) {
+                        if (strcmp(picks[claimed[k]].sta, picks[p].sta) == 0 &&
+                            picks[claimed[k]].phase == picks[p].phase &&
+                            strcmp(picks[claimed[k]].chan, picks[p].chan) != 0 &&
+                            fabs(picks[claimed[k]].t_epoch - picks[p].t_epoch) <= 1.0) {
+                            owner[p] = -2;
+                            break;
+                        }
+                    }
+                }
             }
 
             /* Estadisticas por hipotesis a partir de los picks asignados. */
@@ -418,8 +456,10 @@ int AssembleCandidates(const HypoCandidate *cand, int ncand,
                                     azs[i][b] = t;
                                 }
                         for (a = 0; a < naz[i]; a++) {
-                            double gap = azs[i][(a + 1) % naz[i]] - azs[i][a];
-                            if (gap < 0.0) gap += 360.0;
+                            double gap = (a + 1 < naz[i])
+                                         ? (azs[i][a + 1] - azs[i][a])
+                                         : (360.0 - (azs[i][naz[i] - 1] - azs[i][0]));
+                            if (gap < 0.0) gap = 0.0;
                             if (gap > maxgap) maxgap = gap;
                         }
                         cl[i].gap_deg = maxgap;
@@ -434,10 +474,9 @@ int AssembleCandidates(const HypoCandidate *cand, int ncand,
 
             /* Emitir en orden de evidencia con umbrales. */
             for (i = 0; i < ncl2 && nout < max_out; i++) {
-                int cc = order[i];
-                if (cl[cc].nphases < cfg->MinPhasesPerEvent) continue;
-                if (cfg->MaxRMS > 0.0 && cl[cc].rms_sec > cfg->MaxRMS) continue;
-                out[nout++] = cl[cc];
+                if (cl[i].nphases < cfg->MinPhasesPerEvent) continue;
+                if (cfg->MaxRMS > 0.0 && cl[i].rms_sec > cfg->MaxRMS) continue;
+                out[nout++] = cl[i];
             }
             free(owner);
         }
@@ -530,10 +569,11 @@ static void bproj_slice(BProjSlice *sl)
                 }
             }
         } else {
-            /* Fallback sin CSR: todos los picks, sin Stations_Find. */
+            /* Fallback sin CSR: todos los picks activos, sin Stations_Find. */
             for (p = 0; p < j->npick; p++) {
                 double tt, implied, delta;
                 int    bin, s = j->pick_sidx ? j->pick_sidx[p] : -1;
+                if (j->pick_keep && !j->pick_keep[p]) continue;
                 if (s < 0 || s >= j->st->n) continue;
                 delta = TT_GreatCircleDeg(lat, lon,
                                           j->st->lat_geoc_sta[s],
@@ -588,9 +628,10 @@ int BackProject_Nucleations(const Grid *g, const StationList *st,
     BProjJob  job;
     BProjSlice *slices;
     pthread_t *tids;
-    double     min_t = 1e18;
+    double     min_t = 1e18, max_t = -1e18, span_t, dup_tol;
     int        total, nthreads_eff, i, t, n_nuc = 0;
     int       *pick_sidx = NULL, *pick_head = NULL, *pick_next = NULL;
+    unsigned char *pick_keep = NULL;
     CSLocParams cfg_eff;
 
     if (!g || !st || !picks || npick <= 0 || !tt || !cfg || !nuc) return 0;
@@ -602,36 +643,66 @@ int BackProject_Nucleations(const Grid *g, const StationList *st,
     if (g->backproj_threshold >= 0.0)
         cfg_eff.BackProjThreshold = g->backproj_threshold;
 
-    /* Mapa pick -> estacion y CSR inverso estacion -> picks. */
+    /* Mapa pick -> estacion y CSR inverso estacion -> picks (deduplicando
+       canales simultaneos de la misma estacion+fase, ej. HHZ+HNZ, de forma
+       identica para los caminos con y sin CSR). */
     pick_sidx = (int *)malloc(sizeof(int) * (size_t)npick);
+    pick_keep = (unsigned char *)malloc((size_t)npick);
     pick_head = (int *)malloc(sizeof(int) * (size_t)(st->n > 0 ? st->n : 1));
     pick_next = (int *)malloc(sizeof(int) * (size_t)npick);
-    if (!pick_sidx || !pick_head || !pick_next) {
-        free(pick_sidx); free(pick_head); free(pick_next);
+    if (!pick_sidx || !pick_keep || !pick_head || !pick_next) {
+        free(pick_sidx); free(pick_keep); free(pick_head); free(pick_next);
         return 0;
     }
+    dup_tol = 1.0; /* mismo arribo fisico en sensores co-localizados (HHZ vs HNZ) */
     for (i = 0; i < st->n; i++) pick_head[i] = -1;
     for (i = 0; i < npick; i++) {
-        int s = Stations_Find(st, picks[i].sta);
-        pick_sidx[i] = s;
-        if (s >= 0 && s < st->n) {
+        pick_sidx[i] = Stations_Find(st, picks[i].sta);
+        pick_keep[i] = (pick_sidx[i] >= 0) ? 1 : 0;
+        pick_next[i] = -1;
+    }
+    for (i = 0; i < npick; i++) {
+        int q;
+        if (!pick_keep[i]) continue;
+        for (q = i + 1; q < npick; q++) {
+            if (!pick_keep[q]) continue;
+            if (pick_sidx[i] != pick_sidx[q]) continue;
+            if (picks[i].phase != picks[q].phase) continue;
+            if (strcmp(picks[i].chan, picks[q].chan) == 0) continue;
+            if (fabs(picks[i].t_epoch - picks[q].t_epoch) > dup_tol) continue;
+            /* Conservar manual o mejor peso (menor weight). */
+            if (picks[q].manual > picks[i].manual ||
+                (picks[q].manual == picks[i].manual &&
+                 picks[q].weight < picks[i].weight)) {
+                pick_keep[i] = 0;
+                break;
+            } else {
+                pick_keep[q] = 0;
+            }
+        }
+    }
+    for (i = 0; i < npick; i++) {
+        int s = pick_sidx[i];
+        if (pick_keep[i] && s >= 0 && s < st->n) {
             pick_next[i] = pick_head[s];
             pick_head[s] = i;
-        } else {
-            pick_next[i] = -1;
         }
     }
 
     memset(&job, 0, sizeof(job));
     job.g = g; job.st = st; job.picks = picks; job.npick = npick;
-    job.pick_sidx = pick_sidx; job.pick_head = pick_head; job.pick_next = pick_next;
+    job.pick_sidx = pick_sidx; job.pick_keep = pick_keep;
+    job.pick_head = pick_head; job.pick_next = pick_next;
     job.tt = tt; job.cfg = &cfg_eff;
 
-    for (i = 0; i < npick; i++)
+    for (i = 0; i < npick; i++) {
         if (picks[i].t_epoch < min_t) min_t = picks[i].t_epoch;
+        if (picks[i].t_epoch > max_t) max_t = picks[i].t_epoch;
+    }
 
+    span_t = (max_t > min_t) ? (max_t - min_t) : 0.0;
     job.t0_lo = min_t - T0_MAX_TT;
-    job.nt0 = (int)((T0_MAX_TT + 5.0) / T0_STEP);
+    job.nt0 = (int)ceil((T0_MAX_TT + span_t + 10.0) / T0_STEP) + 1;
     if (job.nt0 < 8) job.nt0 = 8;
     if (job.nt0 > T0_MAX_BINS) job.nt0 = T0_MAX_BINS;
 
@@ -640,7 +711,7 @@ int BackProject_Nucleations(const Grid *g, const StationList *st,
     job.t0_of_node = (double *)calloc((size_t)total, sizeof(double));
     if (!job.stack || !job.t0_of_node) {
         free(job.stack); free(job.t0_of_node);
-        free(pick_sidx); free(pick_head); free(pick_next);
+        free(pick_sidx); free(pick_keep); free(pick_head); free(pick_next);
         return 0;
     }
 
@@ -653,7 +724,7 @@ int BackProject_Nucleations(const Grid *g, const StationList *st,
     tids   = (pthread_t *)calloc((size_t)nthreads_eff, sizeof(pthread_t));
     if (!slices || !tids) {
         free(slices); free(tids); free(job.stack); free(job.t0_of_node);
-        free(pick_sidx); free(pick_head); free(pick_next);
+        free(pick_sidx); free(pick_keep); free(pick_head); free(pick_next);
         return 0;
     }
 
@@ -684,6 +755,7 @@ int BackProject_Nucleations(const Grid *g, const StationList *st,
     free(job.stack);
     free(job.t0_of_node);
     free(pick_sidx);
+    free(pick_keep);
     free(pick_head);
     free(pick_next);
     return n_nuc;

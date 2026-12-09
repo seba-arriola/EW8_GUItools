@@ -22,9 +22,11 @@ int main(void)
     CHECK(p.weight == 1, "weight=1 desde 'U1'");
     CHECK(p.phase == CSLOC_PHASE_P, "fase P por defecto");
 
-    /* 2026-03-09T16:37:36.490Z -> epoch conocido */
+    /* 2026-03-09T16:37:36.490Z -> epoch conocido + fraccion .490 preservada */
     CHECK(p.t_epoch > 1773000000.0 && p.t_epoch < 1780000000.0,
           "epoch en rango esperado");
+    CHECK(fabs((p.t_epoch - floor(p.t_epoch)) - 0.490) < 1e-6,
+          "fraccion .490 preservada en t_epoch");
 
     CHECK(PickSCNL_Parse(noise, (int)strlen(noise), &p) != 0, "ruido rechazado");
     CHECK(PickSCNL_Parse(shortmsg, (int)strlen(shortmsg), &p) != 0, "mensaje corto rechazado");

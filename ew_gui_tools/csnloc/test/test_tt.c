@@ -47,12 +47,19 @@ int main(void)
     TTModel_Predict(&tt, 90.0, 0.0, CSLOC_PHASE_P, &t, NULL);
     CHECK(t > 700.0 && t < 820.0, "P a 90 grados ~ 700-820 s");
 
-    /* S debe ser mas lento que P a la misma distancia. */
+    /* S debe ser mas lento que P a la misma distancia, y a 50 grados debe ser
+       S real (~970 s en IASP91), nunca ScP (~854 s). */
     {
-        double tp, ts;
+        double tp, ts, ts50 = 0.0, dtdd_near = 0.0;
         TTModel_Predict(&tt, 40.0, 20.0, CSLOC_PHASE_P, &tp, NULL);
         TTModel_Predict(&tt, 40.0, 20.0, CSLOC_PHASE_S, &ts, NULL);
         CHECK(ts > tp, "S mas lento que P a 40 grados");
+        CHECK(TTModel_Predict(&tt, 50.0, 0.0, CSLOC_PHASE_S, &ts50, NULL) == 0 &&
+              ts50 > 940.0 && ts50 < 1000.0,
+              "S a 50 grados ~ 970 s (sin contaminacion ScP)");
+        CHECK(TTModel_Predict(&tt, 0.35, 10.0, CSLOC_PHASE_P, &tp, &dtdd_near) == 0 &&
+              dtdd_near > 10.0 && dtdd_near < 30.0,
+              "dtdd plausible en distancia corta (<0.5 grados)");
     }
 
     TTModel_Free(&tt);

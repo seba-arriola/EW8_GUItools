@@ -25,76 +25,68 @@ static double pick_weight(const Pick *p, const CSLocParams *cfg)
     return (w < 0.1) ? 0.1 : w;
 }
 
-/* Evalua el apilamiento en (lat_geoc, lon, depth). Devuelve peso total y t0. */
-static double score_at(const StationList *st, const Pick *picks, int npick,
+/* Evalua el apilamiento continuo (Cauchy/Lorentz) en (lat_geoc, lon, depth)
+   usando EXCLUSIVAMENTE las fases asociadas phase_idx[0..nphases-1].
+   Sin cuantizacion de 1 s en t0 ni mesetas planas, y resistente a outliers. */
+static double score_at(const StationList *st, const Pick *picks,
+                       const int *phase_idx, int nphases,
                        TTModel *tt, const CSLocParams *cfg,
                        double lat_geoc, double lon, double depth,
                        double *out_t0)
 {
+    double imp[CSLOC_MAX_PHASES];
+    double w[CSLOC_MAX_PHASES];
     double best_t0 = 0.0, best_score = 0.0;
-    double t0_lo, t0_hi, step = 1.0;
-    int    np, nbins, b;
+    double tol = (cfg->T0ToleranceSec > 0.0) ? cfg->T0ToleranceSec : 2.0;
+    int    k, m = 0, a, b;
 
-    /* Rango de t0 a explorar: min(t_pick - tt) con margen. */
-    t0_lo = 1e18; t0_hi = -1e18;
-    for (np = 0; np < npick; np++) {
-        int    sidx = Stations_Find(st, picks[np].sta);
-        double delta, tpred, implied;
+    for (k = 0; k < nphases && m < CSLOC_MAX_PHASES; k++) {
+        int    pi = phase_idx ? phase_idx[k] : k;
+        int    sidx;
+        double delta, tpred;
+        if (pi < 0) continue;
+        sidx = Stations_Find(st, picks[pi].sta);
         if (sidx < 0) continue;
         delta = TT_GreatCircleDeg(lat_geoc, lon,
                                   st->lat_geoc_sta[sidx], st->st[sidx].lon);
-        if (TTModel_Predict(tt, delta, depth, picks[np].phase, &tpred, NULL) != 0)
+        if (TTModel_Predict(tt, delta, depth, picks[pi].phase, &tpred, NULL) != 0)
             continue;
-        implied = picks[np].t_epoch - tpred;
-        if (implied < t0_lo) t0_lo = implied;
-        if (implied > t0_hi) t0_hi = implied;
+        imp[m] = picks[pi].t_epoch - tpred;
+        w[m]   = pick_weight(&picks[pi], cfg);
+        m++;
     }
-    if (t0_hi < t0_lo) return 0.0;
-    if ((t0_hi - t0_lo) > 600.0) t0_hi = t0_lo + 600.0;
+    if (m <= 0) return 0.0;
 
-    nbins = (int)floor((t0_hi - t0_lo) / step) + 2;
-    if (nbins > 4096) nbins = 4096;
+    for (a = 0; a < m; a++) {
+        double t_ref = imp[a];
+        double num = 0.0, den = 0.0, t_mean, s = 0.0;
 
-    {
-        double *hist = (double *)calloc((size_t)nbins, sizeof(double));
-        double *csum = (double *)calloc((size_t)nbins + 1, sizeof(double));
-        int     half;
-        if (!hist || !csum) { free(hist); free(csum); return 0.0; }
-
-        for (np = 0; np < npick; np++) {
-            int    sidx = Stations_Find(st, picks[np].sta);
-            double delta, tpred, implied;
-            int    bin;
-            if (sidx < 0) continue;
-            delta = TT_GreatCircleDeg(lat_geoc, lon,
-                                      st->lat_geoc_sta[sidx], st->st[sidx].lon);
-            if (TTModel_Predict(tt, delta, depth, picks[np].phase, &tpred, NULL) != 0)
-                continue;
-            implied = picks[np].t_epoch - tpred;
-            bin = (int)floor((implied - t0_lo) / step + 0.5);
-            if (bin < 0 || bin >= nbins) continue;
-            hist[bin] += pick_weight(&picks[np], cfg);
-        }
-
-        /* Misma ventana de tolerancia que la back-projection gruesa. */
-        half = (int)ceil((cfg->T0ToleranceSec > 0.0 ?
-                          cfg->T0ToleranceSec : 2.0) / step);
-        if (half < 0) half = 0;
-        if (half > 100) half = 100;
-
-        csum[0] = 0.0;
-        for (b = 0; b < nbins; b++) csum[b + 1] = csum[b] + hist[b];
-        for (b = 0; b < nbins; b++) {
-            int lo = b - half; if (lo < 0) lo = 0;
-            int hi = b + half + 1; if (hi > nbins) hi = nbins;
-            double sum = csum[hi] - csum[lo];
-            if (sum > best_score) {
-                best_score = sum;
-                best_t0 = t0_lo + (double)b * step;
+        for (b = 0; b < m; b++) {
+            if (fabs(imp[b] - t_ref) <= tol) {
+                num += w[b] * imp[b];
+                den += w[b];
             }
         }
-        free(hist);
-        free(csum);
+        t_mean = (den > 0.0) ? (num / den) : t_ref;
+
+        /* Un paso IRLS con pesos Cauchy centra t0 con precision sub-ms. */
+        num = 0.0; den = 0.0;
+        for (b = 0; b < m; b++) {
+            double u = (imp[b] - t_mean) / tol;
+            double cw = w[b] / (1.0 + u * u);
+            num += cw * imp[b];
+            den += cw;
+        }
+        if (den > 0.0) t_mean = num / den;
+
+        for (b = 0; b < m; b++) {
+            double u = (imp[b] - t_mean) / tol;
+            s += w[b] / (1.0 + u * u);
+        }
+        if (s > best_score) {
+            best_score = s;
+            best_t0 = t_mean;
+        }
     }
 
     /* Prior gaussiano de profundidad (opcional): penaliza alejarse del valor
@@ -117,8 +109,8 @@ static double score_at(const StationList *st, const Pick *picks, int npick,
 int RefineHypo(HypoCandidate *h, const StationList *st, const Pick *picks,
                TTModel *tt, const CSLocParams *cfg)
 {
-    double node_km, dep_half, step_dep, lat_span, lon_span;
-    double best_lat, best_lon, best_dep, best_t0, best_score;
+    double node_km, dep_half, step_dep, lat_span, lon_span, clat;
+    double best_lat, best_lon, best_dep, best_t0 = 0.0, best_score;
     int    it;
 
     if (!h || !st || !picks || !tt || !cfg) return -1;
@@ -127,8 +119,10 @@ int RefineHypo(HypoCandidate *h, const StationList *st, const Pick *picks,
     node_km = (cfg->RefineNodeKm > 0.0) ? cfg->RefineNodeKm : 5.0;
     dep_half = (cfg->RefineDepthKm > 0.0) ? cfg->RefineDepthKm
                                           : (2.0 * node_km);
+    clat = fabs(cos(h->lat * RAD));
+    if (clat < 0.1) clat = 0.1;
     lat_span = node_km * 2.0 / KM_PER_DEG;
-    lon_span = node_km * 2.0 / (KM_PER_DEG * 0.8);
+    lon_span = node_km * 2.0 / (KM_PER_DEG * clat);
     /* Paso vertical FINO e independiente del tamano de la caja: si el paso
        fuera proporcional al span, una caja grande (para escapar del nodo de
        grilla) saltaria por encima del optimo local. */
@@ -138,7 +132,8 @@ int RefineHypo(HypoCandidate *h, const StationList *st, const Pick *picks,
     best_lat = h->lat;
     best_lon = h->lon;
     best_dep = cfg->FixedDepthOn ? cfg->FixedDepthKm : h->depth_km;
-    best_score = score_at(st, picks, h->nphases, tt, cfg,
+    best_t0  = h->t0;
+    best_score = score_at(st, picks, h->phase_idx, h->nphases, tt, cfg,
                           best_lat, best_lon, best_dep, &best_t0);
 
     for (it = 0; it < cfg->RefineIterations && it < 5; it++) {
@@ -160,12 +155,13 @@ int RefineHypo(HypoCandidate *h, const StationList *st, const Pick *picks,
                     double de = best_dep + c * step_dep;
                     /* Profundidad fija: no se busca en z (solo lat/lon). */
                     if (cfg->FixedDepthOn && c != 0) continue;
-                    double t0, s;
+                    double t0 = best_t0, s;
                     if (de < 0.0) continue;
                     if (la < -89.0 || la > 89.0) continue;
                     if (lo < -180.0) lo += 360.0;
                     if (lo > 180.0) lo -= 360.0;
-                    s = score_at(st, picks, h->nphases, tt, cfg, la, lo, de, &t0);
+                    s = score_at(st, picks, h->phase_idx, h->nphases, tt, cfg,
+                                 la, lo, de, &t0);
                     if (s > improved) {
                         improved = s;
                         improved_lat = la; improved_lon = lo;
@@ -192,7 +188,7 @@ int RefineHypo(HypoCandidate *h, const StationList *st, const Pick *picks,
         int    nph = 0, i;
         double az[CSLOC_MAX_PHASES];
         double dmin = 1e9;
-        for (i = 0; i < h->nphases; i++) {
+        for (i = 0; i < h->nphases && nph < CSLOC_MAX_PHASES; i++) {
             int    pi = h->phase_idx[i];
             int    sidx;
             double delta, tpred, resid, azdeg;
@@ -205,6 +201,7 @@ int RefineHypo(HypoCandidate *h, const StationList *st, const Pick *picks,
                                 &tpred, NULL) != 0)
                 continue;
             resid = picks[pi].t_epoch - (best_t0 + tpred);
+            h->phase_idx[nph] = pi;
             h->residual[nph] = resid;
             sum_sq += resid * resid;
             azdeg = TT_AzimuthDeg(best_lat, best_lon,
@@ -225,8 +222,9 @@ int RefineHypo(HypoCandidate *h, const StationList *st, const Pick *picks,
                 for (b = a + 1; b < nph; b++)
                     if (az[b] < az[a]) { double t = az[a]; az[a] = az[b]; az[b] = t; }
             for (a = 0; a < nph; a++) {
-                double gap = az[(a + 1) % nph] - az[a];
-                if (gap < 0.0) gap += 360.0;
+                double gap = (a + 1 < nph) ? (az[a + 1] - az[a])
+                                           : (360.0 - (az[nph - 1] - az[0]));
+                if (gap < 0.0) gap = 0.0;
                 if (gap > maxgap) maxgap = gap;
             }
             h->gap_deg = maxgap;

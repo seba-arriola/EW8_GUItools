@@ -36,12 +36,15 @@ void PickBuffer_Free(PickBuffer *b)
     b->n = b->cap = 0;
 }
 
-/* Devuelve 1 si inserto, 2 si reemplazo, 0 si buffer lleno. */
+#define CSLOC_MAX_FUTURE_SEC 10.0
+
+/* Devuelve 1 si inserto (desalojando el mas antiguo si estaba lleno),
+   2 si reemplazo, 0 solo si argumentos invalidos. */
 int PickBuffer_AddOrReplace(PickBuffer *b, const Pick *p)
 {
     int i;
 
-    if (!b || !b->items || !p) return 0;
+    if (!b || !b->items || b->cap <= 0 || !p) return 0;
 
     /* Re-pick del mismo SCNL dentro de la ventana -> reemplaza. */
     for (i = b->n - 1; i >= 0; i--) {
@@ -55,13 +58,24 @@ int PickBuffer_AddOrReplace(PickBuffer *b, const Pick *p)
         }
     }
 
-    if (b->n >= b->cap) return 0;
+    if (b->n >= b->cap) {
+        int oldest = 0;
+        for (i = 1; i < b->n; i++) {
+            if (b->items[i].t_epoch < b->items[oldest].t_epoch)
+                oldest = i;
+        }
+        if (oldest < b->n - 1) {
+            memmove(&b->items[oldest], &b->items[oldest + 1],
+                    (size_t)(b->n - oldest - 1) * sizeof(Pick));
+        }
+        b->n = b->cap - 1;
+    }
     b->items[b->n++] = *p;
     b->n_inserted++;
     return 1;
 }
 
-/* Elimina picks mas viejos que ttl_sec respecto de now_epoch. */
+/* Elimina picks mas viejos que ttl_sec o con timestamp corrupto en el futuro. */
 int PickBuffer_Prune(PickBuffer *b, double now_epoch, double ttl_sec)
 {
     int i, k = 0, removed = 0;
@@ -69,7 +83,8 @@ int PickBuffer_Prune(PickBuffer *b, double now_epoch, double ttl_sec)
     if (!b || !b->items) return 0;
 
     for (i = 0; i < b->n; i++) {
-        if ((now_epoch - b->items[i].t_epoch) > ttl_sec) {
+        double age = now_epoch - b->items[i].t_epoch;
+        if (age > ttl_sec || age < -CSLOC_MAX_FUTURE_SEC) {
             removed++;
             continue;
         }
@@ -79,16 +94,27 @@ int PickBuffer_Prune(PickBuffer *b, double now_epoch, double ttl_sec)
     return removed;
 }
 
-/* Copia los picks dentro de la ventana temporal. Devuelve cuantos copio. */
+/* Copia los picks dentro de la ventana temporal (descartando timestamps
+   corruptos en el futuro y priorizando los mas recientes si superan max_out). */
 int PickBuffer_Snapshot(PickBuffer *b, double now_epoch, double window_sec,
                         Pick *out, int max_out)
 {
-    int i, k = 0;
+    int i, k = 0, elig = 0, skip = 0;
 
-    if (!b || !b->items || !out) return 0;
+    if (!b || !b->items || !out || max_out <= 0) return 0;
+    for (i = 0; i < b->n; i++) {
+        double age = now_epoch - b->items[i].t_epoch;
+        if (age <= window_sec && age >= -CSLOC_MAX_FUTURE_SEC)
+            elig++;
+    }
+    if (elig > max_out) skip = elig - max_out;
+
     for (i = 0; i < b->n && k < max_out; i++) {
-        if ((now_epoch - b->items[i].t_epoch) <= window_sec)
+        double age = now_epoch - b->items[i].t_epoch;
+        if (age <= window_sec && age >= -CSLOC_MAX_FUTURE_SEC) {
+            if (skip > 0) { skip--; continue; }
             out[k++] = b->items[i];
+        }
     }
     return k;
 }

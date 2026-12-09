@@ -51,15 +51,35 @@ static LiveEvent *live_find(LiveRefine *r, int qid)
 
 static LiveEvent *live_new(LiveRefine *r, int qid)
 {
-    int i;
+    int i, best = -1;
 
     (void)qid;
     for (i = 0; i < r->max_events; i++)
         if (!r->events[i].active) return &r->events[i];
-    for (i = 0; i < r->max_events; i++)
-        if (r->events[i].done) return &r->events[i];
-    /* Reutiliza el primero si se lleno (mismo criterio que hyp2000_ring). */
-    return &r->events[0];
+
+    /* Preferir desalojar eventos terminados (done) no confirmados mas antiguos,
+       luego cualquier done mas antiguo. */
+    for (i = 0; i < r->max_events; i++) {
+        if (!r->events[i].done) continue;
+        if (best < 0) { best = i; continue; }
+        if ((r->events[i].seed_prio < 2) != (r->events[best].seed_prio < 2)) {
+            if (r->events[i].seed_prio < 2) best = i;
+        } else if (r->events[i].otime < r->events[best].otime) {
+            best = i;
+        }
+    }
+    if (best >= 0) return &r->events[best];
+
+    /* Todos activos y en vuelo: desalojar el de menor otime (no confirmado si hay). */
+    best = 0;
+    for (i = 1; i < r->max_events; i++) {
+        if ((r->events[i].seed_prio < 2) != (r->events[best].seed_prio < 2)) {
+            if (r->events[i].seed_prio < 2) best = i;
+        } else if (r->events[i].otime < r->events[best].otime) {
+            best = i;
+        }
+    }
+    return &r->events[best];
 }
 
 static const char *tag(LiveRefine *r)
@@ -183,11 +203,23 @@ int live_refine_add_pick_msg(LiveRefine *r, const char *msg, int len)
 void live_refine_prune(LiveRefine *r, time_t now)
 {
     double ttl;
+    int i;
 
     if (!r) return;
     ttl = (r->ops.assoc.lookback_sec > 0.0)
               ? r->ops.assoc.lookback_sec + 60.0 : 300.0;
     PickBuffer_Prune(&r->picks, (double)now, ttl);
+
+    if (r->ops.event_ttl_sec > 0.0) {
+        for (i = 0; i < r->max_events; i++) {
+            LiveEvent *ev = &r->events[i];
+            if (ev->active && ev->done && ev->last_run > 0.0 &&
+                ((double)now - ev->otime) > r->ops.event_ttl_sec &&
+                ((double)now - ev->last_run) > r->ops.event_ttl_sec) {
+                ev->active = 0;
+            }
+        }
+    }
 }
 
 static int live_build(LiveRefine *r, LiveEvent *ev, char *arc, size_t arcn,

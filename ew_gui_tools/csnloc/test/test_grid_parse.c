@@ -40,6 +40,8 @@ int main(void)
     CHECK(rc == 0, "CA1: carga grilla con DepthLayers");
     CHECK(g.n_depth_layers == 7 && g.nz == 7, "CA1: 7 capas de profundidad");
     CHECK(g.depth[0] == 5.0 && g.depth[6] == 300.0, "CA1: profundidades extremas");
+    CHECK(g.depth_min == 5.0 && g.depth_max == 300.0,
+          "CA1: depth_min/depth_max poblados desde DepthLayers");
     CHECK(g.level == GRID_LEVEL_LOCAL, "CA1: nivel local");
     CHECK(g.nx >= 44 && g.nx <= 46, "CA1: ~45 columnas (grilla 60x45)");
     CHECK(g.ny >= 59 && g.ny <= 61, "CA1: ~60 filas");

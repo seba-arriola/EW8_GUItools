@@ -19,7 +19,7 @@
 long long CSLoc_YmdHmsToEpoch(int y, int m, int d, int hh, int mm, double ss)
 {
     long long yy = y;
-    unsigned long long era, yoe, doy, doe, days, secs;
+    unsigned long long era, yoe, doy, doe, days;
 
     if (m <= 2) yy -= 1;
     era = (yy >= 0 ? (unsigned long long)yy : (unsigned long long)(yy - 399)) / 400;
@@ -29,8 +29,11 @@ long long CSLoc_YmdHmsToEpoch(int y, int m, int d, int hh, int mm, double ss)
     doe = yoe * 365ULL + yoe / 4ULL - yoe / 100ULL + doy;
     days = (long long)(era * 146097ULL + doe) - 719468LL;
 
-    secs = (unsigned long long)((long long)(hh * 3600 + mm * 60) + (long long)ss);
-    return (long long)days * 86400LL + (long long)secs;
+    {
+        long long isec = (long long)floor(ss);
+        long long day_secs = (long long)hh * 3600LL + (long long)mm * 60LL + isec;
+        return (long long)days * 86400LL + day_secs;
+    }
 }
 
 int Phase_FromName(const char *name)
@@ -98,11 +101,15 @@ int PickSCNL_Parse(const char *msg, int len, Pick *out)
     /* time YYYYMMDDHHMMSS.sss */
     {
         int y, mo, d, hh, mi;
-        double ss;
+        double ss, sec_floor;
         if (sscanf(tstr, "%4d%2d%2d%2d%2d%lf", &y, &mo, &d, &hh, &mi, &ss) != 6)
             return -1;
         if (y < 1900 || mo < 1 || mo > 12 || d < 1 || d > 31) return -1;
-        out->t_epoch = (double)CSLoc_YmdHmsToEpoch(y, mo, d, hh, mi, ss);
+        if (hh < 0 || hh > 23 || mi < 0 || mi > 59) return -1;
+        if (!isfinite(ss) || ss < 0.0 || ss >= 61.0) return -1;
+        sec_floor = floor(ss);
+        out->t_epoch = (double)CSLoc_YmdHmsToEpoch(y, mo, d, hh, mi, sec_floor)
+                     + (ss - sec_floor);
     }
 
     /* Token 11 opcional: fase (P/S). Token 12 opcional: origen (A/M). Token 13

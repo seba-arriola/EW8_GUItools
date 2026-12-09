@@ -75,6 +75,42 @@ int main(void)
           gs.g[0].node_sta_off != NULL, "CA2: CSR sobre el eje fijo");
     GridSet_Free(&gs);
 
+    /* Orden invertido en .d (Local antes que Global) -> GridSet_Load ordena
+       establemente de gruesa a fina y precomputa E-W en latitud austral. */
+    memset(&cfg, 0, sizeof(cfg));
+    snprintf(cfg.GridFiles[0], CSLOC_STR, "/tmp/csnloc_gs_local.grid");
+    cfg.GridFileLevel[0] = GRID_LEVEL_LOCAL;
+    snprintf(cfg.GridFiles[1], CSLOC_STR, "/tmp/csnloc_gs_global.grid");
+    cfg.GridFileLevel[1] = GRID_LEVEL_GLOBAL;
+    cfg.n_gridfiles = 2;
+    rc = GridSet_Load(&gs, &cfg, &st);
+    CHECK(rc == 0 && gs.g[0].level == GRID_LEVEL_GLOBAL &&
+          gs.g[1].level == GRID_LEVEL_LOCAL,
+          "GridSet_Load ordena GLOBAL antes que LOCAL aunque .d invierta");
+    GridSet_Free(&gs);
+
+    {
+        /* Estacion al Este en latitud -53 grados (~735 km < 800 km, pero
+           dlon=11 grados > 800/111.195 = 7.19 grados): debe entrar al CSR. */
+        StationList st_south;
+        Grid g_south;
+        memset(&st_south, 0, sizeof(st_south));
+        strcpy(st_south.st[0].sta, "MAG1");
+        st_south.st[0].lat = -53.0;
+        st_south.st[0].lon = -60.0;
+        st_south.lat_geoc_sta[0] = atan(0.993277 * tan(-53.0 * 0.017453292519943))
+                                   / 0.017453292519943;
+        st_south.n = 1;
+        write_file("/tmp/csnloc_gs_south.grid",
+            "Name Magallanes\nLatMin -53.5\nLatMax -52.5\nLonMin -71.5\nLonMax -70.5\n"
+            "NodeKm 50\nDepthLayers 10\nStaMaxDistKm 800\nNumStationsPerNode 10\n");
+        rc = Grid_LoadFile("/tmp/csnloc_gs_south.grid", GRID_LEVEL_LOCAL, &g_south);
+        CHECK(rc == 0 && Grid_PrecomputeStations(&g_south, &st_south) == 0 &&
+              g_south.nnz > 0 && g_south.sta_mask[0] == 1,
+              "CSR austral no recorta estacion E-W dentro de StaMaxDistKm");
+        Grid_Free(&g_south);
+    }
+
     memset(&cfg, 0, sizeof(cfg));
     cfg.n_gridfiles = 0;
     rc = GridSet_Load(&gs, &cfg, &st);
