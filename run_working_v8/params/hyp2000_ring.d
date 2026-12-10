@@ -6,6 +6,7 @@
 MyModuleId      MOD_HYP2000_RING
 InRing          HYPO_RING
 InPickRing      PICK_RING
+ConfRing        HYPO_RING_REF2
 OutRing         HYPO_RING_REF
 # --- Locator vivo (live_usage=1 en csnhypodbpqt.d) ---
 # Asociacion por tiempo de viaje: para cada P/S se predice t0 + tt(seed,sta,fase)

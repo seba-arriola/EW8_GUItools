@@ -66,8 +66,15 @@ LIVE_OBJS   = ../csnloc/live_refine.o ../csnloc/live_assoc.o \
                          ../csnloc/live_assoc.h ../csnhypodbp/csnhypodbp_group.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(TARGET): nlloc_ring.o nlloc_depth.o $(LOCATOR_OBJ) $(CHECK_OBJ) $(LIVE_OBJS) $(NLLLIB)
-	$(CC) $(CFLAGS) -o $(TARGET) nlloc_ring.o nlloc_depth.o $(LOCATOR_OBJ) \
+NLL_INCLUDES = -Inlloc/include -Inlloc/alomax_matrix -Inlloc/geometry \
+               -Inlloc/matrix_statistics -Inlloc/ran1 -Inlloc/octtree \
+               -Inlloc/io -Inlloc/io/jReadWrite -Inlloc
+
+nlloc_bridge.o: nlloc_bridge.c nlloc_bridge.h ../csnhypodbp/csnhypodbp_group.h
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -fcommon $(NLL_INCLUDES) -c -o $@ nlloc_bridge.c
+
+$(TARGET): nlloc_ring.o nlloc_depth.o nlloc_bridge.o $(LOCATOR_OBJ) $(CHECK_OBJ) $(LIVE_OBJS) $(NLLLIB)
+	$(CC) $(CFLAGS) -o $(TARGET) nlloc_ring.o nlloc_depth.o nlloc_bridge.o $(LOCATOR_OBJ) \
 	      $(CHECK_OBJ) $(LIVE_OBJS) $(NLLLIB) $(EWLIBS) $(LIBS)
 	@# la instalación la hace el target `install` (common/tools/install_bin.sh)
 
@@ -78,11 +85,16 @@ test/test_fixdepth: test/test_fixdepth.c nlloc_depth.c nlloc_depth.h
 test/test_locsearch: test/test_locsearch.c nlloc_depth.c nlloc_depth.h
 	$(CC) $(CFLAGS) -o $@ test/test_locsearch.c nlloc_depth.c -lm
 
+test/test_nlloc_bridge: test/test_nlloc_bridge.c nlloc_bridge.o ../csnhypodbp/csnhypodbp_group.o $(NLLLIB)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -fcommon $(NLL_INCLUDES) -o $@ test/test_nlloc_bridge.c \
+	      nlloc_bridge.o ../csnhypodbp/csnhypodbp_group.o $(NLLLIB) $(LIBS)
+
 .PHONY: check check-offline
-check: test/test_fixdepth test/test_locsearch
+check: test/test_fixdepth test/test_locsearch test/test_nlloc_bridge
 	sh ./test/test_output_invariants.sh
 	./test/test_fixdepth
 	./test/test_locsearch
+	./test/test_nlloc_bridge
 
 # Prueba real offline (necesita EW_PARAMS, csnloc y los recursos de NLLoc).
 check-offline: $(TARGET)
@@ -90,7 +102,7 @@ check-offline: $(TARGET)
 
 clean:
 	-$(MAKE) -C nlloc clean
-	-rm -f *.o $(TARGET) test/test_fixdepth test/test_locsearch
+	-rm -f *.o $(TARGET) test/test_fixdepth test/test_locsearch test/test_nlloc_bridge
 
 # --- Dependencias de cabeceras (ver AGENTS.md §5) ---------------------------
 # Sin esto, cambiar un .h NO recompila los .o que lo incluyen: el modulo queda

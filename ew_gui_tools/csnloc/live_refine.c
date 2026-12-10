@@ -121,9 +121,15 @@ void live_refine_seed(LiveRefine *r, const char *arc, int len, int mod)
 {
     CsnhypodbpSolution sol;
     LiveEvent *ev;
+    int k;
 
     if (!r || !arc) return;
     if (csnhypodbp_parse_solution(arc, (size_t)len, mod, &sol) != 0) return;
+    /* El formato ARC Y2K solo marca manual a nivel de cabecera (byte 174):
+       propagarlo a las fases del seed para activar locked_manual. */
+    if (sol.manual) {
+        for (k = 0; k < sol.npicks; k++) sol.picks[k].manual = 1;
+    }
     ev = live_find(r, sol.qid);
 
     /* Una confirmada (prio 2) no se pisa nunca. Un seed del asociador solo
@@ -159,9 +165,14 @@ void live_refine_prefer(LiveRefine *r, const char *arc, int len, int mod)
 {
     CsnhypodbpSolution sol;
     LiveEvent *ev;
+    int k;
 
     if (!r || !arc) return;
     if (csnhypodbp_parse_solution(arc, (size_t)len, mod, &sol) != 0) return;
+    /* Todas las fases de una solucion confirmada (HYPO_RING_REF2) quedan
+       protegidas: PICK_RING solo puede agregar estaciones/fases nuevas. */
+    sol.manual = 1;
+    for (k = 0; k < sol.npicks; k++) sol.picks[k].manual = 1;
     ev = live_find(r, sol.qid);
     if (!ev) {
         ev = live_new(r, sol.qid);
@@ -382,6 +393,21 @@ int live_refine_tick(LiveRefine *r, time_t now)
                 continue;
             }
             published++;
+            /* Preservar la proteccion manual por (estacion, fase) del seed
+               previo: el ARC de salida del motor no lleva marca por fase. */
+            {
+                int rk, sk;
+                for (rk = 0; rk < refined.npicks; rk++) {
+                    for (sk = 0; sk < ev->seed.npicks; sk++) {
+                        if (ev->seed.picks[sk].manual &&
+                            refined.picks[rk].phase == ev->seed.picks[sk].phase &&
+                            strcmp(refined.picks[rk].sta, ev->seed.picks[sk].sta) == 0) {
+                            refined.picks[rk].manual = 1;
+                            break;
+                        }
+                    }
+                }
+            }
             ev->seed = refined;
             ev->otime = refined.otime;
             ev->version = refined.version;

@@ -20,6 +20,8 @@
 #include <math.h>
 #include <time.h>
 #include <unistd.h>
+#include <signal.h>
+#include <stdint.h>
 #include <sys/wait.h>
 #include <errno.h>
 #include <sys/stat.h>
@@ -32,6 +34,7 @@
 #include "../csnloc/live_refine.h"
 
 #include "nlloc_depth.h"
+#include "nlloc_bridge.h"
 #include <ewgui/arc_layout.h>
 
 #ifndef INST_WILDCARD
@@ -40,14 +43,6 @@
 #ifndef MOD_WILDCARD
 #define MOD_WILDCARD 0
 #endif
-
-/* NLLoc() (libreria NonLinLoc enlazada). LocNode se usa solo como puntero. */
-typedef struct LocNode LocNode;
-extern int NLLoc(char *pid_main, char *fn_control_main,
-                 char **param_line_array, int n_param_lines,
-                 char **obs_line_array, int n_obs_lines,
-                 int return_locations, int return_oct_tree_grid,
-                 int return_scatter_sample, LocNode **ploc_list_head);
 
 #define MAX_STR  256
 #define MAX_ARC  65536
@@ -88,6 +83,12 @@ static double LivePickResidualSecP = 3.0;
 static double LivePickResidualSecS = 5.0;
 static int    LiveMaxIter          = 3;
 static double LiveEventTTLSec      = 600.0;
+static int    EngineTimeoutSec     = 120;
+static double ObsSigmaP            = 0.10;
+static double ObsSigmaS            = 0.20;
+static int    g_offline_mode       = 0;
+static time_t g_last_beat          = 0;
+static long   g_last_dt_ms         = 0;
 static StationList LiveStations;
 static TTModel     LiveTT;
 static int         LiveTTReady = 0;
@@ -119,7 +120,7 @@ static char   LocSearch[MAX_STR] = "";
    se solapan (~4 grados), asi que entre las que contienen el hipocentro gana
    la que cubre MAS estaciones del evento (ver select_model). */
 #define MAX_BANDS 16
-#define MAX_STA   128
+#define MAX_STA   256
 typedef struct {
     char   name[MAX_STR];
     double latmin, latmax, lonmin, lonmax;
@@ -136,7 +137,8 @@ static int        g_use_global_grid = 1;
 static char       g_sel_model[MAX_STR] = "";  /* banda/modelo -> velocity_model */
 
 static SHM_INFO      InRegion, OutRegion, PickRegion, ConfRegion;
-static long          InKey = 0, OutKey = 0, PickKey = -1, ConfKey = -1;
+static long          InKey = -1, OutKey = -1, PickKey = -1, ConfKey = -1;
+static int           PickAttached = 0, ConfAttached = 0;
 static unsigned char MyInstId, MyModId;
 static unsigned char TypeHyp2000Arc, TypeHeartbeat, TypeError, TypePickSCNL;
 
@@ -185,6 +187,9 @@ static int read_config(const char *file)
         else if (k_its("LivePickResidualSecS")) LivePickResidualSecS = k_val();
         else if (k_its("LiveMaxIter"))          LiveMaxIter = k_int();
         else if (k_its("LiveEventTTLSec"))      LiveEventTTLSec = k_val();
+        else if (k_its("EngineTimeoutSec"))     EngineTimeoutSec = k_int();
+        else if (k_its("ObsSigmaP"))            ObsSigmaP = k_val();
+        else if (k_its("ObsSigmaS"))            ObsSigmaS = k_val();
         else if (k_its("LocGridKm"))      LocGridKm = k_val();
         else if (k_its("LocSearch")) {
             char   kind[16] = "";
@@ -419,15 +424,7 @@ static int arc_rewrite_id(char *arc, int len, const char *arc_in, int in_len)
             /* Fase. Normaliza el tiempo a SS.ss y rescata red/COMP3/LOC del
                ARC de ENTRADA: NLLoc los deja en blanco (NLLocLib.c:13171). */
             memcpy(line, p, (size_t)(l < 114 ? l : 114));
-            {
-                char sec[6], buf[8];
-                memcpy(sec, line + 29, 5); sec[5] = '\0';
-                if (!strchr(sec, '.')) {
-                    int cs = atoi(sec);
-                    snprintf(buf, sizeof(buf), "%05.2f", cs / 100.0);
-                    memcpy(line + 29, buf, 5);
-                }
-            }
+            ewgui_arc_normalize_phase_time(line);
             {
                 char sta[6], net[3], chan[4], loc[3];
 
@@ -498,6 +495,8 @@ static int write_obs(const char *msg, int len, const char *path)
     const char *p = msg;
     const char *end = msg + len;
     int nph = 0;
+    double sig_p = (ObsSigmaP > 0.0) ? ObsSigmaP : 0.10;
+    double sig_s = (ObsSigmaS > 0.0) ? ObsSigmaS : 0.20;
 
     if (!fp) return -1;
     while (p < end) {
@@ -506,14 +505,29 @@ static int write_obs(const char *msg, int len, const char *path)
         if (l >= 114 && p[0] != '$' && (p[14] == 'P' || p[14] == 'S')) {
             char sta[8], chan[8], phase[4];
             char date[16], hhmm[8];
-            double ss;
+            char wc;
+            double ss, wmult = 1.0, sigma;
             /* linea de fase ARC: sta[0:5] net[5:7] chan[9:12] fase[14] time[17:34] */
+            phase[0] = p[14]; phase[1] = '\0';
+            /* Peso asignado: LPWT (P, offset 16) o LSWT (S, offset 49).
+               OJO: en tarjetas S de csnhypodbp_arc_build p[16] es '4' para
+               inhibir la rama P de HYPOINVERSE; el peso S real va en p[49]. */
+            wc = (phase[0] == 'S') ? p[49] : p[16];
+            if (wc == '4' || wc == '9') {
+                if (!nl) break;
+                p = nl + 1;
+                continue;
+            }
+            if      (wc == '1') wmult = 1.5;
+            else if (wc == '2') wmult = 2.5;
+            else if (wc == '3') wmult = 4.0;
+            sigma = ((phase[0] == 'S') ? sig_s : sig_p) * wmult;
+
             memcpy(sta, p, 5); sta[5] = '\0';
             memcpy(chan, p + 9, 3); chan[3] = '\0';
             /* Canal en blanco => la linea quedaria con 13 campos y NLLoc
                descartaria el arribo (ReadArrival exige 14). */
             if (chan[0] == ' ') snprintf(chan, sizeof(chan), "?");
-            phase[0] = p[14]; phase[1] = '\0';
             memcpy(date, p + 17, 8); date[8] = '\0';
             memcpy(hhmm, p + 25, 4); hhmm[4] = '\0';
             {
@@ -521,9 +535,8 @@ static int write_obs(const char *msg, int len, const char *path)
                 memcpy(sec, p + 29, 5); sec[5] = '\0';
                 ss = atof(sec);
             }
-            if (phase[0] != 'P' && phase[0] != 'S') { phase[0] = 'P'; }
-            fprintf(fp, "%-5s ? %-3s ? %s ? %s %s %7.3f GAU 0.1 0.0 0.0 0.0\n",
-                    sta, chan, phase, date, hhmm, ss);
+            fprintf(fp, "%-5s ? %-3s ? %s ? %s %s %7.3f GAU %.3f 0.0 0.0 0.0\n",
+                    sta, chan, phase, date, hhmm, ss, sigma);
             nph++;
         }
         if (!nl) break;
@@ -541,16 +554,27 @@ static int write_obs(const char *msg, int len, const char *path)
 /* ------------------------------------------------------------------------- */
 static int build_control(const char *tmpl, const char *out,
                          const char *obs, const char *ttroot, const char *outroot,
-                         double epi_lat, double epi_lon, double epi_z)
+                         double epi_lat, double epi_lon, double epi_z,
+                         char *why, size_t whyn)
 {
     FILE *fi = fopen(tmpl, "r");
-    FILE *fo = fopen(out, "w");
+    FILE *fo = NULL;
     char  line[2048];
-    int   replaced = 0, trans = 0, grid = 0, locsearch = 0;
+    int   replaced = 0, trans = 0, grid = 0, locsearch = 0, hypout = 0;
     double tlat = 0.0, tlon = 0.0, spacing = FixDepthSpacingKm;
     int   have_trans = 0;
 
-    if (!fi || !fo) { if (fi) fclose(fi); if (fo) fclose(fo); return -1; }
+    (void)epi_z;
+    if (!fi) {
+        if (why && whyn) snprintf(why, whyn, "no se pudo abrir la plantilla <%s>", tmpl);
+        return -1;
+    }
+    fo = fopen(out, "w");
+    if (!fo) {
+        fclose(fi);
+        if (why && whyn) snprintf(why, whyn, "no se pudo escribir control <%s>", out);
+        return -1;
+    }
     if (FixedDepthKm >= 0.0 && !(spacing > 0.0)) {
         logit("et", "nlloc_ring: FixDepthSpacingKm <= 0; uso 0.1 km\n");
         spacing = 0.1;
@@ -560,6 +584,16 @@ static int build_control(const char *tmpl, const char *out,
             fprintf(fo, "LOCFILES %s NLLOC_OBS %s %s 0\n", obs, ttroot, outroot);
             replaced = 1;
             continue;
+        }
+        /* nlloc_bridge extrae la solucion directo en memoria (return_locations=1):
+           con Debug < 2 suprimimos la escritura de .scat/.hdr/.hyp/.stat a disco
+           para no acumular miles de ficheros en WorkDir/loc/. */
+        if (strncmp(line, "LOCHYPOUT", 9) == 0) {
+            hypout = 1;
+            if (Debug < 2) {
+                fputs("LOCHYPOUT NONE\n", fo);
+                continue;
+            }
         }
         /* El origen del TRANS de la banda hace falta para pasar el epicentro a
            la grilla en km; la linea TRANS va antes del LOCGRID. */
@@ -579,7 +613,7 @@ static int build_control(const char *tmpl, const char *out,
                 snprintf(buf, sizeof(buf),
                          "LOCGRID %d %d %d %.4f %.4f %.4f %.4f %.4f %.4f PROB_DENSITY SAVE\n",
                          LG_nx, LG_ny, LG_nz, LG_x0, LG_y0, LG_z0, LG_dx, LG_dy, LG_dz);
-            } else if (LocGridKm > 0.0 && have_trans) {
+            } else if (LocGridKm > 0.0 && have_trans && !g_use_global_grid) {
                 int    nx, ny, nz, n;
                 double x0, y0, z0, dx, dy, dz;
                 char   rest[128] = "";
@@ -604,25 +638,16 @@ static int build_control(const char *tmpl, const char *out,
                     y0 = ye - (ny2 - 1) * dy / 2.0;
                     if (x0 < xa) x0 = xa; else if (x0 > xb) x0 = xb;
                     if (y0 < ya) y0 = ya; else if (y0 > yb) y0 = yb;
-                    /* NLLoc no acepta hipocentro semilla: ademas del
-                       epicentro, se centra la ventana z del template en la
-                       profundidad del seed, sin salirse de su rango. */
-                    if (nz > 1 && dz > 0.0) {
-                        double ztop = z0 + (nz - 1) * dz;
-                        double z0n = epi_z - (nz - 1) * dz / 2.0;
-
-                        if (z0n < z0) z0n = z0;
-                        if (z0n + (nz - 1) * dz > ztop)
-                            z0n = ztop - (nz - 1) * dz;
-                        z0 = z0n;
-                    }
+                    /* En Z se conserva todo el espesor [z0, z0+(nz-1)*dz] del
+                       modelo 3D para no recortar sismos profundos de subduccion
+                       cuando la semilla inicial viene superficial. */
                     snprintf(buf, sizeof(buf),
                              "LOCGRID %d %d %d %.4f %.4f %.4f %.4f %.4f %.4f%s\n",
                              nx2, ny2, nz, x0, y0, z0, dx, dy, dz, rest);
                     if (Debug >= 1)
                         logit("t", "nlloc_ring: LOCGRID %.0f km centrado en "
-                                   "%.3f/%.3f/%.1f -> %dx%d desde %.1f/%.1f/%.1f km\n",
-                              LocGridKm, epi_lat, epi_lon, epi_z, nx2, ny2,
+                                   "%.3f/%.3f -> %dx%d desde %.1f/%.1f/%.1f km\n",
+                              LocGridKm, epi_lat, epi_lon, nx2, ny2,
                               x0, y0, z0);
                 } else {
                     snprintf(buf, sizeof(buf), "%s", line);
@@ -655,6 +680,7 @@ static int build_control(const char *tmpl, const char *out,
             if (LocSearch[0] && !g_use_global_grid) {
                 if (nlloc_locsearch_set(line, LocSearch, current,
                                         sizeof(current)) != 0) {
+                    if (why && whyn) snprintf(why, whyn, "LocSearch invalido");
                     logit("et", "nlloc_ring: no pude aplicar LocSearch\n");
                     fclose(fi);
                     fclose(fo);
@@ -675,14 +701,22 @@ static int build_control(const char *tmpl, const char *out,
         }
         fputs(line, fo);
     }
+    if (!hypout && Debug < 2)
+        fputs("LOCHYPOUT NONE\n", fo);
     fclose(fi);
     fclose(fo);
-    if (replaced && FixedDepthKm >= 0.0 && !grid) {
+    if (!replaced) {
+        if (why && whyn) snprintf(why, whyn, "la plantilla <%s> no tiene LOCFILES", tmpl);
+        return -1;
+    }
+    if (FixedDepthKm >= 0.0 && !grid) {
+        if (why && whyn)
+            snprintf(why, whyn, "la plantilla <%s> no tiene LOCGRID para fijar profundidad", tmpl);
         logit("et", "nlloc_ring: la plantilla <%s> no tiene LOCGRID: "
                     "no puedo fijar la profundidad\n", tmpl);
         return -1;
     }
-    return replaced ? 0 : -1;
+    return 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -697,8 +731,14 @@ static int arc_stations(const char *msg, int len, char stas[][6], int max)
         const char *nl = memchr(p, '\n', (size_t)(end - p));
         int l = nl ? (int)(nl - p) : (int)(end - p);
         if (l >= 114 && p[0] != '$' && (p[14] == 'P' || p[14] == 'S')) {
+            char wc = (p[14] == 'S') ? p[49] : p[16];
             char s[6];
             int i, dup = 0;
+            if (wc == '4' || wc == '9') {
+                if (!nl) break;
+                p = nl + 1;
+                continue;
+            }
             memcpy(s, p, 5);
             s[5] = '\0';
             for (i = 4; i >= 0 && s[i] == ' '; i--) s[i] = '\0';
@@ -711,18 +751,62 @@ static int arc_stations(const char *msg, int len, char stas[][6], int max)
     return n;
 }
 
-/* Cuantas de las estaciones del evento tienen grilla de tiempos en la banda. */
-static int band_covers(const char *ttroot, char stas[][6], int nsta)
+/* Cache en RAM de presencia de grillas .time.hdr por (banda, estacion): evita
+ * repetir cientos de access() sobre DrvFS (/mnt/d) en cada localizacion. */
+typedef struct {
+    char     sta[6];
+    uint32_t checked_mask;
+    uint32_t present_mask;
+} BandStaCache;
+#define BAND_CACHE_CAP 512
+static BandStaCache g_band_cache[BAND_CACHE_CAP];
+static int          g_band_cache_n = 0;
+
+static int band_has_sta(int bidx, const char *ttroot, const char *sta)
 {
-    char path[MAX_STR];
+    char path[2 * MAX_STR];
+    int k, ok = 0;
+    uint32_t bit = (bidx >= 0 && bidx < 32) ? (1u << bidx) : 0u;
+    BandStaCache *ce = NULL;
+
+    if (bit) {
+        for (k = 0; k < g_band_cache_n; k++) {
+            if (strcmp(g_band_cache[k].sta, sta) == 0) {
+                ce = &g_band_cache[k];
+                break;
+            }
+        }
+        if (ce && (ce->checked_mask & bit))
+            return (ce->present_mask & bit) ? 1 : 0;
+        if (!ce && g_band_cache_n < BAND_CACHE_CAP) {
+            ce = &g_band_cache[g_band_cache_n++];
+            memset(ce, 0, sizeof(*ce));
+            snprintf(ce->sta, sizeof(ce->sta), "%.5s", sta);
+        }
+    }
+
+    snprintf(path, sizeof(path), "%s.P.%.5s.time.hdr", ttroot, sta);
+    if (access(path, R_OK) == 0) {
+        ok = 1;
+    } else {
+        snprintf(path, sizeof(path), "%s.S.%.5s.time.hdr", ttroot, sta);
+        if (access(path, R_OK) == 0) ok = 1;
+    }
+
+    if (ce && bit) {
+        ce->checked_mask |= bit;
+        if (ok) ce->present_mask |= bit;
+    }
+    return ok;
+}
+
+/* Cuantas de las estaciones del evento tienen grilla de tiempos en la banda. */
+static int band_covers(int bidx, const char *ttroot, char stas[][6], int nsta)
+{
     int i, c = 0;
 
-    for (i = 0; i < nsta; i++) {
-        snprintf(path, sizeof(path), "%s.P.%s.time.hdr", ttroot, stas[i]);
-        if (access(path, R_OK) == 0) { c++; continue; }
-        snprintf(path, sizeof(path), "%s.S.%s.time.hdr", ttroot, stas[i]);
-        if (access(path, R_OK) == 0) c++;
-    }
+    for (i = 0; i < nsta; i++)
+        if (band_has_sta(bidx, ttroot, stas[i])) c++;
     return c;
 }
 
@@ -747,7 +831,7 @@ static int select_model(double lat, double lon, char stas[][6], int nsta,
         int c;
         if (!(lat >= bands[i].latmin && lat <= bands[i].latmax &&
               lon >= bands[i].lonmin && lon <= bands[i].lonmax)) continue;
-        c = (nsta > 0) ? band_covers(bands[i].ttroot, stas, nsta) : 0;
+        c = (nsta > 0) ? band_covers(i, bands[i].ttroot, stas, nsta) : 0;
         if (c > bestc) { bestc = c; best = i; }
     }
     if (best >= 0) {
@@ -783,12 +867,21 @@ static int select_model(double lat, double lon, char stas[][6], int nsta,
 /* `why` (opcional) recibe el motivo del fallo: el modo offline lo imprime en  */
 /* stderr, para no dejar un "sin localizacion" mudo.                          */
 /* ------------------------------------------------------------------------- */
+static void status(unsigned char type, short ierr);
+
+static long monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
 #define ARC_WHY(...) do { if (why && whyn) snprintf(why, whyn, __VA_ARGS__); } while (0)
 
 static int locate_arc(const char *arc_in, int in_len, char *arc_out, int *out_len,
                       char *why, size_t whyn)
 {
-    char obs[MAX_STR], ctl[MAX_STR], arcname[MAX_STR];
+    char obs[MAX_STR], ctl[MAX_STR], arcname[MAX_STR], outroot_eff[MAX_STR];
     char tmpl[MAX_STR], ttroot[MAX_STR];
     char stas[MAX_STA][6];
     char *nllarc;
@@ -797,19 +890,14 @@ static int locate_arc(const char *arc_in, int in_len, char *arc_out, int *out_le
     int    nph, nsta;
     double lat, lon, z, rms;
     int    nhead;
+    long   t0_ms;
 
     if (arc_header(arc_in, in_len, &lat, &lon, &z, &nhead, &rms, NULL) != 0) {
         ARC_WHY("header del ARC ilegible (%d bytes)", in_len);
         return -1;
     }
-    if (MinPhases > 0 && nhead < MinPhases) {
-        ARC_WHY("MinPhases: %d fases en el header < %d", nhead, MinPhases);
-        return -1;
-    }
-    if (MaxRMS > 0.0 && rms > MaxRMS) {
-        ARC_WHY("MaxRMS: rms %.2f s > %.2f", rms, MaxRMS);
-        return -1;
-    }
+    (void)nhead;
+    (void)rms;
     if (HaveGrid && !(lat >= GLatMin && lat <= GLatMax &&
                       lon >= GLonMin && lon <= GLonMax)) {
         ARC_WHY("fuera de GridFile: lat=%.3f lon=%.3f", lat, lon);
@@ -824,62 +912,132 @@ static int locate_arc(const char *arc_in, int in_len, char *arc_out, int *out_le
         return -1;
     }
 
-    snprintf(obs, sizeof(obs), "obs.nll");
+    if (g_offline_mode) {
+        int pid_i = (int)getpid();
+        snprintf(obs, sizeof(obs), "obs.%d.nll", pid_i);
+        snprintf(ctl, sizeof(ctl), "nll_ring.%d.in", pid_i);
+        snprintf(outroot_eff, sizeof(outroot_eff), "%.*s.%d",
+                 (int)(sizeof(outroot_eff) - 16), OutRoot, pid_i);
+    } else {
+        snprintf(obs, sizeof(obs), "obs.nll");
+        snprintf(ctl, sizeof(ctl), "nll_ring.in");
+        snprintf(outroot_eff, sizeof(outroot_eff), "%s", OutRoot);
+    }
+
     nph = write_obs(arc_in, in_len, obs);
-    if (nph <= 0) {
-        ARC_WHY("0 fases utiles en el ARC");
-        if (Debug >= 1) logit("t", "nlloc_ring: ARC sin lineas de fase utilizables\n");
+    if (nph <= 0 || (MinPhases > 0 && nph < MinPhases)) {
+        if (g_offline_mode) remove(obs);
+        if (nph <= 0)
+            ARC_WHY("0 fases utiles en el ARC");
+        else
+            ARC_WHY("MinPhases: %d fases en el ARC < %d", nph, MinPhases);
+        if (Debug >= 1) logit("t", "nlloc_ring: ARC con %d fases utiles (MinPhases=%d)\n", nph, MinPhases);
         return -1;
     }
 
-    snprintf(ctl, sizeof(ctl), "nll_ring.in");
-    if (build_control(tmpl, ctl, obs, ttroot, OutRoot, lat, lon, z) != 0) {
-        ARC_WHY("la plantilla <%s> no tiene LOCFILES", tmpl);
-        logit("et", "nlloc_ring: la plantilla <%s> no tiene LOCFILES\n", tmpl);
+    if (build_control(tmpl, ctl, obs, ttroot, outroot_eff, lat, lon, z,
+                      why, whyn) != 0) {
+        logit("et", "nlloc_ring: %s\n", (why && why[0]) ? why : "error en plantilla");
+        if (g_offline_mode) { remove(obs); remove(ctl); }
         return -1;
     }
 
-    snprintf(arcname, sizeof(arcname), "%s.sum.grid0.loc.arc", OutRoot);
+    snprintf(arcname, sizeof(arcname), "%.*s.sum.grid0.loc.arc",
+             (int)(sizeof(arcname) - 20), outroot_eff);
     remove(arcname);   /* si NLLoc no lo reescribe no reutilizamos el evento previo */
+
+    t0_ms = monotonic_ms();
 
     /* NLLoc en un proceso HIJO: si la libreria llama exit()/abort() con un
        evento problematico, el modulo no muere (mismo criterio que hyp2000_ring). */
     {
         pid_t pid = fork();
-        int   status = 0;
-        if (pid < 0) { ARC_WHY("fork fallo"); logit("et", "nlloc_ring: fork fallo\n"); return -1; }
+        int   wstatus = 0;
+        if (pid < 0) {
+            if (g_offline_mode) { remove(obs); remove(ctl); }
+            ARC_WHY("fork fallo");
+            logit("et", "nlloc_ring: fork fallo\n");
+            return -1;
+        }
         if (pid == 0) {
+            int brc;
             /* NLLoc traza a stdout; el modo offline imprime el ARC refinado en
                stdout, asi que la chachara del motor va a /dev/null. */
             if (freopen("/dev/null", "w", stdout) == NULL)
                 fprintf(stderr, "nlloc_ring: no pude silenciar stdout\n");
-            NLLoc("nlloc_ring", ctl, NULL, -1, NULL, -1, 0, 0, 0, NULL);
-            _exit(0);
+            brc = nlloc_run_and_write_arc(ctl, arc_in, in_len, arcname);
+            _exit(brc == 0 ? 0 : (brc == -2 ? 3 : 2));
         }
-        if (waitpid(pid, &status, 0) < 0) {
-            ARC_WHY("waitpid fallo");
-            logit("et", "nlloc_ring: waitpid fallo\n");
-            return -1;
+        for (;;) {
+            pid_t w = waitpid(pid, &wstatus, WNOHANG);
+            if (w == pid) break;
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                if (g_offline_mode) { remove(obs); remove(ctl); remove(arcname); }
+                ARC_WHY("waitpid fallo");
+                logit("et", "nlloc_ring: waitpid fallo\n");
+                return -1;
+            }
+            if (OutKey != -1 && HeartbeatInt > 0 &&
+                time(NULL) - g_last_beat >= HeartbeatInt) {
+                g_last_beat = time(NULL);
+                status(TypeHeartbeat, 0);
+            }
+            if (EngineTimeoutSec > 0 &&
+                monotonic_ms() - t0_ms > (long)EngineTimeoutSec * 1000L) {
+                kill(pid, SIGKILL);
+                (void)waitpid(pid, &wstatus, 0);
+                if (g_offline_mode) { remove(obs); remove(ctl); remove(arcname); }
+                ARC_WHY("timeout del motor (%d s)", EngineTimeoutSec);
+                logit("et", "nlloc_ring: timeout de NLLoc (%d s); evento descartado\n",
+                      EngineTimeoutSec);
+                return -1;
+            }
+            sleep_ew(20);
         }
-        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            ARC_WHY("NLLoc termino anormalmente (status=0x%x)", (unsigned)status);
-            logit("et", "nlloc_ring: NLLoc termino anormalmente (status=0x%x); evento descartado\n",
-                  (unsigned)status);
+        g_last_dt_ms = monotonic_ms() - t0_ms;
+
+        if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
+            if (g_offline_mode) { remove(obs); remove(ctl); remove(arcname); }
+            if (WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 3) {
+                ARC_WHY("NLLoc marco la solucion como ABORTED/REJECTED");
+                if (Debug >= 1)
+                    logit("t", "nlloc_ring: solucion ABORTED/REJECTED; evento descartado\n");
+            } else if (WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 2) {
+                ARC_WHY("NLLoc no produjo solucion utilizable");
+                if (Debug >= 1)
+                    logit("t", "nlloc_ring: NLLoc sin solucion utilizable\n");
+            } else {
+                ARC_WHY("NLLoc termino anormalmente (status=0x%x)", (unsigned)wstatus);
+                logit("et", "nlloc_ring: NLLoc termino anormalmente (status=0x%x); evento descartado\n",
+                      (unsigned)wstatus);
+            }
             return -1;
         }
     }
-    if (Debug >= 1) logit("t", "nlloc_ring: NLLoc ok (%d fases)\n", nph);
+    if (Debug >= 1) logit("t", "nlloc_ring: NLLoc ok (%d fases, %ld ms)\n", nph, g_last_dt_ms);
 
     fp = fopen(arcname, "r");
     if (!fp) {
+        if (g_offline_mode) { remove(obs); remove(ctl); }
         ARC_WHY("NLLoc no escribio el ARC de salida <%s>", arcname);
         if (Debug >= 1) logit("t", "nlloc_ring: sin ARC de salida <%s>\n", arcname);
         return -1;
     }
     nllarc = (char *)malloc(MAX_ARC);
-    if (!nllarc) { ARC_WHY("sin memoria"); fclose(fp); return -1; }
+    if (!nllarc) {
+        fclose(fp);
+        if (g_offline_mode) { remove(obs); remove(ctl); remove(arcname); }
+        ARC_WHY("sin memoria");
+        return -1;
+    }
     n = fread(nllarc, 1, MAX_ARC - 1, fp);
     fclose(fp);
+    if (g_offline_mode) {
+        remove(obs);
+        remove(ctl);
+        remove(arcname);
+    }
     nllarc[n] = '\0';
     if (n == 0) {
         ARC_WHY("ARC de salida vacio <%s>", arcname);
@@ -958,7 +1116,7 @@ static int live_publish_cb(void *ud, const char *in, int in_len,
                            const char *out, int out_len)
 {
     (void)ud;
-    return emit_arc((char *)out, out_len, in, in_len, 0);
+    return emit_arc((char *)out, out_len, in, in_len, g_last_dt_ms);
 }
 
 static int live_region_cb(void *ud, double lat, double lon)
@@ -1021,23 +1179,26 @@ static int live_setup(void)
     }
     LiveTTReady = 1;
 
+    if (GetType("TYPE_PICK_SCNL", &TypePickSCNL) != 0) {
+        logit("e", "nlloc_ring: GetType PICK_SCNL\n");
+        return -1;
+    }
     PickKey = GetKey(InPickRingName);
     if (PickKey == -1) {
         logit("e", "nlloc_ring: anillo de picks invalido <%s>\n",
               InPickRingName);
         return -1;
     }
-    tport_attach(&PickRegion, PickKey);
-    if (GetType("TYPE_PICK_SCNL", &TypePickSCNL) != 0) {
-        logit("e", "nlloc_ring: GetType PICK_SCNL\n");
-        return -1;
-    }
-    ConfKey = GetKey(ConfRingName);
-    if (ConfKey != -1) tport_attach(&ConfRegion, ConfKey);
-
     if (live_start() != 0) {
         logit("e", "nlloc_ring: no se pudo iniciar el motor vivo\n");
         return -1;
+    }
+    tport_attach(&PickRegion, PickKey);
+    PickAttached = 1;
+    ConfKey = GetKey(ConfRingName);
+    if (ConfKey != -1) {
+        tport_attach(&ConfRegion, ConfKey);
+        ConfAttached = 1;
     }
     return 0;
 }
@@ -1070,12 +1231,26 @@ static int mkdir_p(const char *path)
     return 0;
 }
 
+static int ring_msg_ready(int rc, const char *ring)
+{
+    if (rc == GET_OK) return 1;
+    if (rc == GET_MISS || rc == GET_MISS_LAPPED ||
+        rc == GET_MISS_SEQGAP || rc == GET_NOTRACK) {
+        logit("t", "nlloc_ring: aviso tport_getmsg rc=%d en %s\n", rc, ring);
+        return 1;
+    }
+    if (rc == GET_TOOBIG) {
+        logit("et", "nlloc_ring: mensaje demasiado grande en %s\n", ring);
+        return -1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     MSG_LOGO     reclogo, getlogo[1];
     long         recsize;
     unsigned char msg[MAX_MSG];
-    time_t       timeLastBeat;
     pid_t        MyPid = getpid();
 
     if (argc < 2 || argc > 3) { fprintf(stderr, "Uso: nlloc_ring <config.d> [arcfile]\n"); return 1; }
@@ -1136,6 +1311,7 @@ int main(int argc, char **argv)
         char  in[MAX_ARC], out[MAX_ARC], why[512] = "";
         int   n, on = 0;
         if (!fp) { fprintf(stderr, "nlloc_ring: no se pudo abrir %s\n", argv[2]); return 1; }
+        g_offline_mode = 1;
         n = (int)fread(in, 1, sizeof(in) - 1, fp);
         fclose(fp);
         in[n] = '\0';
@@ -1159,7 +1335,7 @@ int main(int argc, char **argv)
                     return 2;
                 }
             }
-            log_result("nlloc_ring", in, n, out, on, 0);
+            log_result("nlloc_ring", in, n, out, on, g_last_dt_ms);
             fwrite(out, 1, (size_t)on, stdout);
             return 0;
         }
@@ -1202,11 +1378,13 @@ int main(int argc, char **argv)
     getlogo[0].mod    = MOD_WILDCARD;
     getlogo[0].type   = TypeHyp2000Arc;
 
-    timeLastBeat = time(NULL);
+    g_last_beat = time(NULL);
     while (tport_getflag(&OutRegion) != TERMINATE &&
            tport_getflag(&OutRegion) != MyPid) {
-        if (time(NULL) - timeLastBeat >= HeartbeatInt) {
-            timeLastBeat = time(NULL);
+        int saturated = 0;
+
+        if (time(NULL) - g_last_beat >= HeartbeatInt) {
+            g_last_beat = time(NULL);
             status(TypeHeartbeat, 0);
         }
         if (!LiveUsage) {          /* locator sólo manual/offline */
@@ -1216,46 +1394,70 @@ int main(int argc, char **argv)
         {
             MSG_LOGO picklogo[1];
             MSG_LOGO plogo;
+            int nb = 0, rc;
 
             picklogo[0].instid = INST_WILDCARD;
             picklogo[0].mod    = MOD_WILDCARD;
             picklogo[0].type   = TypePickSCNL;
-            if (tport_getmsg(&PickRegion, picklogo, 1, &plogo, &recsize,
-                             (char *)msg, MAX_MSG - 1) == GET_OK) {
-                msg[recsize] = '\0';
-                live_refine_add_pick_msg(g_live, (char *)msg, (int)recsize);
+            while (nb < 512) {
+                rc = tport_getmsg(&PickRegion, picklogo, 1, &plogo, &recsize,
+                                  (char *)msg, MAX_MSG - 1);
+                if (rc == GET_NONE) break;
+                if (ring_msg_ready(rc, InPickRingName) > 0) {
+                    msg[recsize] = '\0';
+                    live_refine_add_pick_msg(g_live, (char *)msg, (int)recsize);
+                }
+                nb++;
             }
+            if (nb >= 512) saturated = 1;
         }
-        if (tport_getmsg(&InRegion, getlogo, 1, &reclogo, &recsize,
-                         (char *)msg, MAX_MSG - 1) == GET_OK) {
-            double lat, lon, z, rms, gap;
-            int nph;
+        {
+            int nb = 0, rc;
+            while (nb < 32) {
+                rc = tport_getmsg(&InRegion, getlogo, 1, &reclogo, &recsize,
+                                  (char *)msg, MAX_MSG - 1);
+                if (rc == GET_NONE) break;
+                if (ring_msg_ready(rc, InRingName) > 0) {
+                    double lat, lon, z, rms, gap;
+                    int nph;
 
-            msg[recsize] = '\0';
-            if (arc_header((char *)msg, (int)recsize, &lat, &lon, &z, &nph,
-                           &rms, &gap) != 0) {
-                logit("et", "nlloc_ring: ARC malformado (len=%ld)\n", recsize);
-            } else if (!live_region_cb(NULL, lat, lon)) {
-                if (Debug >= 1)
-                    logit("t", "nlloc_ring: semilla fuera de region\n");
-            } else {
-                live_refine_seed(g_live, (char *)msg, (int)recsize,
-                                 (int)reclogo.mod);
+                    msg[recsize] = '\0';
+                    if (arc_header((char *)msg, (int)recsize, &lat, &lon, &z, &nph,
+                                   &rms, &gap) != 0) {
+                        logit("et", "nlloc_ring: ARC malformado (len=%ld)\n", recsize);
+                    } else if (!live_region_cb(NULL, lat, lon)) {
+                        if (Debug >= 1)
+                            logit("t", "nlloc_ring: semilla fuera de region\n");
+                    } else {
+                        live_refine_seed(g_live, (char *)msg, (int)recsize,
+                                         (int)reclogo.mod);
+                    }
+                }
+                nb++;
             }
+            if (nb >= 32) saturated = 1;
         }
-        if (ConfKey != -1 &&
-            tport_getmsg(&ConfRegion, getlogo, 1, &reclogo, &recsize,
-                         (char *)msg, MAX_MSG - 1) == GET_OK) {
-            msg[recsize] = '\0';
-            live_refine_prefer(g_live, (char *)msg, (int)recsize,
-                               (int)reclogo.mod);
+        if (ConfAttached) {
+            int nb = 0, rc;
+            while (nb < 32) {
+                rc = tport_getmsg(&ConfRegion, getlogo, 1, &reclogo, &recsize,
+                                  (char *)msg, MAX_MSG - 1);
+                if (rc == GET_NONE) break;
+                if (ring_msg_ready(rc, ConfRingName) > 0) {
+                    msg[recsize] = '\0';
+                    live_refine_prefer(g_live, (char *)msg, (int)recsize,
+                                       (int)reclogo.mod);
+                }
+                nb++;
+            }
+            if (nb >= 32) saturated = 1;
         }
         live_refine_tick(g_live, time(NULL));
         live_refine_prune(g_live, time(NULL));
-        sleep_ew(200);
+        sleep_ew(saturated ? 10 : 200);
     }
-    if (PickKey != -1) tport_detach(&PickRegion);
-    if (ConfKey != -1) tport_detach(&ConfRegion);
+    if (PickAttached) tport_detach(&PickRegion);
+    if (ConfAttached) tport_detach(&ConfRegion);
     if (g_live) {
         live_refine_free(g_live);
         g_live = NULL;

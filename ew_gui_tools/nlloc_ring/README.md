@@ -52,7 +52,7 @@ se compila como `libnlloc.a` a partir de los mismos objetos que usa
 | `OutRoot` | raíz de salida de NLLoc |
 | `WorkDir` | carpeta PROPIA del módulo (`../nlloc_ring`): ahí van `obs.nll`, `nll_ring.in` y `<OutRoot>.*` (crea `loc/` si falta). Las grillas de tiempos y las plantillas de control se referencian por ruta ABSOLUTA en `ModelBand`/`TtimeRoot`/`ControlFile` (sólo lectura) |
 | `GridFile` | `.grid` de `csnloc` (opcional): solo refina eventos en su bbox |
-| `MinPhases`, `MaxRMS`, `MaxGapDeg` | filtros de calidad de entrada **y** de la salida: una solución con `rms=99.99` (centinela de NLLoc), `nph < MinPhases` o `gap > MaxGapDeg` no se publica |
+| `MinPhases`, `MaxRMS`, `MaxGapDeg` | filtros de calidad de la **salida** (además `MinPhases` exige al menos ese nº de fases útiles reales en el ARC): una solución con `rms=99.99` (centinela de NLLoc), `nph < MinPhases`, `rms > MaxRMS` o `gap > MaxGapDeg` no se publica |
 | `FixedDepthKm` | profundidad **fija** (km); `<0` (default) = libre. NLLoc no la soporta nativa: se emula con `LOCGRID` de 2 nodos en z centrados en el valor y `LOCSEARCH OCT … init_num_cells_z=1` (receta oficial). La solución queda dentro de ±`FixDepthSpacingKm`/2, **no** en un valor exacto |
 | `FixDepthSpacingKm` | separación entre los 2 nodos z de la emulación (km, default 0.1 ⇒ ±0.05 km). `<=0` se sustituye por 0.1 con aviso |
 | `InPickRing` / `ConfRing` | `PICK_RING` / `HYPO_RING_REF2` (motor vivo) |

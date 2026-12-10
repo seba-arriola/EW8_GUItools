@@ -64,4 +64,49 @@
  * en ese tramo: BMAGI/TEMPI (124..129) siguen en blanco. */
 #define EWGUI_ARC_BMTYPI_OFF         122
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/* Normaliza YYYYMMDDHHMM + centesimas enteras I5 en una tarjeta de fase ARC
+ * (>= 50 bytes) con acarreo real de calendario cuando cs >= 6000, cs >= 10000
+ * o cs < 0, dejando siempre YYYYMMDDHHMMSS.ss con 00.00 <= SS.ss < 60.00.
+ * En tarjetas S con KSRK ('S' en 46 o 47), HYPOINVERSE actualiza KS(K)
+ * (cols 42-46, offset 41..45) al desplazar el minuto de origen (NSHIF). */
+static inline void ewgui_arc_normalize_phase_time(char *line)
+{
+    char sec[6], b[8], out[64];
+    struct tm t, out_tm;
+    time_t base_min, full_sec;
+    long long total_cs, rem_cs;
+    int use_s_col = (line[14] == 'S' && (line[46] == 'S' || line[47] == 'S'));
+
+    memcpy(sec, line + (use_s_col ? 41 : 29), 5);
+    sec[5] = '\0';
+    if (strchr(sec, '.')) return;
+
+    memset(&t, 0, sizeof(t));
+    memcpy(b, line + 17, 4); b[4] = '\0'; t.tm_year = atoi(b) - 1900;
+    memcpy(b, line + 21, 2); b[2] = '\0'; t.tm_mon  = atoi(b) - 1;
+    memcpy(b, line + 23, 2); b[2] = '\0'; t.tm_mday = atoi(b);
+    memcpy(b, line + 25, 2); b[2] = '\0'; t.tm_hour = atoi(b);
+    memcpy(b, line + 27, 2); b[2] = '\0'; t.tm_min  = atoi(b);
+    if (t.tm_year < 0) return;
+
+    base_min = timegm(&t);
+    total_cs = (long long)base_min * 100LL + strtoll(sec, NULL, 10);
+    full_sec = (time_t)(total_cs / 100LL);
+    rem_cs   = total_cs % 100LL;
+    if (rem_cs < 0) { full_sec -= 1; rem_cs += 100LL; }
+
+    if (!gmtime_r(&full_sec, &out_tm)) return;
+    snprintf(out, sizeof(out), "%04d%02d%02d%02d%02d%02d.%02lld",
+             out_tm.tm_year + 1900, out_tm.tm_mon + 1, out_tm.tm_mday,
+             out_tm.tm_hour, out_tm.tm_min, out_tm.tm_sec, rem_cs);
+    memcpy(line + 17, out, 17);
+    if (line[14] == 'S')
+        memcpy(line + 41, out + 12, 5);
+}
+
 #endif /* EWGUI_ARC_LAYOUT_H */

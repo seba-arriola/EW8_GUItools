@@ -531,8 +531,13 @@ int csnhypodbp_arc_build(const CsnhypodbpSolution *sol, int manual, char *out, s
     if (!sol || !out || outn < 512) return -1;
     memset(hdr, ' ', sizeof(hdr));
 
-    sec = (time_t)sol->otime;
-    frac = sol->otime - (double)sec;
+    {
+        /* Redondear al centesimo ANTES de gmtime: evita escribir "100" en las
+           centesimas cuando frac >= 0.995 (desplazaria la cabecera 1 byte). */
+        double ot = floor(sol->otime * 100.0 + 0.5) / 100.0;
+        sec = (time_t)floor(ot);
+        frac = ot - (double)sec;
+    }
     tm = gmtime(&sec);
     if (!tm) return -1;
     snprintf(t, sizeof(t), "%04d%02d%02d%02d%02d%02d%02d",
@@ -540,15 +545,17 @@ int csnhypodbp_arc_build(const CsnhypodbpSolution *sol, int manual, char *out, s
              tm->tm_hour, tm->tm_min, (int)tm->tm_sec, (int)(frac * 100.0 + 0.5));
     memcpy(hdr, t, 16);
     {
-        double a = fabs(sol->lat); int d = (int)a;
-        snprintf(t, sizeof(t), "%02d%c%04d", d, sol->lat < 0 ? 'S' : 'N',
-                 (int)((a - d) * 60.0 * 100.0 + 0.5));
+        int total_cm = (int)floor(fabs(sol->lat) * 6000.0 + 0.5);
+        int d = total_cm / 6000;
+        int cm = total_cm % 6000;
+        snprintf(t, sizeof(t), "%02d%c%04d", d, sol->lat < 0 ? 'S' : 'N', cm);
         memcpy(hdr + 16, t, 7);
     }
     {
-        double a = fabs(sol->lon); int d = (int)a;
-        snprintf(t, sizeof(t), "%03d%c%04d", d, sol->lon < 0 ? 'W' : 'E',
-                 (int)((a - d) * 60.0 * 100.0 + 0.5));
+        int total_cm = (int)floor(fabs(sol->lon) * 6000.0 + 0.5);
+        int d = total_cm / 6000;
+        int cm = total_cm % 6000;
+        snprintf(t, sizeof(t), "%03d%c%04d", d, sol->lon < 0 ? 'W' : 'E', cm);
         memcpy(hdr + 23, t, 8);
     }
     snprintf(t, sizeof(t), "%05d", (int)(sol->depth * 100.0 + 0.5)); memcpy(hdr + 31, t, 5);

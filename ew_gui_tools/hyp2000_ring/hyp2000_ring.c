@@ -24,6 +24,7 @@
 #include <time.h>
 #include <math.h>
 #include <unistd.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <errno.h>
 #include <sys/stat.h>
@@ -83,9 +84,15 @@ static int    LiveRecalcSec = 20;
 static int    LiveNRetry = 5;
 static int    LiveMaxIter = 3;         /* podas por corrida (0 = 1 pasada)   */
 static double LiveEventTTLSec = 600.0; /* ventana para reabrir un done (s)   */
+static int    EngineTimeoutSec = 120;  /* timeout de LOC en hijo (0 = sin)   */
+static char   ArcInFile[64]  = "arcIn";
+static char   ArcOutFile[64] = "arcOut";
+static time_t g_last_beat    = 0;
+static long   g_last_dt_ms   = 0;
 
 static SHM_INFO      InRegion, OutRegion, PickRegion, ConfRegion;
-static long          InKey = 0, OutKey = 0, PickKey = 0, ConfKey = 0;
+static long          InKey = -1, OutKey = -1, PickKey = -1, ConfKey = -1;
+static int           PickAttached = 0, ConfAttached = 0;
 static unsigned char MyInstId, MyModId;
 static unsigned char TypeHyp2000Arc, TypeHeartbeat, TypeError, TypePickSCNL;
 
@@ -135,6 +142,7 @@ static int read_config(const char *file)
         if      (k_its("MyModuleId"))   { str = k_str(); if (str) strncpy(MyModName, str, sizeof(MyModName)-1); }
         else if (k_its("InRing"))       { str = k_str(); if (str) strncpy(InRingName, str, sizeof(InRingName)-1); }
         else if (k_its("InPickRing"))   { str = k_str(); if (str) strncpy(InPickRingName, str, sizeof(InPickRingName)-1); }
+        else if (k_its("ConfRing"))     { str = k_str(); if (str) strncpy(ConfRingName, str, sizeof(ConfRingName)-1); }
         else if (k_its("OutRing"))      { str = k_str(); if (str) strncpy(OutRingName, str, sizeof(OutRingName)-1); }
         else if (k_its("StaFile"))      { str = k_str(); if (str) strncpy(StaFile, str, sizeof(StaFile)-1); }
         else if (k_its("TauTable"))     { str = k_str(); if (str) {
@@ -160,6 +168,7 @@ static int read_config(const char *file)
         else if (k_its("MaxRMS"))       MaxRMS = k_val();
         else if (k_its("MaxGapDeg"))    MaxGapDeg = k_val();
         else if (k_its("FixedDepthKm")) FixedDepthKm = k_val();
+        else if (k_its("EngineTimeoutSec")) EngineTimeoutSec = k_int();
         else continue;
 
         if (k_err()) { fprintf(stderr, "hyp2000_ring: error de config en '%s'\n", com); k_close(); return -1; }
@@ -346,15 +355,7 @@ static int arc_rewrite_id(char *arc, int len, const char *arc_in, int in_len)
             /* Fase. Normaliza el tiempo a SS.ss (el estandar Y2K lo pone en
                centesimas enteras SSCCC y csnhypodbp espera el punto). */
             memcpy(line, p, (size_t)(l < 114 ? l : 114));
-            {
-                char sec[6], buf[8];
-                memcpy(sec, line + 29, 5); sec[5] = '\0';
-                if (!strchr(sec, '.')) {
-                    int cs = atoi(sec);
-                    snprintf(buf, sizeof(buf), "%05.2f", cs / 100.0);
-                    memcpy(line + 29, buf, 5);
-                }
-            }
+            ewgui_arc_normalize_phase_time(line);
             memcpy(tmp + tlen, line, 114); tlen += 114; tmp[tlen++] = '\n';
 
             /* Continuacion de la fase ("$1" en 104-105). */
@@ -410,19 +411,64 @@ static int in_region(double lat, double lon)
             lon >= GLonMin && lon <= GLonMax);
 }
 
+static void status(unsigned char type, short ierr);
+
+static long monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+static const char *hypo_ires_str(int ires)
+{
+    switch (ires) {
+    case -12: return "hipocentro fijo sin semilla";
+    case -13: return "fase con tiempo fuera de ventana";
+    case -14: return "tarjeta de fase malformada";
+    case -15: return "estacion desconocida en fase";
+    case -16: return "demasiadas estaciones desconocidas";
+    case -17: return "demasiadas fases en el evento";
+    case -18: return "terminador ARC invalido";
+    case -19: return "tarjeta shadow malformada";
+    case -51: return "insuficientes lecturas con peso";
+    case -52: return "evento con menos de 3 picadas";
+    case -53: return "hipocentro empujado fuera de la red";
+    case -61: return "fichero de fases inexistente";
+    default:  return "rechazo de HYPOINVERSE";
+    }
+}
+
 /* ------------------------------------------------------------------------- */
 /* Arranque del motor: carga el .hyp y fija los ficheros de intercambio.     */
 /* ------------------------------------------------------------------------- */
 static int hypo_startup(void)
 {
     char msg[MAX_STR];
+    char linkname[64] = "";
+    int  used_link = 0, rc;
 
     if (CommandFile[0] == '\0') {
         logit("et", "hyp2000_ring: falta CommandFile en la config\n");
         return -1;
     }
-    snprintf(msg, sizeof(msg), "@%s", CommandFile);
-    if (callHypo(msg))               return -1;   /* startup (.hyp)      */
+    /* HYPOINVERSE limita los comandos a CHARACTER*80 (hycmd.for:17 y wrapper).
+       Si la ruta al .hyp es larga, creamos un symlink corto en WorkDir. */
+    if (strlen(CommandFile) > 70) {
+        snprintf(linkname, sizeof(linkname), "cmd_%d.hyp", (int)getpid());
+        unlink(linkname);
+        if (symlink(CommandFile, linkname) == 0) {
+            snprintf(msg, sizeof(msg), "@%s", linkname);
+            used_link = 1;
+        } else {
+            snprintf(msg, sizeof(msg), "@%s", CommandFile);
+        }
+    } else {
+        snprintf(msg, sizeof(msg), "@%s", CommandFile);
+    }
+    rc = callHypo(msg);              /* startup (.hyp)      */
+    if (used_link) unlink(linkname);
+    if (rc)                          return -1;
     /* Profundidad fija: se emite DESPUES del .hyp, asi pisa su `ZTR <z> F`.
        El 2.o token `T` fija DEPFIXA (todas las profundidades de esta corrida). */
     if (FixedDepthKm >= 0.0) {
@@ -431,9 +477,11 @@ static int hypo_startup(void)
     }
     if (callHypo("200 T 1900 0"))    return -1;   /* formatos Y2K        */
     if (callHypo("COP 5"))           return -1;   /* ARC entrada+shadow  */
-    if (callHypo("PHS 'arcIn'"))     return -1;   /* fichero de fases    */
+    snprintf(msg, sizeof(msg), "PHS '%s'", ArcInFile);
+    if (callHypo(msg))               return -1;   /* fichero de fases    */
     if (callHypo("CAR 3"))           return -1;   /* ARC salida+shadow   */
-    if (callHypo("ARC 'arcOut'"))    return -1;   /* archivo de salida   */
+    snprintf(msg, sizeof(msg), "ARC '%s'", ArcOutFile);
+    if (callHypo(msg))               return -1;   /* archivo de salida   */
     if (callHypo("SUM 'none'"))      return -1;   /* sin summary         */
     return 0;
 }
@@ -441,16 +489,24 @@ static int hypo_startup(void)
 /* ------------------------------------------------------------------------- */
 /* Localiza un ARC: escribe arcIn, corre LOC y lee arcOut.                    */
 /* ------------------------------------------------------------------------- */
+#define HYPO_WHY(...) do { if (why && whyn) snprintf(why, whyn, __VA_ARGS__); } while (0)
+
 static int hypo_locate(const char *arc_in, int in_len,
-                       char *arc_out, int *out_len)
+                       char *arc_out, int *out_len,
+                       char *why, size_t whyn)
 {
     FILE *fp;
     size_t n;
     pid_t pid;
-    int   status = 0;
+    int   wstatus = 0;
+    long  t0_ms;
 
-    fp = fopen("arcIn", "w");
-    if (!fp) { logit("et", "hyp2000_ring: no se pudo escribir arcIn\n"); return -1; }
+    fp = fopen(ArcInFile, "w");
+    if (!fp) {
+        HYPO_WHY("no se pudo escribir %s", ArcInFile);
+        logit("et", "hyp2000_ring: no se pudo escribir %s\n", ArcInFile);
+        return -1;
+    }
     /* La linea 1 (resumen) de un ARC viejo puede traer el modelo de velocidades
        en EWGUI_ARC_VMODEL_LEGACY_OFF.., justo donde HYPOINVERSE lee magnitudes
        (FORMAT 1212: A1,F3.2,F3.1) -> aborta con "Bad value during floating point
@@ -479,14 +535,20 @@ static int hypo_locate(const char *arc_in, int in_len,
 
     /* Vaciar arcOut: si LOC no lo reescribe (evento abandonado) no habra salida
        y no reutilizamos el ARC del evento anterior. */
-    fp = fopen("arcOut", "w");
+    fp = fopen(ArcOutFile, "w");
     if (fp) fclose(fp);
+
+    t0_ms = monotonic_ms();
 
     /* LOC en un proceso HIJO: HYPOINVERSE puede llamar exit()/abort() con
        eventos degenerados (p.ej. "only N readings"); asi el modulo no muere.
        El hijo hereda el motor ya inicializado (hypo_startup() en el padre). */
     pid = fork();
-    if (pid < 0) { logit("et", "hyp2000_ring: fork fallo\n"); return -1; }
+    if (pid < 0) {
+        HYPO_WHY("fork fallo");
+        logit("et", "hyp2000_ring: fork fallo\n");
+        return -1;
+    }
     if (pid == 0) {
         int ret = 0;
         /* LOC escribe su ARC en arcOut; su chachara de stdout (p.ej.
@@ -495,25 +557,71 @@ static int hypo_locate(const char *arc_in, int in_len,
         if (freopen("/dev/null", "w", stdout) == NULL)
             fprintf(stderr, "hyp2000_ring: no pude silenciar stdout\n");
         hypoinv_wrapper("LOC", &ret);
+        if (ret < 0) {
+            struct stat st;
+            if (stat(ArcOutFile, &st) != 0 || st.st_size == 0) {
+                int code = 100 + ((-ret < 120) ? -ret : 120);
+                _exit(code);
+            }
+        }
         _exit(0);
     }
-    if (waitpid(pid, &status, 0) < 0) {
-        logit("et", "hyp2000_ring: waitpid fallo\n");
-        return -1;
+    for (;;) {
+        pid_t w = waitpid(pid, &wstatus, WNOHANG);
+        if (w == pid) break;
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            HYPO_WHY("waitpid fallo");
+            logit("et", "hyp2000_ring: waitpid fallo\n");
+            return -1;
+        }
+        if (OutKey != -1 && HeartbeatInt > 0 &&
+            time(NULL) - g_last_beat >= HeartbeatInt) {
+            g_last_beat = time(NULL);
+            status(TypeHeartbeat, 0);
+        }
+        if (EngineTimeoutSec > 0 &&
+            monotonic_ms() - t0_ms > (long)EngineTimeoutSec * 1000L) {
+            kill(pid, SIGKILL);
+            (void)waitpid(pid, &wstatus, 0);
+            HYPO_WHY("timeout del motor (%d s)", EngineTimeoutSec);
+            logit("et", "hyp2000_ring: timeout de LOC (%d s); evento descartado\n",
+                  EngineTimeoutSec);
+            return -1;
+        }
+        sleep_ew(20);
     }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        logit("et", "hyp2000_ring: LOC termino anormalmente (status=0x%x); evento descartado\n",
-              (unsigned)status);
+    g_last_dt_ms = monotonic_ms() - t0_ms;
+
+    if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
+        if (WIFEXITED(wstatus) && WEXITSTATUS(wstatus) >= 100) {
+            int ires = -((int)WEXITSTATUS(wstatus) - 100);
+            HYPO_WHY("%s (ret=%d)", hypo_ires_str(ires), ires);
+            if (Debug >= 1)
+                logit("t", "hyp2000_ring: LOC rechazo evento: %s (ret=%d)\n",
+                      hypo_ires_str(ires), ires);
+        } else {
+            HYPO_WHY("LOC termino anormalmente (status=0x%x)", (unsigned)wstatus);
+            logit("et", "hyp2000_ring: LOC termino anormalmente (status=0x%x); evento descartado\n",
+                  (unsigned)wstatus);
+        }
         return -1;
     }
 
-    fp = fopen("arcOut", "r");
-    if (!fp) { logit("et", "hyp2000_ring: no se pudo leer arcOut\n"); return -1; }
+    fp = fopen(ArcOutFile, "r");
+    if (!fp) {
+        HYPO_WHY("no se pudo leer %s", ArcOutFile);
+        logit("et", "hyp2000_ring: no se pudo leer %s\n", ArcOutFile);
+        return -1;
+    }
     n = fread(arc_out, 1, MAX_ARC - 1, fp);
     fclose(fp);
     arc_out[n] = '\0';
     *out_len = (int)n;
-    if (n == 0) return -1;   /* evento abandonado: sin ARC de salida */
+    if (n == 0) {
+        HYPO_WHY("evento abandonado por HYPOINVERSE (arcOut vacio)");
+        return -1;
+    }
     return 0;
 }
 
@@ -576,9 +684,15 @@ static int mkdir_p(const char *path)
 static int live_locate_cb(void *ud, const char *in, int in_len,
                           char *out, int out_cap, int *out_len)
 {
+    char why[256] = "";
+    int rc;
+
     (void)ud;
     (void)out_cap;
-    return hypo_locate(in, in_len, out, out_len);
+    rc = hypo_locate(in, in_len, out, out_len, why, sizeof(why));
+    if (rc != 0 && Debug >= 1 && why[0])
+        logit("t", "hyp2000_ring: %s\n", why);
+    return rc;
 }
 
 static int live_rewrite_cb(void *ud, char *arc, int cap, int len,
@@ -600,7 +714,7 @@ static int live_publish_cb(void *ud, const char *in, int in_len,
     logo.type   = TypeHyp2000Arc;
     if (tport_putmsg(&OutRegion, &logo, (long)out_len, (char *)out) != PUT_OK)
         return -1;
-    log_result("hyp2000_ring", in, in_len, out, out_len, 0);
+    log_result("hyp2000_ring", in, in_len, out, out_len, g_last_dt_ms);
     return 0;
 }
 
@@ -626,12 +740,27 @@ static int live_start(void)
     ops.recalc_sec    = LiveRecalcSec;
     ops.max_iter      = LiveMaxIter;
     ops.n_retry       = LiveNRetry;
-    ops.max_events    = 8;
+    ops.max_events    = 64;
     ops.debug         = Debug;
     ops.event_ttl_sec = LiveEventTTLSec;
     ops.tag           = "hyp2000_ring";
     g_live = live_refine_new(&ops);
     return g_live ? 0 : -1;
+}
+
+static int ring_msg_ready(int rc, const char *ring)
+{
+    if (rc == GET_OK) return 1;
+    if (rc == GET_MISS || rc == GET_MISS_LAPPED ||
+        rc == GET_MISS_SEQGAP || rc == GET_NOTRACK) {
+        logit("t", "hyp2000_ring: aviso tport_getmsg rc=%d en %s\n", rc, ring);
+        return 1;
+    }
+    if (rc == GET_TOOBIG) {
+        logit("et", "hyp2000_ring: mensaje demasiado grande en %s\n", ring);
+        return -1;
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -641,7 +770,6 @@ int main(int argc, char **argv)
     MSG_LOGO     getlogo[1];
     long         recsize;
     unsigned char msg[MAX_MSG];
-    time_t       timeLastBeat;
     pid_t        MyPid = getpid();
 
     if (argc < 2 || argc > 3) {
@@ -672,39 +800,52 @@ int main(int argc, char **argv)
     /* Log. */
     logit_init(argv[1], 0, 256, LogFile);
 
-    /* Modo offline: hyp2000_ring <config.d> <arcfile> -> ARC refinado a stdout. */
+    /* Modo offline: hyp2000_ring <config.d> <arcfile> -> ARC refinado a stdout.
+       Usa arcIn/arcOut con sufijo PID para no colisionar con el demonio vivo. */
     if (argc == 3) {
         static char in[MAX_ARC], out[MAX_ARC];
+        char  why[256] = "";
         FILE *fp = fopen(argv[2], "r");
-        int   n, on = 0;
+        int   n, on = 0, rc_exit = 2;
         if (!fp) { fprintf(stderr, "hyp2000_ring: no se pudo abrir %s\n", argv[2]); return 1; }
         n = (int)fread(in, 1, sizeof(in) - 1, fp);
         fclose(fp);
         in[n] = '\0';
-        if (hypo_startup() != 0) { fprintf(stderr, "hyp2000_ring: arranque de hypoinverse fallo\n"); return 1; }
-        if (hypo_locate(in, n, out, &on) == 0 && on > 0) {
+        snprintf(ArcInFile,  sizeof(ArcInFile),  "arcIn.%d",  (int)MyPid);
+        snprintf(ArcOutFile, sizeof(ArcOutFile), "arcOut.%d", (int)MyPid);
+        if (hypo_startup() != 0) {
+            remove(ArcInFile);
+            remove(ArcOutFile);
+            fprintf(stderr, "hyp2000_ring: arranque de hypoinverse fallo\n");
+            return 1;
+        }
+        if (hypo_locate(in, n, out, &on, why, sizeof(why)) == 0 && on > 0) {
             LiveLocCheckCfg lc;
             LiveLocCheck    chk;
 
             on = arc_rewrite_id(out, on, in, n);
             if (on <= 0) {
                 fprintf(stderr, "hyp2000_ring: ARC no reescrito\n");
-                return 2;
+            } else {
+                memset(&lc, 0, sizeof(lc));
+                lc.min_phases  = MinPhases;
+                lc.max_rms     = MaxRMS;
+                lc.max_gap_deg = MaxGapDeg;
+                if (live_check_arc(out, on, &lc, &chk) != 0 || !chk.ok) {
+                    fprintf(stderr, "hyp2000_ring: salida invalida: %s\n", chk.why);
+                } else {
+                    log_result("hyp2000_ring", in, n, out, on, g_last_dt_ms);
+                    fwrite(out, 1, (size_t)on, stdout);
+                    rc_exit = 0;
+                }
             }
-            memset(&lc, 0, sizeof(lc));
-            lc.min_phases  = MinPhases;
-            lc.max_rms     = MaxRMS;
-            lc.max_gap_deg = MaxGapDeg;
-            if (live_check_arc(out, on, &lc, &chk) != 0 || !chk.ok) {
-                fprintf(stderr, "hyp2000_ring: salida invalida: %s\n", chk.why);
-                return 2;
-            }
-            log_result("hyp2000_ring", in, n, out, on, 0);
-            fwrite(out, 1, (size_t)on, stdout);
-            return 0;
+        } else {
+            fprintf(stderr, "hyp2000_ring: sin localizacion%s%s\n",
+                    why[0] ? ": " : "", why);
         }
-        fprintf(stderr, "hyp2000_ring: sin localizacion\n");
-        return 2;
+        remove(ArcInFile);
+        remove(ArcOutFile);
+        return rc_exit;
     }
 
     /* IDs y tipos. */
@@ -756,28 +897,39 @@ int main(int argc, char **argv)
     /* Anillos. */
     tport_attach(&InRegion, InKey);
     tport_attach(&OutRegion, OutKey);
+
+    /* Region opcional. */
+    if (GridFile[0] != '\0') load_grid_bbox(GridFile);
+
+    /* Arranque del motor. */
+    if (hypo_startup() != 0) {
+        if (LiveTTReady) TTModel_Free(&LiveTT);
+        tport_detach(&InRegion);
+        tport_detach(&OutRegion);
+        logit("et", "hyp2000_ring: arranque de hypoinverse fallo\n");
+        return 1;
+    }
     if (LiveUsage) {
         PickKey = GetKey(InPickRingName);
         if (PickKey == -1) {
             logit("et", "hyp2000_ring: anillo de picks invalido <%s>; vivo off\n",
                   InPickRingName);
             LiveUsage = 0;
+        } else if (GetType("TYPE_PICK_SCNL", &TypePickSCNL) != 0) {
+            logit("et", "hyp2000_ring: GetType PICK_SCNL fallo; vivo off\n");
+            LiveUsage = 0;
+        } else if (live_start() != 0) {
+            logit("e", "hyp2000_ring: no se pudo iniciar el motor vivo\n");
+            LiveUsage = 0;
         } else {
             tport_attach(&PickRegion, PickKey);
+            PickAttached = 1;
+            ConfKey = GetKey(ConfRingName);
+            if (ConfKey != -1) {
+                tport_attach(&ConfRegion, ConfKey);
+                ConfAttached = 1;
+            }
         }
-        if (GetType("TYPE_PICK_SCNL", &TypePickSCNL) != 0) LiveUsage = 0;
-        ConfKey = GetKey(ConfRingName);
-        if (ConfKey != -1) tport_attach(&ConfRegion, ConfKey);
-    }
-
-    /* Region opcional. */
-    if (GridFile[0] != '\0') load_grid_bbox(GridFile);
-
-    /* Arranque del motor. */
-    if (hypo_startup() != 0) { logit("et", "hyp2000_ring: arranque de hypoinverse fallo\n"); return 1; }
-    if (LiveUsage && live_start() != 0) {
-        logit("e", "hyp2000_ring: no se pudo iniciar el motor vivo\n");
-        LiveUsage = 0;
     }
     if (LiveUsage) {
         logit("t", "hyp2000_ring: vivo live_usage=1 recalc=%ds n_retry=%d "
@@ -794,69 +946,89 @@ int main(int argc, char **argv)
     getlogo[0].mod    = MOD_WILDCARD;
     getlogo[0].type   = TypeHyp2000Arc;
 
-    timeLastBeat = time(NULL);
+    g_last_beat = time(NULL);
 
     while (tport_getflag(&OutRegion) != TERMINATE &&
            tport_getflag(&OutRegion) != MyPid) {
+        int saturated = 0;
 
-        if (time(NULL) - timeLastBeat >= HeartbeatInt) {
-            timeLastBeat = time(NULL);
+        if (time(NULL) - g_last_beat >= HeartbeatInt) {
+            g_last_beat = time(NULL);
             status(TypeHeartbeat, 0);
         }
 
         if (LiveUsage) {
             MSG_LOGO picklogo[1];
             MSG_LOGO plogo;
+            int nb = 0, rc;
 
             picklogo[0].instid = INST_WILDCARD;
             picklogo[0].mod    = MOD_WILDCARD;
             picklogo[0].type   = TypePickSCNL;
 
-            if (tport_getmsg(&PickRegion, picklogo, 1, &plogo, &recsize,
-                             (char *)msg, MAX_MSG - 1) == GET_OK) {
-                msg[recsize] = '\0';
-                live_refine_add_pick_msg(g_live, (char *)msg, (int)recsize);
-            }
-
-            if (tport_getmsg(&InRegion, getlogo, 1, &reclogo, &recsize,
-                             (char *)msg, MAX_MSG - 1) == GET_OK) {
-                double lat, lon, z, rms, gap;
-                int    nph;
-
-                msg[recsize] = '\0';
-                if (arc_header((char *)msg, (int)recsize, &lat, &lon, &z,
-                               &nph, &rms, &gap) != 0) {
-                    logit("et", "hyp2000_ring: ARC malformado (len=%ld)\n", recsize);
-                } else if (!in_region(lat, lon)) {
-                    /* La semilla puede traer pocas fases: MinPhases se aplica
-                       a la SALIDA. El locator asocia despues todas las P/S. */
-
-                    if (Debug >= 1)
-                        logit("t", "hyp2000_ring: semilla fuera de region\n");
-                } else {
-                    live_refine_seed(g_live, (char *)msg, (int)recsize,
-                                     (int)reclogo.mod);
+            while (nb < 512) {
+                rc = tport_getmsg(&PickRegion, picklogo, 1, &plogo, &recsize,
+                                  (char *)msg, MAX_MSG - 1);
+                if (rc == GET_NONE) break;
+                if (ring_msg_ready(rc, InPickRingName) > 0) {
+                    msg[recsize] = '\0';
+                    live_refine_add_pick_msg(g_live, (char *)msg, (int)recsize);
                 }
+                nb++;
             }
+            if (nb >= 512) saturated = 1;
 
-            if (ConfKey != -1 &&
-                tport_getmsg(&ConfRegion, getlogo, 1, &reclogo, &recsize,
-                             (char *)msg, MAX_MSG - 1) == GET_OK) {
-                msg[recsize] = '\0';
-                live_refine_prefer(g_live, (char *)msg, (int)recsize,
-                                   (int)reclogo.mod);
+            nb = 0;
+            while (nb < 32) {
+                rc = tport_getmsg(&InRegion, getlogo, 1, &reclogo, &recsize,
+                                  (char *)msg, MAX_MSG - 1);
+                if (rc == GET_NONE) break;
+                if (ring_msg_ready(rc, InRingName) > 0) {
+                    double lat, lon, z, rms, gap;
+                    int    nph;
+
+                    msg[recsize] = '\0';
+                    if (arc_header((char *)msg, (int)recsize, &lat, &lon, &z,
+                                   &nph, &rms, &gap) != 0) {
+                        logit("et", "hyp2000_ring: ARC malformado (len=%ld)\n", recsize);
+                    } else if (!in_region(lat, lon)) {
+                        if (Debug >= 1)
+                            logit("t", "hyp2000_ring: semilla fuera de region\n");
+                    } else {
+                        live_refine_seed(g_live, (char *)msg, (int)recsize,
+                                         (int)reclogo.mod);
+                    }
+                }
+                nb++;
+            }
+            if (nb >= 32) saturated = 1;
+
+            if (ConfAttached) {
+                nb = 0;
+                while (nb < 32) {
+                    rc = tport_getmsg(&ConfRegion, getlogo, 1, &reclogo, &recsize,
+                                      (char *)msg, MAX_MSG - 1);
+                    if (rc == GET_NONE) break;
+                    if (ring_msg_ready(rc, ConfRingName) > 0) {
+                        msg[recsize] = '\0';
+                        live_refine_prefer(g_live, (char *)msg, (int)recsize,
+                                           (int)reclogo.mod);
+                    }
+                    nb++;
+                }
+                if (nb >= 32) saturated = 1;
             }
 
             live_refine_tick(g_live, time(NULL));
             live_refine_prune(g_live, time(NULL));
         }
 
-        sleep_ew(200);
+        sleep_ew(saturated ? 10 : 200);
     }
 
-    if (LiveUsage) {
-        tport_detach(&PickRegion);
-        if (ConfKey != -1) tport_detach(&ConfRegion);
+    if (PickAttached) tport_detach(&PickRegion);
+    if (ConfAttached) tport_detach(&ConfRegion);
+    if (g_live) {
         live_refine_free(g_live);
         g_live = NULL;
     }
