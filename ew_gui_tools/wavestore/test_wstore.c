@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "wstore.h"
 #include "wstore_writer.h"
+#include "wstore_internal.h"
 
 #include <dirent.h>
 #include <math.h>
@@ -149,6 +150,174 @@ int main(void)
         wstore_trace_free(&tr);
         wstore_close(s);
         (void)tmid;
+    }
+
+    /* --- H1: wstore_seg_overlaps rechaza .idx / fechas falsas y nsamp=51 -- */
+    {
+        int32_t p51[51];
+        CHECK(wstore_seg_overlaps("20231114.ws",  t0, t0 + 10.0) == 1);
+        CHECK(wstore_seg_overlaps("20231114.idx", t0, t0 + 10.0) == 0);
+        CHECK(wstore_seg_overlaps("20231114.ws.bak", t0, t0 + 10.0) == 0);
+        CHECK(wstore_seg_overlaps("20230231.ws",  1677628800.0, 1678000000.0) == 0);
+
+        for (int i = 0; i < 51; i++) p51[i] = 700 + i;
+        CHECK(wstore_writer_open(&w, root, "ABC", "CX", "--", "HHE") == 0);
+        for (int k = 0; k < 40; k++) {
+            mkrec(&h, "ABC", "CX", "--", "HHE", t0 + (double)k * 51.0 / rate, rate, 51);
+            CHECK(wstore_writer_append(w, &h, p51) == 0);
+        }
+        wstore_writer_close(w);
+
+        CHECK(wstore_open(&s, root, &o) == 0);
+        memset(&tr, 0, sizeof(tr));
+        CHECK(wstore_get(s, "ABC", "CX", "HHE", "--", t0, t0 + 30.0, &tr) == 0);
+        CHECK(tr.n == 40 * 51);
+        ok = 1;
+        for (int k = 0; k < 40; k++)
+            for (int i = 0; i < 51; i++)
+                if (tr.samples[k * 51 + i] != 700 + i) ok = 0;
+        CHECK(ok);
+        wstore_trace_free(&tr);
+        wstore_close(s);
+    }
+
+    /* --- H2/H3: endianness s4/s2 y proteccion contra paquetes truncados -- */
+    {
+        TRACE2_HEADER hb;
+        uint32_t      raw_s4[4];
+        uint16_t      raw_s2[4];
+        int32_t      *out_s = NULL;
+        int32_t       exp4[4] = { 1, -2, 300000, -400000 };
+        int16_t       exp2[4] = { 12, -345, 32000, -32000 };
+
+        mkrec(&hb, "ABC", "CX", "--", "HHZ", t0, rate, 4);
+        memcpy(hb.datatype, "s4", 3);
+        wstore_swap_header(&hb);   /* simula paquete SPARC big-endian del ring */
+        for (int i = 0; i < 4; i++) raw_s4[i] = __builtin_bswap32((uint32_t)exp4[i]);
+
+        /* Truncado (15 bytes < 4*4): debe fallar sin leer fuera */
+        {
+            TRACE2_HEADER htrunc = hb;
+            CHECK(wstore_normalize_packet(&htrunc, raw_s4, 15, &out_s) < 0);
+            CHECK(out_s == NULL);
+        }
+        CHECK(wstore_normalize_packet(&hb, raw_s4, sizeof(raw_s4), &out_s) == 0);
+        CHECK(hb.nsamp == 4 && memcmp(hb.datatype, "i4", 2) == 0);
+        for (int i = 0; i < 4; i++) CHECK(out_s[i] == exp4[i]);
+        free(out_s);
+        out_s = NULL;
+
+        mkrec(&hb, "ABC", "CX", "--", "HHZ", t0, rate, 4);
+        memcpy(hb.datatype, "s2", 3);
+        wstore_swap_header(&hb);
+        for (int i = 0; i < 4; i++) {
+            uint16_t u = (uint16_t)exp2[i];
+            raw_s2[i] = (uint16_t)((u >> 8) | (u << 8));
+        }
+        CHECK(wstore_normalize_packet(&hb, raw_s2, sizeof(raw_s2), &out_s) == 0);
+        for (int i = 0; i < 4; i++) CHECK(out_s[i] == (int32_t)exp2[i]);
+        free(out_s);
+    }
+
+    /* --- H6: rechazo de NaN / samprate<=0 y endtime con nsamp == 1 ------- */
+    {
+        int32_t one = 42;
+        CHECK(wstore_writer_open(&w, root, "ABC", "CX", "--", "BHZ") == 0);
+        mkrec(&h, "ABC", "CX", "--", "BHZ", NAN, rate, 10);
+        CHECK(wstore_writer_append(w, &h, s1) < 0);
+        mkrec(&h, "ABC", "CX", "--", "BHZ", t0, 0.0, 10);
+        CHECK(wstore_writer_append(w, &h, s1) < 0);
+        mkrec(&h, "ABC", "CX", "--", "BHZ", t0, -50.0, 10);
+        CHECK(wstore_writer_append(w, &h, s1) < 0);
+
+        mkrec(&h, "ABC", "CX", "--", "BHZ", t0, rate, 1);
+        h.endtime = NAN;   /* debe recalcularse a starttime */
+        CHECK(wstore_writer_append(w, &h, &one) == 0);
+        wstore_writer_close(w);
+
+        CHECK(wstore_open(&s, root, &o) == 0);
+        memset(&tr, 0, sizeof(tr));
+        CHECK(wstore_get(s, "ABC", "CX", "BHZ", "--", t0 - 1.0, t0 + 1.0, &tr) == 0);
+        CHECK(tr.n == 1 && tr.samples[0] == 42);
+        wstore_trace_free(&tr);
+        wstore_close(s);
+    }
+
+    /* --- H5: recuperacion tras crash con cola truncada y h.count > 0 ------ */
+    {
+        char         segpath[1500];
+        FILE        *fp;
+        struct stat  sb;
+        int32_t      p10[10];
+        TRACE2_HEADER hr;
+        int          seq_count = 0;
+
+        for (int i = 0; i < 10; i++) p10[i] = 100 + i;
+        CHECK(wstore_writer_open(&w, root, "ABC", "CX", "--", "LHZ") == 0);
+        for (int k = 0; k < 3; k++) {
+            mkrec(&h, "ABC", "CX", "--", "LHZ", t0 + (double)k * 10.0 / rate, rate, 10);
+            CHECK(wstore_writer_append(w, &h, p10) == 0);
+        }
+        /* Prueba tambien suspend + reanudacion transparente */
+        wstore_writer_suspend(w);
+        mkrec(&h, "ABC", "CX", "--", "LHZ", t0 + 30.0 / rate, rate, 10);
+        CHECK(wstore_writer_append(w, &h, p10) == 0);
+        wstore_writer_close(w);
+
+        /* Anexa 73 bytes truncados al final del .ws (simula SIGKILL en fwrite) */
+        CHECK(wstore_segment_path(segpath, sizeof(segpath), root, "ABC", "CX", "--", "LHZ", t0) == 0);
+        fp = fopen(segpath, "ab");
+        CHECK(fp != NULL);
+        if (fp) {
+            char junk[73];
+            memset(junk, 0x55, sizeof(junk));
+            CHECK(fwrite(junk, 1, sizeof(junk), fp) == sizeof(junk));
+            fclose(fp);
+        }
+
+        /* Reabrir debe detectar seg_size != expected, truncar los 73 bytes y anexar limpio */
+        CHECK(wstore_writer_open(&w, root, "ABC", "CX", "--", "LHZ") == 0);
+        mkrec(&h, "ABC", "CX", "--", "LHZ", t0 + 40.0 / rate, rate, 10);
+        CHECK(wstore_writer_append(w, &h, p10) == 0);
+        wstore_writer_close(w);
+
+        CHECK(stat(segpath, &sb) == 0);
+        CHECK(sb.st_size == 5 * wstore_record_size(10));
+
+        /* El .ws debe seguir siendo 100% legible secuencialmente sin .idx */
+        fp = fopen(segpath, "rb");
+        CHECK(fp != NULL);
+        if (fp) {
+            int32_t tmp[10];
+            while (fread(&hr, sizeof(hr), 1, fp) == 1) {
+                CHECK(hr.nsamp == 10);
+                CHECK(fread(tmp, sizeof(int32_t), 10, fp) == 10);
+                seq_count++;
+            }
+            fclose(fp);
+        }
+        CHECK(seq_count == 5);
+    }
+
+    /* --- H8: solapes con igual starttime ("el ultimo escrito gana") y rangos invalidos */
+    {
+        int32_t a10[10], b10[10];
+        for (int i = 0; i < 10; i++) { a10[i] = 111; b10[i] = 999; }
+        CHECK(wstore_writer_open(&w, root, "ABC", "CX", "--", "HNZ") == 0);
+        mkrec(&h, "ABC", "CX", "--", "HNZ", t0, rate, 10);
+        CHECK(wstore_writer_append(w, &h, a10) == 0);
+        /* Retransmision SeedLink con el MISMO starttime: debe ganar b10 (999) */
+        CHECK(wstore_writer_append(w, &h, b10) == 0);
+        wstore_writer_close(w);
+
+        CHECK(wstore_open(&s, root, &o) == 0);
+        memset(&tr, 0, sizeof(tr));
+        CHECK(wstore_get(s, "ABC", "CX", "HNZ", "--", t0 + 10.0, t0, &tr) < 0);
+        CHECK(wstore_get(s, "ABC", "CX", "HNZ", "--", NAN, t0 + 1.0, &tr) < 0);
+        CHECK(wstore_get(s, "ABC", "CX", "HNZ", "--", t0, t0 + 1.0, &tr) == 0);
+        CHECK(tr.n == 10 && tr.samples[0] == 999 && tr.samples[9] == 999);
+        wstore_trace_free(&tr);
+        wstore_close(s);
     }
 
     free(s1); free(s2); free(s3);

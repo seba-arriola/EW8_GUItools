@@ -8,7 +8,7 @@ typedef struct {
     char module_id[32];       /* MyModuleId (MOD_WSTORE)        */
     char channel_filter_file[512]; /* ChannelFilterFile (opcional); "" = sin filtro */
     long retention_days;      /* RetentionDays (7)              */
-    int  reorder_ms;          /* ReorderMs (0)                  */
+    int  reorder_ms;          /* ReorderMs (0, reservado sin efecto: el desorden se absorbe en .idx) */
     int  heartbeat_int;       /* HeartbeatInt (30)              */
     int  log_file;            /* LogFile (1)                    */
     int  ingest_shards;       /* IngestShards (4)               */

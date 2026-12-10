@@ -69,7 +69,7 @@ static int seg_at(const char *dir, int ago, const char *ext)
 static void feed_chans(WStoreIngest *ing, int nch, int nrec, int per, double rate, double t0)
 {
     for (int c = 0; c < nch; c++) {
-        char    chan[8], sta[8];
+        char    chan[4], sta[7];
         int32_t buf[per];
         snprintf(chan, sizeof(chan), "HH%c", 'Z' - c);
         snprintf(sta, sizeof(sta), "ST%02d", c);
@@ -77,9 +77,9 @@ static void feed_chans(WStoreIngest *ing, int nch, int nrec, int per, double rat
             TRACE2_HEADER h;
             for (int i = 0; i < per; i++) buf[i] = c * 100000 + k * per + i + 1;
             memset(&h, 0, sizeof(h));
-            snprintf(h.sta, sizeof(h.sta), "%s", sta);
+            memcpy(h.sta, sta, sizeof(h.sta));
             snprintf(h.net, sizeof(h.net), "CX");
-            snprintf(h.chan, sizeof(h.chan), "%s", chan);
+            memcpy(h.chan, chan, sizeof(h.chan));
             snprintf(h.loc, sizeof(h.loc), "--");
             h.starttime = t0 + (double)k * per / rate;
             h.samprate = rate;
@@ -237,6 +237,121 @@ int main(void)
 
         wstore_ingest_close(ping);
         rm_tree(proot);
+    }
+
+    /* --- Escenario 4 (H4): loc "" vs "--" + espacios caen en el MISMO shard/writer */
+    {
+        char          lroot[] = "/tmp/wstore_ingest_loc_XXXXXX";
+        char          scnl[8][WSTORE_SCNL_LEN];
+        WStoreConfig  lcfg;
+        WStoreIngest *ling = NULL;
+        WStore       *ls = NULL;
+        WStoreTrace   tr;
+        const char   *locs[3] = { "", "--", " " };
+        const char   *stas[3] = { "ST99", " ST99", "ST99 " };
+        int32_t       buf[10];
+
+        if (!mkdtemp(lroot)) { perror("mkdtemp"); return 1; }
+        memset(&lcfg, 0, sizeof(lcfg));
+        snprintf(lcfg.root, sizeof(lcfg.root), "%s", lroot);
+        lcfg.ingest_shards = 4;
+
+        CHECK(wstore_ingest_open(&ling, &lcfg) == 0);
+        for (int k = 0; k < 60; k++) {
+            TRACE2_HEADER h;
+            for (int i = 0; i < 10; i++) buf[i] = k * 10 + i + 1;
+            memset(&h, 0, sizeof(h));
+            snprintf(h.sta,  sizeof(h.sta),  "%s", stas[k % 3]);
+            snprintf(h.net,  sizeof(h.net),  "CX");
+            snprintf(h.chan, sizeof(h.chan), "HHZ");
+            snprintf(h.loc,  sizeof(h.loc),  "%s", locs[k % 3]);
+            h.starttime = t0 + (double)k * 10.0 / rate;
+            h.samprate  = rate;
+            h.nsamp     = 10;
+            memcpy(h.datatype, "i4", 3);
+            CHECK(wstore_ingest_feed(ling, &h, buf) == 0);
+        }
+        /* SCNL malicioso con '../' debe rechazarse y contarse en dropped */
+        {
+            TRACE2_HEADER hbad;
+            memset(&hbad, 0, sizeof(hbad));
+            snprintf(hbad.sta, sizeof(hbad.sta), "../x");
+            snprintf(hbad.net, sizeof(hbad.net), "CX");
+            snprintf(hbad.chan, sizeof(hbad.chan), "HHZ");
+            hbad.starttime = t0;
+            hbad.samprate  = rate;
+            hbad.nsamp     = 10;
+            CHECK(wstore_ingest_feed(ling, &hbad, buf) < 0);
+        }
+        CHECK(wstore_ingest_flush(ling) == 0);
+        CHECK(wstore_ingest_dropped(ling) == 1);
+        wstore_ingest_close(ling);
+
+        CHECK(wstore_open(&ls, lroot, NULL) == 0);
+        CHECK(wstore_scnls(ls, scnl, 8) == 1);
+        CHECK(strcmp(scnl[0], "CX.ST99.--.HHZ") == 0);
+        memset(&tr, 0, sizeof(tr));
+        CHECK(wstore_get(ls, "ST99", "CX", "HHZ", "", t0, t0 + 10.0, &tr) == 0);
+        CHECK(tr.n == 600);
+        {
+            int ok = 1;
+            for (int i = 0; i < 600; i++) if (tr.samples[i] != i + 1) ok = 0;
+            CHECK(ok);
+        }
+        wstore_trace_free(&tr);
+        wstore_close(ls);
+        rm_tree(lroot);
+    }
+
+    /* --- Escenario 5 (H7): LRU de FDs (> 64 canales por shard sin EMFILE) -- */
+    {
+        char          mroot[] = "/tmp/wstore_ingest_lru_XXXXXX";
+        WStoreConfig  mcfg;
+        WStoreIngest *ming = NULL;
+        WStore       *ms = NULL;
+        WStoreTrace   tr;
+        int32_t       buf[5];
+        const int     MANY = 220; /* con 2 shards => ~110/shard > 64 LRU cap */
+
+        if (!mkdtemp(mroot)) { perror("mkdtemp"); return 1; }
+        memset(&mcfg, 0, sizeof(mcfg));
+        snprintf(mcfg.root, sizeof(mcfg.root), "%s", mroot);
+        mcfg.ingest_shards = 2;
+
+        CHECK(wstore_ingest_open(&ming, &mcfg) == 0);
+        for (int round = 0; round < 3; round++) {
+            for (int c = 0; c < MANY; c++) {
+                TRACE2_HEADER h;
+                char          sta[7];
+                for (int i = 0; i < 5; i++) buf[i] = c * 100 + round * 5 + i + 1;
+                snprintf(sta, sizeof(sta), "S%04d", c);
+                memset(&h, 0, sizeof(h));
+                memcpy(h.sta, sta, sizeof(h.sta));
+                snprintf(h.net, sizeof(h.net), "CX");
+                snprintf(h.chan, sizeof(h.chan), "HHZ");
+                snprintf(h.loc, sizeof(h.loc), "--");
+                h.starttime = t0 + (double)(round * 5) / rate;
+                h.samprate  = rate;
+                h.nsamp     = 5;
+                memcpy(h.datatype, "i4", 3);
+                CHECK(wstore_ingest_feed(ming, &h, buf) == 0);
+            }
+        }
+        CHECK(wstore_ingest_flush(ming) == 0);
+        CHECK(wstore_ingest_dropped(ming) == 0);
+        wstore_ingest_close(ming);
+
+        CHECK(wstore_open(&ms, mroot, NULL) == 0);
+        memset(&tr, 0, sizeof(tr));
+        CHECK(wstore_get(ms, "S0000", "CX", "HHZ", "--", t0, t0 + 1.0, &tr) == 0);
+        CHECK(tr.n == 15 && tr.samples[0] == 1 && tr.samples[14] == 15);
+        wstore_trace_free(&tr);
+        memset(&tr, 0, sizeof(tr));
+        CHECK(wstore_get(ms, "S0219", "CX", "HHZ", "--", t0, t0 + 1.0, &tr) == 0);
+        CHECK(tr.n == 15 && tr.samples[0] == 21901 && tr.samples[14] == 21915);
+        wstore_trace_free(&tr);
+        wstore_close(ms);
+        rm_tree(mroot);
     }
 
     if (failures) { printf("%d FALLOS\n", failures); return 1; }

@@ -9,10 +9,11 @@
  * propio escritor (sharding en el ingester). */
 typedef struct WStoreWriter WStoreWriter;
 
-int  wstore_writer_open (WStoreWriter **out, const char *root, const char *sta,
-                         const char *net, const char *loc, const char *chan);
-int  wstore_writer_append(WStoreWriter *w, const TRACE2_HEADER *h, const int32_t *samples);
-int  wstore_writer_flush (WStoreWriter *w);
-void wstore_writer_close(WStoreWriter *w);
+int  wstore_writer_open   (WStoreWriter **out, const char *root, const char *sta,
+                           const char *net, const char *loc, const char *chan);
+int  wstore_writer_append (WStoreWriter *w, const TRACE2_HEADER *h, const int32_t *samples);
+int  wstore_writer_flush  (WStoreWriter *w);
+void wstore_writer_suspend(WStoreWriter *w);
+void wstore_writer_close  (WStoreWriter *w);
 
 #endif /* WSTORE_WRITER_H */

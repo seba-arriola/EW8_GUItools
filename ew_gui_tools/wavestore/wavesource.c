@@ -1,8 +1,10 @@
 #define _GNU_SOURCE
 #include "wavesource.h"
 #include "wstore.h"
+#include "wstore_internal.h"
 #include "trace_buf.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,10 +12,10 @@
 #define WSRC_MAX_TRACE 200000
 
 typedef struct {
-    char   sta[8], net[10], chan[8], loc[4];
-    double start, rate;
-    long   offset;
-    int    nsamp;
+    char    sta[8], net[10], chan[8], loc[4];
+    double  start, rate;
+    int64_t offset;
+    int     nsamp;
 } WsTraceEnt;
 
 struct WaveSource {
@@ -44,7 +46,7 @@ static int scnl_match(const char *a, const char *b)
 static int trace_index(WaveSource *w)
 {
     TRACE2_HEADER head;
-    long          offset;
+    off_t         offset;
     int           cap = 1024;
 
     w->idx = (WsTraceEnt *)malloc((size_t)cap * sizeof(WsTraceEnt));
@@ -53,11 +55,15 @@ static int trace_index(WaveSource *w)
 
     rewind(w->traces);
     for (;;) {
-        offset = ftell(w->traces);
+        offset = ftello(w->traces);
+        if (offset < 0) break;
         if (fread(&head, sizeof(TRACE2_HEADER), 1, w->traces) != 1) break;
         if (head.nsamp <= 0 || head.nsamp > WSRC_MAX_TRACE) break;
-        offset += (long)sizeof(TRACE2_HEADER);
-        if (fseek(w->traces, (long)head.nsamp * (long)sizeof(int32_t), SEEK_CUR) != 0) break;
+        if (!isfinite(head.starttime) || !isfinite(head.samprate) || head.samprate <= 0.0)
+            break;
+        offset += (off_t)sizeof(TRACE2_HEADER);
+        if (fseeko(w->traces, (off_t)head.nsamp * (off_t)sizeof(int32_t), SEEK_CUR) != 0)
+            break;
 
         if (w->nidx >= cap) {
             WsTraceEnt *ni;
@@ -74,7 +80,7 @@ static int trace_index(WaveSource *w)
             scnl_copy(e->loc, sizeof(e->loc), head.loc);
             e->start = head.starttime;
             e->nsamp = head.nsamp;
-            e->offset = offset;
+            e->offset = (int64_t)offset;
             e->rate = head.samprate;
         }
     }
@@ -87,13 +93,18 @@ static int trace_get(WaveSource *w, const char *sta, const char *net, const char
     long     total = 0, i, maxsamp = 0;
     int32_t *buf;
     double   dt = 0.0;
+    int      fd;
+
+    if (!isfinite(t0) || !isfinite(t1) || t1 < t0) return -1;
+    fd = fileno(w->traces);
+    if (fd < 0) return -1;
 
     for (i = 0; i < w->nidx; i++) {
         WsTraceEnt *e = &w->idx[i];
         double     endt;
         if (!scnl_match(e->sta, sta) || !scnl_match(e->net, net) ||
             !scnl_match(e->chan, chan) || !scnl_match(e->loc, loc)) continue;
-        endt = e->start + (double)(e->nsamp - 1) / e->rate;
+        endt = e->start + (e->nsamp > 1 ? (double)(e->nsamp - 1) / e->rate : 0.0);
         if (endt < t0 || e->start > t1) continue;
         total += e->nsamp;
         if (e->nsamp > maxsamp) maxsamp = e->nsamp;
@@ -116,15 +127,26 @@ static int trace_get(WaveSource *w, const char *sta, const char *net, const char
         long       j;
         if (!scnl_match(e->sta, sta) || !scnl_match(e->net, net) ||
             !scnl_match(e->chan, chan) || !scnl_match(e->loc, loc)) continue;
-        endt = e->start + (double)(e->nsamp - 1) / e->rate;
+        endt = e->start + (e->nsamp > 1 ? (double)(e->nsamp - 1) / e->rate : 0.0);
         if (endt < t0 || e->start > t1) continue;
-        if (fseek(w->traces, e->offset, SEEK_SET) != 0) break;
-        if (fread(buf, sizeof(int32_t), (size_t)e->nsamp, w->traces) != (size_t)e->nsamp) break;
-        if (out->n == 0) out->t0 = e->start;
+        if (wstore_pread_full(fd, buf, (size_t)e->nsamp * sizeof(int32_t), e->offset) != 0)
+            break;
+        if (out->n == 0) {
+            out->t0 = e->start;
+            scnl_copy(out->sta, sizeof(out->sta), e->sta);
+            scnl_copy(out->net, sizeof(out->net), e->net);
+            scnl_copy(out->chan, sizeof(out->chan), e->chan);
+            scnl_copy(out->loc, sizeof(out->loc), e->loc);
+        }
         for (j = 0; j < e->nsamp; j++) out->x[out->n++] = (double)buf[j];
     }
     free(buf);
-    return (out->n > 0) ? 0 : -1;
+    if (out->n <= 0) {
+        free(out->x);
+        out->x = NULL;
+        return -1;
+    }
+    return 0;
 }
 
 /* ------------------------------ store ------------------------------ */
@@ -147,10 +169,10 @@ static int store_get(WaveSource *w, const char *sta, const char *net, const char
     out->t0 = st.t0;
     out->samprate = st.samprate;
     out->dt = 1.0 / st.samprate;
-    scnl_copy(out->sta, sizeof(out->sta), sta);
-    scnl_copy(out->net, sizeof(out->net), net);
-    scnl_copy(out->chan, sizeof(out->chan), chan);
-    scnl_copy(out->loc, sizeof(out->loc), loc);
+    scnl_copy(out->sta, sizeof(out->sta), st.sta);
+    scnl_copy(out->net, sizeof(out->net), st.net);
+    scnl_copy(out->chan, sizeof(out->chan), st.chan);
+    scnl_copy(out->loc, sizeof(out->loc), st.loc);
     wstore_trace_free(&st);
     return 0;
 }
@@ -162,6 +184,8 @@ int wave_open(WaveSource **out, const WaveSrcCfg *cfg)
     WaveSource *w;
 
     if (!out || !cfg) return -1;
+    if (cfg->mode != WSRC_TRACES && cfg->mode != WSRC_STORE) return -1;
+
     w = (WaveSource *)calloc(1, sizeof(*w));
     if (!w) return -1;
     w->cfg = *cfg;
@@ -169,12 +193,20 @@ int wave_open(WaveSource **out, const WaveSrcCfg *cfg)
     if (cfg->traces_or_null) scnl_copy(w->trace_path, sizeof(w->trace_path), cfg->traces_or_null);
 
     if (cfg->mode == WSRC_TRACES) {
+        if (!w->trace_path[0]) { free(w); return -1; }
         w->traces = fopen(w->trace_path, "rb");
         if (!w->traces) { free(w); return -1; }
-        if (trace_index(w) != 0) { fclose(w->traces); free(w); return -1; }
-    }
-    if (cfg->mode == WSRC_STORE) {
-        if (w->store_root[0]) wstore_open(&w->store, w->store_root, NULL);
+        if (trace_index(w) != 0) {
+            fclose(w->traces);
+            free(w->idx);
+            free(w);
+            return -1;
+        }
+    } else if (cfg->mode == WSRC_STORE) {
+        if (!w->store_root[0] || wstore_open(&w->store, w->store_root, NULL) != 0) {
+            free(w);
+            return -1;
+        }
     }
     *out = w;
     return 0;

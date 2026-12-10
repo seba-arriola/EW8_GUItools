@@ -105,6 +105,29 @@ int main(void)
     }
     CHECK(fabs(a.t0 - b.t0) < 1e-6);
 
+    /* H10: validacion de apertura (store_root vacio, modo invalido, t1 < t0) */
+    {
+        WaveSource *bad = NULL;
+        WaveTrace   wt;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.mode = WSRC_STORE;
+        cfg.store_root = NULL;
+        CHECK(wave_open(&bad, &cfg) < 0);
+        cfg.store_root = "";
+        CHECK(wave_open(&bad, &cfg) < 0);
+        cfg.mode = (WaveSourceMode)99;
+        cfg.store_root = root;
+        CHECK(wave_open(&bad, &cfg) < 0);
+
+        cfg.mode = WSRC_TRACES;
+        cfg.traces_or_null = tracepath;
+        CHECK(wave_open(&wsrc, &cfg) == 0);
+        memset(&wt, 0, sizeof(wt));
+        CHECK(wave_get(wsrc, "ABC", "CX", "HHZ", "--", t0 + 5.0, t0, &wt) < 0);
+        CHECK(wt.x == NULL);
+        wave_close(wsrc);
+    }
+
     free(a.x);
     free(b.x);
     rm_tree(root);

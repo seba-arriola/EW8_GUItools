@@ -12,9 +12,10 @@ int main(int argc, char **argv)
     FILE       *f;
     int32_t     buf[100];
 
-    if (argc < 2) { fprintf(stderr, "Uso: gen_traces <out.traces> [nrec]\n"); return 1; }
+    if (argc < 2) { fprintf(stderr, "Uso: gen_traces <out.traces> [nrec] [t0]\n"); return 1; }
     out = argv[1];
     nrec = argc > 2 ? atoi(argv[2]) : 5;
+    if (argc > 3) t0 = atof(argv[3]);
 
     f = fopen(out, "wb");
     if (!f) { perror(out); return 1; }

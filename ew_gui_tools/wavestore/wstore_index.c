@@ -11,10 +11,8 @@
 
 int wstore_index_hdr_read(int fd, WStoreIdxHdr *h)
 {
-    ssize_t r;
     if (!h) return -1;
-    r = pread(fd, h, sizeof(*h), 0);
-    if (r != (ssize_t)sizeof(*h)) return -1;
+    if (wstore_pread_full(fd, h, sizeof(*h), 0) != 0) return -1;
     if (memcmp(h->magic, WSTORE_IDX_MAGIC, 8) != 0) return -1;
     if (h->version != WSTORE_IDX_VERSION) return -1;
     if (h->rec_size != WSTORE_IDX_ENT_SIZE) return -1;
@@ -25,23 +23,23 @@ int wstore_index_hdr_read(int fd, WStoreIdxHdr *h)
 int wstore_index_hdr_write(int fd, const WStoreIdxHdr *h)
 {
     if (!h) return -1;
-    return (pwrite(fd, h, sizeof(*h), 0) == (ssize_t)sizeof(*h)) ? 0 : -1;
+    return wstore_pwrite_full(fd, h, sizeof(*h), 0);
 }
 
 int wstore_index_ent_read(int fd, int64_t i, WStoreIdxEnt *e)
 {
-    off_t off;
+    int64_t off;
     if (!e || i < 0) return -1;
-    off = (off_t)WSTORE_IDX_HDR_SIZE + (off_t)i * WSTORE_IDX_ENT_SIZE;
-    return (pread(fd, e, sizeof(*e), off) == (ssize_t)sizeof(*e)) ? 0 : -1;
+    off = (int64_t)WSTORE_IDX_HDR_SIZE + i * (int64_t)WSTORE_IDX_ENT_SIZE;
+    return wstore_pread_full(fd, e, sizeof(*e), off);
 }
 
 int wstore_index_ent_write(int fd, int64_t i, const WStoreIdxEnt *e)
 {
-    off_t off;
+    int64_t off;
     if (!e || i < 0) return -1;
-    off = (off_t)WSTORE_IDX_HDR_SIZE + (off_t)i * WSTORE_IDX_ENT_SIZE;
-    return (pwrite(fd, e, sizeof(*e), off) == (ssize_t)sizeof(*e)) ? 0 : -1;
+    off = (int64_t)WSTORE_IDX_HDR_SIZE + i * (int64_t)WSTORE_IDX_ENT_SIZE;
+    return wstore_pwrite_full(fd, e, sizeof(*e), off);
 }
 
 int wstore_index_lookup(const WStoreIdxHdr *h, int fd, double t0, double t1,
@@ -88,18 +86,24 @@ int wstore_index_lookup(const WStoreIdxHdr *h, int fd, double t0, double t1,
 
 int wstore_index_rebuild(const char *seg_path, const char *idx_path)
 {
-    FILE       *tf;
-    int         fd;
-    struct stat st;
+    char         tmppath[1800];
+    FILE        *tf;
+    int          fd, r;
+    struct stat  st;
     WStoreIdxHdr h;
-    int64_t     off = 0;
-    double      last_start = -1.0;
+    int64_t      off = 0;
+    double       last_start = -1.0e300;
+    int          have_prev = 0;
+
+    if (!seg_path || !idx_path) return -1;
+    r = snprintf(tmppath, sizeof(tmppath), "%s.tmp.%d", idx_path, (int)getpid());
+    if (r <= 0 || (size_t)r >= sizeof(tmppath)) return -1;
 
     tf = fopen(seg_path, "rb");
     if (!tf) return -1;
     if (stat(seg_path, &st) != 0) { fclose(tf); return -1; }
 
-    fd = open(idx_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    fd = open(tmppath, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) { fclose(tf); return -1; }
 
     memset(&h, 0, sizeof(h));
@@ -108,7 +112,12 @@ int wstore_index_rebuild(const char *seg_path, const char *idx_path)
     h.rec_size = WSTORE_IDX_ENT_SIZE;
     h.count    = 0;
     h.flags    = WSTORE_IDX_FLAG_SORTED;
-    if (wstore_index_hdr_write(fd, &h) != 0) { close(fd); fclose(tf); return -1; }
+    if (wstore_index_hdr_write(fd, &h) != 0) {
+        close(fd);
+        unlink(tmppath);
+        fclose(tf);
+        return -1;
+    }
 
     for (;;) {
         TRACE2_HEADER head;
@@ -116,29 +125,53 @@ int wstore_index_rebuild(const char *seg_path, const char *idx_path)
         long          recsz;
 
         if (fread(&head, sizeof(head), 1, tf) != 1) break;
-        if (head.nsamp <= 0 || head.nsamp > 200000) break;
+        if (!wstore_header_valid(&head)) break;
         recsz = wstore_record_size(head.nsamp);
         /* Registro truncado al final (crash a medias): no lo indexamos. */
         if (off + recsz > (int64_t)st.st_size) break;
 
         e.start    = head.starttime;
-        e.end      = head.starttime + (head.nsamp > 1 ? (head.nsamp - 1) / head.samprate : 0.0);
+        e.end      = head.starttime + (head.nsamp > 1 ? (double)(head.nsamp - 1) / head.samprate : 0.0);
         e.rate     = head.samprate;
         e.offset   = off;
         e.nsamp    = head.nsamp;
         e.reserved = 0;
-        if (last_start >= 0.0 && e.start < last_start) h.flags &= ~WSTORE_IDX_FLAG_SORTED;
+        if (have_prev && e.start < last_start) h.flags &= ~WSTORE_IDX_FLAG_SORTED;
         last_start = e.start;
+        have_prev  = 1;
 
-        if (wstore_index_ent_write(fd, h.count, &e) != 0) { close(fd); fclose(tf); return -1; }
+        if (wstore_index_ent_write(fd, h.count, &e) != 0) {
+            close(fd);
+            unlink(tmppath);
+            fclose(tf);
+            return -1;
+        }
         h.count++;
         off += recsz;
 
-        if (fseek(tf, 4L * head.nsamp, SEEK_CUR) != 0) break;
+        if (fseeko(tf, (off_t)4 * head.nsamp, SEEK_CUR) != 0) break;
+    }
+    fclose(tf);
+
+    if (wstore_index_hdr_write(fd, &h) != 0) {
+        close(fd);
+        unlink(tmppath);
+        return -1;
+    }
+    (void)fdatasync(fd);
+    close(fd);
+
+    /* Restaura validez secuencial del .ws si quedo una cola parcial tras un crash. */
+    if (off < (int64_t)st.st_size) {
+        if (truncate(seg_path, (off_t)off) != 0) {
+            unlink(tmppath);
+            return -1;
+        }
     }
 
-    if (wstore_index_hdr_write(fd, &h) != 0) { close(fd); fclose(tf); return -1; }
-    close(fd);
-    fclose(tf);
+    if (rename(tmppath, idx_path) != 0) {
+        unlink(tmppath);
+        return -1;
+    }
     return 0;
 }
