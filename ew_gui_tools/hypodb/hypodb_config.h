@@ -13,7 +13,7 @@ typedef struct {
     char   in_ring_ref[32];    /* HYPO_RING_REF  (refinadores live_usage=1) */
     char   in_ring_conf[32];   /* HYPO_RING_REF2 (confirmaciones de la GUI) */
     char   in_pick_ring[32];   /* PICK_RING */
-    char   db_env_file[128];   /* db.env */
+    char   db_env_file[512];   /* db.env */
     double group_pick_tol_sec;
     int    group_min_match_picks;
     double event_max_dt_sec;   /* ventana de la guarda anti-fusión por qid (s) */

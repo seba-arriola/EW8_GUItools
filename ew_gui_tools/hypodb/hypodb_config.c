@@ -37,5 +37,13 @@ int hypodb_config_load(HypodbConfig *cfg, const char *path)
         { "Debug", EW_KEY_INT, &cfg->debug, 0, 0 },
     };
 
-    return ewgui_config_load(path, spec, sizeof(spec) / sizeof(spec[0]));
+    if (ewgui_config_load(path, spec, sizeof(spec) / sizeof(spec[0])) != 0)
+        return -1;
+    if (cfg->group_min_match_picks < 1 ||
+        cfg->group_pick_tol_sec < 0.0 ||
+        cfg->pick_match_tol_sec < 0.0 ||
+        cfg->event_load_hours < 0 ||
+        cfg->heartbeat_int < 0)
+        return -1;
+    return 0;
 }

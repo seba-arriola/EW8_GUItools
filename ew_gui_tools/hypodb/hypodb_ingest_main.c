@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "earthworm.h"
+#include <earthworm_simple_funcs.h>
 #include "transport.h"
 
 #include "ewgui/db.h"
@@ -23,7 +24,8 @@
 #define MOD_WILDCARD 0
 #endif
 
-#define MAX_PER_RING 1000
+#define MAX_PER_RING      1000
+#define MAX_PICK_PER_RING 4096
 
 static void dispatch(HypodbState *st, const MSG_LOGO *logo, unsigned char t_arc,
                      unsigned char t_mag, int history, const char *buf,
@@ -59,20 +61,75 @@ static int terminate_requested(SHM_INFO *r, long mypid)
     return flag == TERMINATE || flag == (int)mypid;
 }
 
+static void maybe_heartbeat(SHM_INFO *ring, unsigned char inst_id,
+                            unsigned char mod_id, unsigned char t_hb,
+                            long mypid, time_t *last_hb, int interval)
+{
+    time_t now;
+    MSG_LOGO hblogo;
+    char msg[64];
+    int len;
+
+    if (interval <= 0 || !mod_id || !t_hb)
+        return;
+    now = time(NULL);
+    if (*last_hb != 0 && (now - *last_hb) < interval)
+        return;
+    *last_hb = now;
+    hblogo.instid = inst_id;
+    hblogo.mod = mod_id;
+    hblogo.type = t_hb;
+    len = snprintf(msg, sizeof msg, "%ld %ld\n", (long)now, mypid);
+    if (len > 0)
+        tport_putmsg(ring, &hblogo, (long)len, msg);
+}
+
+/* Lee el siguiente mensaje del anillo:
+ *   1 = mensaje valido en buf[0..size] (incluye GET_MISS y GET_NOTRACK)
+ *   0 = anillo vacio (GET_NONE) o error fatal de cabecera
+ *  -1 = mensaje descartado por tamano (GET_TOOBIG), seguir drenando */
+static int ring_pull(SHM_INFO *ring, const char *rname, MSG_LOGO *req,
+                     short nreq, MSG_LOGO *logo, long *size,
+                     char *buf, long bufsz, int debug)
+{
+    int rc = tport_getmsg(ring, req, nreq, logo, size, buf, bufsz - 1);
+
+    if (rc == GET_NONE)
+        return 0;
+    if (rc == GET_OK)
+        return 1;
+    if (rc == GET_MISS || rc == GET_NOTRACK) {
+        if (debug)
+            logit("et", "hypodb_ingest: %s en %s (type=%u mod=%u)\n",
+                  rc == GET_MISS ? "GET_MISS" : "GET_NOTRACK",
+                  rname, (unsigned)logo->type, (unsigned)logo->mod);
+        return 1;
+    }
+    if (rc == GET_TOOBIG) {
+        logit("et", "hypodb_ingest: GET_TOOBIG en %s (size=%ld > %ld), descartado\n",
+              rname, *size, bufsz - 1);
+        return -1;
+    }
+    logit("et", "hypodb_ingest: error tport_getmsg=%d en %s\n", rc, rname);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     HypodbConfig   cfg;
     HypodbState   *st;
     EwGuiDbConfig  dbcfg;
     EwGuiDb       *db = NULL;
-    unsigned char  t_arc, t_mag, t_pick;
+    unsigned char  my_mod_id = 0, inst_id = 0;
+    unsigned char  t_arc, t_mag, t_pick, t_hb = 0;
     SHM_INFO       r[3], r_pick;   /* [0]=InRing [1]=InRingRef [2]=InRingConf */
+    long           r_keys[3] = { -1, -1, -1 }, pick_key = -1;
     MSG_LOGO       logos[2], plogo, logo;
-    const char    *ring_names[2];
+    const char    *ring_names[3];
     int            nring = 2;
     long           bufsz = 65536 + 1, size;   /* +1: los parsers exigen NUL final */
     char          *buf;
-    time_t         last_retry;
+    time_t         last_retry, last_hb = 0;
     long           mypid = (long)getpid();
 
     if (argc != 2) {
@@ -83,55 +140,74 @@ int main(int argc, char **argv)
         fprintf(stderr, "hypodb_ingest: error de config %s\n", argv[1]);
         return 1;
     }
+    if (GetModId(cfg.my_module_id, &my_mod_id) != 0) {
+        logit_init(argv[1], 0, 1024, cfg.log_file);
+        logit("e", "hypodb_ingest: MyModuleId desconocido <%s>\n",
+              cfg.my_module_id);
+        return 1;
+    }
     /* Log propio en EW_LOG (`hypodb_ingest_<fecha>.log`), con el modo que pide
        `LogFile` en el .d. Mismo patron que csnhypodbp/csnrv/csntvp
-       (`logit_init(argv[1], 0, 1024, LogFile)`). Sin esto el modulo era MUDO: sus
+       (`logit_init(argv[1], mid, 1024, LogFile)`). Sin esto el modulo era MUDO: sus
        mensajes iban a stderr, que startstop comparte y `ew_monitor.sh` trunca en
        cada arranque, asi que un fallo (p. ej. el SIGABRT por desbordar el array
        de canales) no dejaba ni una linea que mirar. */
-    logit_init(argv[1], 0, 1024, cfg.log_file);
-    if (GetType("TYPE_HYP2000ARC", &t_arc) != 0 ||
+    logit_init(argv[1], (short)my_mod_id, 1024, cfg.log_file);
+    if (GetLocalInst(&inst_id) != 0 ||
+        GetType("TYPE_HEARTBEAT", &t_hb) != 0 ||
+        GetType("TYPE_HYP2000ARC", &t_arc) != 0 ||
         GetType("TYPE_MAGNITUDE", &t_mag) != 0 ||
         GetType("TYPE_PICK_SCNL", &t_pick) != 0) {
-        logit("e", "hypodb_ingest: tipos EW desconocidos\n");
+        logit("e", "hypodb_ingest: instalacion o tipos EW desconocidos\n");
         return 1;
     }
 
+    /* Resolver TODAS las claves y reservar memoria ANTES del primer tport_attach
+       para no dejar PIDs huerfanos en SHM_FLAG si falla la inicializacion. */
     ring_names[0] = cfg.in_ring;
     ring_names[1] = cfg.in_ring_ref;
+    ring_names[2] = cfg.in_ring_conf;
     for (int i = 0; i < 2; i++) {
-        long key = GetKey((char *)ring_names[i]);
-        if (key == -1) {
+        r_keys[i] = GetKey((char *)ring_names[i]);
+        if (r_keys[i] == -1) {
             logit("e", "hypodb_ingest: anillo invalido <%s>\n",
                   ring_names[i]);
             return 1;
         }
-        tport_attach(&r[i], key);
     }
-    {
-        long key = GetKey(cfg.in_pick_ring);
-        if (key == -1) {
-            logit("e", "hypodb_ingest: anillo invalido <%s>\n",
-                  cfg.in_pick_ring);
-            return 1;
-        }
-        tport_attach(&r_pick, key);
+    pick_key = GetKey(cfg.in_pick_ring);
+    if (pick_key == -1) {
+        logit("e", "hypodb_ingest: anillo invalido <%s>\n",
+              cfg.in_pick_ring);
+        return 1;
     }
     /* Anillo de CONFIRMACIONES (opcional): por ahi llega el ARC que la GUI
        publica en cada `Confirm`, y cada uno se guarda como fila `origin`
        propia (`<event>:<mod>:<version>`). Sin el, el modulo arranca igual. */
     if (cfg.in_ring_conf[0]) {
-        long key = GetKey(cfg.in_ring_conf);
-        if (key == -1) {
+        r_keys[2] = GetKey(cfg.in_ring_conf);
+        if (r_keys[2] == -1) {
             logit("e", "hypodb_ingest: anillo invalido <%s>: las confirmaciones no se persistiran\n",
                   cfg.in_ring_conf);
         } else {
-            tport_attach(&r[2], key);
             nring = 3;
         }
     } else {
         logit("e", "hypodb_ingest: sin InRingConf: las confirmaciones no se persistiran\n");
     }
+
+    buf = malloc((size_t)bufsz);
+    if (!buf)
+        return 1;
+    st = hypodb_state_new(&cfg);
+    if (!st) {
+        free(buf);
+        return 1;
+    }
+
+    for (int i = 0; i < nring; i++)
+        tport_attach(&r[i], r_keys[i]);
+    tport_attach(&r_pick, pick_key);
 
     logos[0].instid = INST_WILDCARD;
     logos[0].mod = MOD_WILDCARD;
@@ -143,21 +219,15 @@ int main(int argc, char **argv)
     plogo.mod = MOD_WILDCARD;
     plogo.type = t_pick;
 
-    buf = malloc((size_t)bufsz);
-    if (!buf)
-        return 1;
-
-    /* Purga inicial de los anillos hypo: arrancamos en el presente. */
+    /* Purga inicial de los anillos hypo: arrancamos en el presente
+       (!= GET_NONE para no detenerse ante un GET_MISS o GET_TOOBIG). */
     for (int i = 0; i < nring; i++)
         while (tport_getmsg(&r[i], logos, 2, &logo, &size, buf, bufsz - 1)
-                   == GET_OK)
+                   != GET_NONE)
             ;
 
-    st = hypodb_state_new(&cfg);
-    if (!st) {
-        free(buf);
-        return 1;
-    }
+    maybe_heartbeat(&r[0], inst_id, my_mod_id, t_hb, mypid, &last_hb,
+                    cfg.heartbeat_int);
 
     if (ewguidb_config_load(cfg.db_env_file, &dbcfg) == 0) {
         if (ewguidb_open(&dbcfg, &db) == 0) {
@@ -182,27 +252,39 @@ int main(int argc, char **argv)
     while (!terminate_requested(&r[0], mypid)) {
         int any = 0;
 
+        maybe_heartbeat(&r[0], inst_id, my_mod_id, t_hb, mypid, &last_hb,
+                        cfg.heartbeat_int);
+
         /* PICK_RING PRIMERO: `is_manual_pick` solo conoce las picadas ya vistas,
            y el ARC de una confirmacion se escribe con `pick_status` a partir de
            ellas (la GUI publica picks y confirmacion en el mismo instante). */
         {
-            int n = 0;
-            while (n < MAX_PER_RING &&
+            int n = 0, pull;
+            while (n < MAX_PICK_PER_RING &&
                    !terminate_requested(&r[0], mypid) &&
-                   tport_getmsg(&r_pick, &plogo, 1, &logo, &size, buf, bufsz - 1)
-                       == GET_OK) {
-                buf[size] = '\0';
-                hypodb_feed_pick(st, buf, (size_t)size);
+                   (pull = ring_pull(&r_pick, cfg.in_pick_ring, &plogo, 1,
+                                     &logo, &size, buf, bufsz, cfg.debug)) != 0) {
                 any = 1;
                 n++;
+                if (pull < 0 || size < 0 || size >= bufsz)
+                    continue;
+                buf[size] = '\0';
+                hypodb_feed_pick(st, buf, (size_t)size);
             }
         }
         for (int i = 0; i < nring; i++) {
-            int n = 0;
+            int n = 0, pull;
             while (n < MAX_PER_RING &&
                    !terminate_requested(&r[0], mypid) &&
-                   tport_getmsg(&r[i], logos, 2, &logo, &size, buf, bufsz - 1)
-                       == GET_OK) {
+                   (pull = ring_pull(&r[i], ring_names[i], logos, 2,
+                                     &logo, &size, buf, bufsz, cfg.debug)) != 0) {
+                any = 1;
+                n++;
+                if ((n % 100) == 0)
+                    maybe_heartbeat(&r[0], inst_id, my_mod_id, t_hb, mypid,
+                                    &last_hb, cfg.heartbeat_int);
+                if (pull < 0 || size < 0 || size >= bufsz)
+                    continue;
                 /* El buffer del anillo NO viene terminado en NUL, y los parsers
                    lo exigen (rd_mag, sscanf, csnhypodbp_parse_solution). */
                 buf[size] = '\0';
@@ -223,11 +305,17 @@ int main(int argc, char **argv)
                     int history = (i == 1);
                     dispatch(st, &logo, t_arc, t_mag, history, buf, size);
                 }
-                any = 1;
-                n++;
             }
         }
 
+        if (db && !ewguidb_is_ok(db)) {
+            logit("et", "hypodb_ingest: conexion a BD perdida (%s), se reintentara\n",
+                  ewguidb_last_error(db));
+            hypodb_state_set_db(st, NULL);
+            ewguidb_close(db);
+            db = NULL;
+            last_retry = time(NULL);
+        }
         if (!db && time(NULL) - last_retry >= 10) {
             last_retry = time(NULL);
             if (ewguidb_config_load(cfg.db_env_file, &dbcfg) == 0 &&

@@ -107,9 +107,15 @@ int csnhypodbp_parse_solution(const char *msg, size_t len, int mod,
 {
     int    qid, qver;
     double lat, lon, depth;
-    const char *p;
+    const char *p, *nl1;
+    size_t l1;
 
     if (!msg || !out || len < 162) return -1;
+    nl1 = memchr(msg, '\n', len);
+    l1 = nl1 ? (size_t)(nl1 - msg) : len;
+    if (l1 > 0 && msg[l1 - 1] == '\r') l1--;
+    if (l1 < 162) return -1;
+
     memset(out, 0, sizeof(*out));
     out->mod = mod;
 
@@ -146,25 +152,27 @@ int csnhypodbp_parse_solution(const char *msg, size_t len, int mod,
         char b[11];
         memcpy(b, msg + EWGUI_ARC_QID_OFF, EWGUI_ARC_QID_LEN);
         b[EWGUI_ARC_QID_LEN] = 0; qid = atoi(b);
-        qver = 0;   /* si los 4 bytes de version no caben, decide el byte heredado */
-        /* La version va en 178..181: con `len` entre 162 y 181 el memcpy leia
-           FUERA del mensaje (inofensivo dentro del buffer de anillo de 64 KB, pero
-           mal). Si no caben esos 4 bytes, se cae al byte heredado de 161. */
-        if (len >= EWGUI_ARC_QVER_OFF + EWGUI_ARC_QVER_LEN) {
+        qver = 0;   /* si los 4 bytes de version no caben en la linea 1, decide el byte heredado */
+        /* La version va en 178..181 de la LINEA 1: hay que acotar contra `l1`
+           (no contra `len` total del ARC), o una linea 1 corta leeria bytes de
+           la linea 2. */
+        if (l1 >= EWGUI_ARC_QVER_OFF + EWGUI_ARC_QVER_LEN) {
             memcpy(b, msg + EWGUI_ARC_QVER_OFF, EWGUI_ARC_QVER_LEN);
             b[EWGUI_ARC_QVER_LEN] = 0;
             qver = atoi(b);
         }
-        if (qver == 0) { b[0] = msg[EWGUI_ARC_QID_LEGACY_OFF]; b[1] = 0; qver = atoi(b); }
+        if (qver == 0 && l1 > EWGUI_ARC_QID_LEGACY_OFF) {
+            b[0] = msg[EWGUI_ARC_QID_LEGACY_OFF]; b[1] = 0; qver = atoi(b);
+        }
     }
     out->qid = qid;
     out->version = (unsigned)(qver < 0 ? 0 : qver);
 
-    out->manual = (len > EWGUI_ARC_MANUAL_OFF &&
+    out->manual = (l1 > EWGUI_ARC_MANUAL_OFF &&
                    msg[EWGUI_ARC_MANUAL_OFF] == EWGUI_ARC_MANUAL_CHAR) ? 1 : 0;
     /* BMTYPI (columna 123): tipo de la magnitud preferida (L/W/B/S); 0 si viene
        en blanco (ARC de un csnloc viejo, o sin eleccion). */
-    out->pref_mag = (len > EWGUI_ARC_BMTYPI_OFF) ? msg[EWGUI_ARC_BMTYPI_OFF] : 0;
+    out->pref_mag = (l1 > EWGUI_ARC_BMTYPI_OFF) ? msg[EWGUI_ARC_BMTYPI_OFF] : 0;
     if (out->pref_mag == ' ') out->pref_mag = 0;
 
     /* Fases: lineas de >=114 chars que no empiezan por '$'. */

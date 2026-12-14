@@ -32,11 +32,11 @@
 #include "ewgui/db_ids.h"         /* metadatos del origen ($EW_VERSION, status) */
 
 #define HYPODB_MAX_GROUPS       128
+#define HYPODB_MAX_GROUP_QIDS   8
 #define HYPODB_MAX_ORIGINS      8
 #define HYPODB_MAX_MAGS         16
 #define HYPODB_MAX_PENDING_MAGS 256
 #define HYPODB_MAX_MANUAL_PICKS 1024
-#define HYPODB_MAX_LOCATORS     8
 
 typedef struct {
     int      mod;
@@ -58,6 +58,8 @@ typedef struct {
     CsnhypodbpGroupKey key;   /* PRIMERO: permite pasar &groups[0] como keys */
     char     event_id[64];
     double   otime;           /* hora origen de la 1.ª solución del grupo */
+    int      qids[HYPODB_MAX_GROUP_QIDS];
+    int      nqids;
     int      norigins;
     HypodbOriginMeta origins[HYPODB_MAX_ORIGINS];
     int      nmags;
@@ -66,16 +68,17 @@ typedef struct {
 } HypodbGroup;
 
 typedef struct {
-    int    used;
-    int    qid;
-    int    mod;
-    char   type[16];
-    double value;
-    double error;
-    int    nsta;
-    char   algorithm[64];
-    char  *msg;         /* copia COMPLETA del TYPE_MAGNITUDE (no truncar) */
-    int    msg_len;
+    int           used;
+    unsigned long seq;
+    int           qid;
+    int           mod;
+    char          type[16];
+    double        value;
+    double        error;
+    int           nsta;
+    char          algorithm[64];
+    char         *msg;        /* copia COMPLETA del TYPE_MAGNITUDE (no truncar) */
+    int           msg_len;
 } HypodbPendingMag;
 
 typedef struct {
@@ -91,10 +94,9 @@ struct HypodbState {
     HypodbGroup       groups[HYPODB_MAX_GROUPS];
     int               ngroups;
     HypodbPendingMag  pmag[HYPODB_MAX_PENDING_MAGS];
+    unsigned long     pmag_seq;
     HypodbManualPick  mpick[HYPODB_MAX_MANUAL_PICKS];
     int               mpick_next;
-    CsnhypodbpLocator locators[HYPODB_MAX_LOCATORS];
-    int               nlocators;
 };
 
 /* ------------------------------------------------------------------------- */
@@ -106,13 +108,13 @@ struct HypodbState {
 
 static double iso_to_epoch(const char *s)
 {
-    int y, mo, d, h, mi;
-    double sec;
+    int y, mo, d, h, mi, nread = 0;
+    double sec, epoch, tz_off = 0.0;
     struct tm tm;
     time_t e;
 
-    if (!s || sscanf(s, "%4d-%2d-%2d %2d:%2d:%lf",
-                     &y, &mo, &d, &h, &mi, &sec) != 6)
+    if (!s || sscanf(s, "%4d-%2d-%2d%*1[ T]%2d:%2d:%lf%n",
+                     &y, &mo, &d, &h, &mi, &sec, &nread) != 6)
         return -1.0;
     memset(&tm, 0, sizeof tm);
     tm.tm_year = y - 1900;
@@ -122,7 +124,22 @@ static double iso_to_epoch(const char *s)
     tm.tm_min = mi;
     tm.tm_sec = (int)sec;
     e = timegm(&tm);
-    return (double)e + (sec - (int)sec);
+    epoch = (double)e + (sec - (double)(int)sec);
+
+    if (nread > 0 && (s[nread] == '+' || s[nread] == '-')) {
+        int sign = (s[nread] == '-') ? -1 : 1;
+        int tzh = 0, tzm = 0;
+        const char *tz = s + nread + 1;
+
+        if (strchr(tz, ':')) {
+            if (sscanf(tz, "%2d:%2d", &tzh, &tzm) >= 1)
+                tz_off = (double)sign * (tzh * 3600.0 + tzm * 60.0);
+        } else if (sscanf(tz, "%2d%2d", &tzh, &tzm) >= 1) {
+            tz_off = (double)sign * (tzh * 3600.0 + tzm * 60.0);
+        }
+        epoch -= tz_off;
+    }
+    return epoch;
 }
 
 static double pick_time_to_epoch(const char *s)
@@ -193,34 +210,17 @@ static void parse_nslco(const char *ch, char *net, size_t nn, char *sta,
 /* Estado                                                                     */
 /* ------------------------------------------------------------------------- */
 
-static int hypodb_getmodid_cb(const char *symbol, unsigned char *id)
-{
-    return GetModId((char *)symbol, id);
-}
-
 HypodbState *hypodb_state_new(const HypodbConfig *cfg)
 {
     HypodbState *st;
 
     if (!cfg)
         return NULL;
+    setlocale(LC_NUMERIC, "C");
     st = calloc(1, sizeof(*st));
     if (!st)
         return NULL;
     st->cfg = *cfg;
-    /* La tabla de locators da el nombre del binario; su .d da MyModuleId y
-       earthworm.d el id. Nada de ids fijos en el codigo. */
-    csnhypodbp_locator_load_default(st->locators, &st->nlocators,
-                                    HYPODB_MAX_LOCATORS);
-    if (st->nlocators > 0) {
-        int nfail = csnhypodbp_locator_resolve_mods(st->locators, st->nlocators,
-                                                    hypodb_getmodid_cb);
-
-        if (nfail > 0)
-            logit("e", "hypodb_ingest: %d locator(es) sin MyModuleId resuelto; "
-                       "location_algorithm quedara vacio para esos mods\n",
-                  nfail);
-    }
     return st;
 }
 
@@ -239,6 +239,31 @@ void hypodb_state_set_db(HypodbState *st, EwGuiDb *db)
         st->db = db;
 }
 
+static void group_add_qid(HypodbGroup *g, int qid)
+{
+    if (!g || qid <= 0)
+        return;
+    for (int i = 0; i < g->nqids; i++)
+        if (g->qids[i] == qid)
+            return;
+    if (g->nqids < HYPODB_MAX_GROUP_QIDS)
+        g->qids[g->nqids++] = qid;
+    else
+        g->qids[HYPODB_MAX_GROUP_QIDS - 1] = qid;
+}
+
+static int group_has_qid(const HypodbGroup *g, int qid)
+{
+    if (!g || qid <= 0)
+        return 0;
+    if (g->key.qid == qid)
+        return 1;
+    for (int i = 0; i < g->nqids; i++)
+        if (g->qids[i] == qid)
+            return 1;
+    return 0;
+}
+
 static HypodbGroup *find_group_by_event(HypodbState *st, const char *event_id)
 {
     for (int i = 0; i < st->ngroups; i++)
@@ -249,8 +274,10 @@ static HypodbGroup *find_group_by_event(HypodbState *st, const char *event_id)
 
 static HypodbGroup *find_group_by_qid(HypodbState *st, int qid)
 {
-    for (int i = 0; i < st->ngroups; i++)
-        if (st->groups[i].key.qid == qid)
+    /* Del mas reciente al mas antiguo: si csnloc reutiliza un qid en otra
+       sesion, la magnitud que acaba de llegar pertenece al evento vigente. */
+    for (int i = st->ngroups - 1; i >= 0; i--)
+        if (group_has_qid(&st->groups[i], qid))
             return &st->groups[i];
     return NULL;
 }
@@ -349,14 +376,19 @@ int hypodb_assign_event(HypodbState *st, const CsnhypodbpSolution *sol,
                                   st->cfg.group_min_match_picks,
                                   idx, HYPODB_MAX_GROUPS);
 
-    /* Mismo qid pero otro sismo (sesiones distintas de csnloc): no fusionar. */
-    if (nm > 0 && !same_event_in_time(&st->groups[idx[0]], sol->otime,
-                                      st->cfg.event_max_dt_sec))
-        nm = 0;
+    /* Mismo qid pero otro sismo (sesiones distintas de csnloc): evaluar TODOS
+       los candidatos compatibles (del mas reciente al mas antiguo), no solo
+       idx[0], para que la 2.a iteracion del sismo nuevo encuentre su grupo. */
+    g = NULL;
+    for (int k = nm - 1; k >= 0; k--) {
+        if (same_event_in_time(&st->groups[idx[k]], sol->otime,
+                               st->cfg.event_max_dt_sec)) {
+            g = &st->groups[idx[k]];
+            break;
+        }
+    }
 
-    if (nm > 0) {
-        g = &st->groups[idx[0]];
-    } else {
+    if (!g) {
         if (st->ngroups >= HYPODB_MAX_GROUPS) {
             /* recicla el grupo más antiguo */
             memmove(&st->groups[0], &st->groups[1],
@@ -373,6 +405,7 @@ int hypodb_assign_event(HypodbState *st, const CsnhypodbpSolution *sol,
             return -1;
     }
 
+    group_add_qid(g, sol->qid);
     csnhypodbp_group_union(&g->key, sol->picks, sol->npicks,
                            st->cfg.group_pick_tol_sec);
     snprintf(event_id_out, n, "%s", g->event_id);
@@ -387,13 +420,77 @@ int hypodb_assign_event(HypodbState *st, const CsnhypodbpSolution *sol,
    csnhypodbp (`csnhypodbp_magchan.c`): `rd_chan_mag` no acota sus escrituras,
    destruye el mensaje y no se puede llamar dos veces sobre el mismo buffer. */
 
+static int write_station_magnitudes_ch(HypodbState *st,
+                                       const char *magnitude_id,
+                                       const char *type,
+                                       const MAG_CHAN_INFO *ch,
+                                       int nchan)
+{
+    int n = 0, rc = 0;
+    EwGuiStaMagRow *rows;
+
+    if (!st || !magnitude_id || !type)
+        return -1;
+    if (nchan <= 0 || !ch)
+        return 0;
+
+    rows = calloc((size_t)nchan, sizeof(*rows));
+    if (!rows)
+        return -1;
+
+    for (int i = 0; i < nchan; i++) {
+        char chan[64], smid[64];
+        int dst;
+
+        if (hypodb_channel_nslco(chan, sizeof chan, ch[i].net, ch[i].sta,
+                                 ch[i].loc, ch[i].comp) != 0)
+            continue;
+        if (hypodb_station_magnitude_id(smid, sizeof smid,
+                                        magnitude_id, chan) != 0) {
+            logit("e", "hypodb_ingest: station_magnitude_id > 63 chars (%s/%s), omitida\n",
+                  magnitude_id, chan);
+            continue;
+        }
+        /* Deduplicar por station_magnitude_id: gana la ultima entrada del mensaje. */
+        dst = -1;
+        for (int j = 0; j < n; j++) {
+            if (strcmp(rows[j].station_magnitude_id, smid) == 0) {
+                dst = j;
+                break;
+            }
+        }
+        if (dst < 0)
+            dst = n++;
+
+        snprintf(rows[dst].station_magnitude_id,
+                 sizeof rows[dst].station_magnitude_id, "%s", smid);
+        snprintf(rows[dst].magnitude_id, sizeof rows[dst].magnitude_id, "%s",
+                 magnitude_id);
+        snprintf(rows[dst].channel, sizeof rows[dst].channel, "%s", chan);
+        rows[dst].read_amplitude = ch[i].Amp1;
+        rows[dst].calculated_magnitude = ch[i].mag;
+        snprintf(rows[dst].amplitude_type, sizeof rows[dst].amplitude_type,
+                 "%s", amplitude_type_for(type));
+    }
+
+    if (n > 0 && st->db) {
+        if (ewguidb_replace_station_magnitudes(st->db, magnitude_id, rows, n) != 0) {
+            logit("e", "hypodb_ingest: error escribiendo station_magnitude (%s): %s\n",
+                  magnitude_id, ewguidb_last_error(st->db));
+            rc = -1;
+        }
+    }
+
+    free(rows);
+    return rc;
+}
+
 int hypodb_write_station_magnitudes(HypodbState *st, const char *magnitude_id,
                                     const char *type, const char *msg,
                                     size_t len)
 {
-    int nchan, n = 0;
+    int nchan, rc;
     MAG_CHAN_INFO *ch = NULL;
-    EwGuiStaMagRow *rows;
 
     if (!st || !msg || len == 0)
         return -1;
@@ -405,53 +502,25 @@ int hypodb_write_station_magnitudes(HypodbState *st, const char *magnitude_id,
     if (nchan <= 0)
         return 0;
 
-    rows = calloc((size_t)nchan, sizeof(*rows));
-    if (!rows) {
-        free(ch);
-        return -1;
-    }
-
-    if (nchan > 0) {
-        for (int i = 0; i < nchan; i++) {
-            char chan[64];
-
-            if (hypodb_channel_nslco(chan, sizeof chan, ch[i].net, ch[i].sta,
-                                     ch[i].loc, ch[i].comp) != 0)
-                continue;
-            if (hypodb_station_magnitude_id(rows[n].station_magnitude_id,
-                                            sizeof rows[n].station_magnitude_id,
-                                            magnitude_id, chan) != 0)
-                continue;
-            snprintf(rows[n].magnitude_id, sizeof rows[n].magnitude_id, "%s",
-                     magnitude_id);
-            snprintf(rows[n].channel, sizeof rows[n].channel, "%s", chan);
-            rows[n].read_amplitude = ch[i].Amp1;
-            rows[n].calculated_magnitude = ch[i].mag;
-            snprintf(rows[n].amplitude_type, sizeof rows[n].amplitude_type,
-                     "%s", amplitude_type_for(type));
-            n++;
-        }
-    }
-
-    if (n > 0)
-        ewguidb_replace_station_magnitudes(st->db, magnitude_id, rows, n);
-
+    rc = write_station_magnitudes_ch(st, magnitude_id, type, ch, nchan);
     free(ch);
-    free(rows);
-    return 0;
+    return rc;
 }
 
-static int write_magnitude(HypodbState *st, const char *origin_id,
-                           const char *type, double value, double error,
-                           int nsta, const char *algorithm,
-                           const char *msg, size_t len,
-                           char *mid_out, size_t midn)
+static int write_magnitude_ch(HypodbState *st, const char *origin_id,
+                              const char *type, double value, double error,
+                              int nsta, const char *algorithm,
+                              const MAG_CHAN_INFO *ch, int nchan,
+                              char *mid_out, size_t midn)
 {
     char mid[64];
     EwGuiMagRow m;
 
-    if (hypodb_magnitude_id(mid, sizeof mid, origin_id, type) != 0)
+    if (hypodb_magnitude_id(mid, sizeof mid, origin_id, type) != 0) {
+        logit("e", "hypodb_ingest: magnitude_id > 63 chars (%s/%s)\n",
+              origin_id, type);
         return -1;
+    }
     if (st->db) {
         memset(&m, 0, sizeof m);
         snprintf(m.magnitude_id, sizeof m.magnitude_id, "%s", mid);
@@ -468,7 +537,8 @@ static int write_magnitude(HypodbState *st, const char *origin_id,
         m.station_count = nsta;
         if (ewguidb_upsert_magnitude(st->db, &m) != 0)
             return -1;
-        hypodb_write_station_magnitudes(st, mid, type, msg, len);
+        if (write_station_magnitudes_ch(st, mid, type, ch, nchan) != 0)
+            return -1;
     }
     if (mid_out && midn)
         snprintf(mid_out, midn, "%s", mid);
@@ -482,8 +552,13 @@ static int apply_magnitude(HypodbState *st, HypodbGroup *g, int mod,
 {
     EwGuiOriginRow *ors = NULL;
     HypodbOriginMeta *om = find_origin_meta(g, mod);
+    MAG_CHAN_INFO *ch = NULL;
+    int nchan = 0;
     char primary[64] = "";
     int nor = 0;
+
+    if (st->db && msg && len > 0)
+        nchan = csnhypodbp_magchan_parse(msg, len, &ch);
 
     /* La magnitud es del EVENTO+MOD, no de una iteracion concreta: se escribe
        en todas las filas de ese mod (la viva del asociador y cada iteracion del
@@ -502,8 +577,9 @@ static int apply_magnitude(HypodbState *st, HypodbGroup *g, int mod,
                 continue;
             if (omod != mod || oconf)
                 continue;
-            if (write_magnitude(st, ors[i].origin_id, type, value, error, nsta,
-                                algorithm, msg, len, mid, sizeof mid) == 0 &&
+            if (write_magnitude_ch(st, ors[i].origin_id, type, value, error,
+                                   nsta, algorithm, ch, nchan,
+                                   mid, sizeof mid) == 0 &&
                 !primary[0])
                 snprintf(primary, sizeof primary, "%s", mid);
         }
@@ -517,25 +593,45 @@ static int apply_magnitude(HypodbState *st, HypodbGroup *g, int mod,
 
         if (om && om->origin_id[0])
             snprintf(origin_id, sizeof origin_id, "%s", om->origin_id);
-        else if (hypodb_origin_id(origin_id, sizeof origin_id, g->event_id, mod) != 0)
+        else if (hypodb_origin_id(origin_id, sizeof origin_id, g->event_id, mod) != 0) {
+            free(ch);
             return -1;
-        if (write_magnitude(st, origin_id, type, value, error, nsta, algorithm,
-                            msg, len, mid, sizeof mid) != 0)
+        }
+        if (write_magnitude_ch(st, origin_id, type, value, error, nsta,
+                               algorithm, ch, nchan, mid, sizeof mid) != 0) {
+            free(ch);
             return -1;
+        }
         snprintf(primary, sizeof primary, "%s", mid);
     }
 
+    free(ch);
     update_mag_meta(g, primary, type, value);
     return 0;
+}
+
+static int mag_type_rank(const char *mtype, const char *from_arc)
+{
+    if (!mtype || !mtype[0])
+        return 0;
+    if (from_arc && strcmp(mtype, from_arc) == 0)
+        return 100;
+    if (strcmp(mtype, "Mww") == 0) return 50;
+    if (strcmp(mtype, "Mwp") == 0) return 40;
+    if (strcmp(mtype, "Ms") == 0)  return 30;
+    if (strcmp(mtype, "Mb") == 0)  return 20;
+    if (strcmp(mtype, "ML") == 0)  return 10;
+    return 5;
 }
 
 static int update_preferred(HypodbState *st, HypodbGroup *g)
 {
     EwGuiOriginRow *ors = NULL;
     CsnhypodbpSolMeta *metas = NULL;
+    char best_mag[64] = "";
     const char *pref_mag = NULL;
     char pref_origin[64] = "";
-    static const char *order[] = { "Mwp", "Ms", "Mb", "ML" };
+    int pref_mod = 0;
     int nor = 0, pi, rc;
 
     if (!st->db)
@@ -575,35 +671,72 @@ static int update_preferred(HypodbState *st, HypodbGroup *g)
         metas[i].created = iso_to_epoch(ors[i].creation_time);
     }
     pi = csnhypodbp_preferred_index(metas, nor);
-    if (pi >= 0)
+    if (pi >= 0) {
         snprintf(pref_origin, sizeof pref_origin, "%s", ors[pi].origin_id);
+        (void)ewgui_origin_id_parse(pref_origin, NULL, 0, &pref_mod, NULL, NULL);
+    }
     free(metas);
 
-    /* Preferida elegida a mano: el ARC trae en BMTYPI el tipo (L/W/B/S) que la GUI
-       puso en el 13.er token de las picadas, y manda sobre el orden fijo. */
+    /* Magnitud preferida calculada desde las filas `magnitude` de la BD (no
+       desde `g->mags[]` en RAM): respeta BMTYPI del ARC, conserva Mww/Mwp tras
+       reinicios y, a igualdad de tipo, prefiere la magnitud del origen
+       preferido, luego CSNMan (manual) y luego el mismo mod mas reciente. */
     {
         const char *from_arc = NULL;
+        int best_tr = 0, best_on_orig = -1, best_man = -1, best_on_mod = -1;
+        unsigned best_ver = 0;
 
         switch (g->pref_mag) {
             case 'L': case 'l': from_arc = "ML";  break;
             case 'W': case 'w': from_arc = "Mwp"; break;
             case 'B': case 'b': from_arc = "Mb";  break;
             case 'S': case 's': from_arc = "Ms";  break;
+            case 'M': case 'm': from_arc = "Mww"; break;
             default: break;
         }
-        if (from_arc)
-            for (int i = 0; i < g->nmags; i++)
-                if (strcmp(g->mags[i].type, from_arc) == 0) {
-                    pref_mag = g->mags[i].magnitude_id;
-                    break;
-                }
-    }
-    for (int o = 0; o < 4 && !pref_mag; o++)
-        for (int i = 0; i < g->nmags; i++)
-            if (strcmp(g->mags[i].type, order[o]) == 0) {
-                pref_mag = g->mags[i].magnitude_id;
-                break;
+
+        for (int i = 0; i < nor; i++) {
+            EwGuiMagRow *mgs = NULL;
+            int nmg = 0, omod = 0;
+            unsigned over = 0;
+
+            (void)ewgui_origin_id_parse(ors[i].origin_id, NULL, 0, &omod,
+                                        &over, NULL);
+            if (ewguidb_query_magnitudes(st->db, ors[i].origin_id, &mgs, &nmg) <= 0) {
+                ewguidb_rows_free(mgs);
+                continue;
             }
+            for (int j = 0; j < nmg; j++) {
+                int tr = mag_type_rank(mgs[j].magnitude_type, from_arc);
+                int on_orig = (pref_origin[0] &&
+                               strcmp(ors[i].origin_id, pref_origin) == 0) ? 1 : 0;
+                int is_man = (strcmp(mgs[j].calculation_method, "CSNMan") == 0) ? 1 : 0;
+                int on_mod = (pref_mod > 0 && omod == pref_mod) ? 1 : 0;
+
+                if (tr <= 0)
+                    continue;
+                if (tr > best_tr ||
+                    (tr == best_tr &&
+                     (on_orig > best_on_orig ||
+                      (on_orig == best_on_orig &&
+                       (is_man > best_man ||
+                        (is_man == best_man &&
+                         (on_mod > best_on_mod ||
+                          (on_mod == best_on_mod && over > best_ver)))))))) {
+                    best_tr = tr;
+                    best_on_orig = on_orig;
+                    best_man = is_man;
+                    best_on_mod = on_mod;
+                    best_ver = over;
+                    snprintf(best_mag, sizeof best_mag, "%s",
+                             mgs[j].magnitude_id);
+                }
+            }
+            ewguidb_rows_free(mgs);
+        }
+        if (best_mag[0])
+            pref_mag = best_mag;
+    }
 
     /* Sin candidata de magnitud NO se borra la que ya habia (el reinicio deja
        `mags[]` vacio y antes se ponia NULL). */
@@ -614,6 +747,9 @@ static int update_preferred(HypodbState *st, HypodbGroup *g)
     else
         rc = ewguidb_set_preferred_origin(st->db, g->event_id,
                                           pref_origin[0] ? pref_origin : NULL);
+    if (rc != 0)
+        logit("e", "hypodb_ingest: error actualizando preferida de %s: %s\n",
+              g->event_id, ewguidb_last_error(st->db));
     ewguidb_rows_free(ors);
     return rc;
 }
@@ -633,24 +769,87 @@ static int is_manual_pick(HypodbState *st, const CsnhypodbpPick *pk)
     return 0;
 }
 
-/* Modelo de velocidades del ARC (linea 1, offsets 123..135). */
+static void record_manual_pick(HypodbState *st, const char *sta, char phase,
+                               double t)
+{
+    if (!st || !sta || !sta[0] || !(t > 0.0))
+        return;
+    for (int i = 0; i < HYPODB_MAX_MANUAL_PICKS; i++) {
+        if (!st->mpick[i].used)
+            continue;
+        if (strcmp(st->mpick[i].sta, sta) == 0 &&
+            st->mpick[i].phase == phase &&
+            fabs(st->mpick[i].t - t) <= st->cfg.pick_match_tol_sec) {
+            st->mpick[i].t = t;
+            return;
+        }
+    }
+    {
+        HypodbManualPick *mp = &st->mpick[st->mpick_next];
+        st->mpick_next = (st->mpick_next + 1) % HYPODB_MAX_MANUAL_PICKS;
+        mp->used = 1;
+        snprintf(mp->sta, sizeof mp->sta, "%s", sta);
+        mp->phase = phase;
+        mp->t = t;
+    }
+}
+
+static size_t arc_line1_len(const char *msg, size_t len)
+{
+    const char *nl;
+    size_t l1;
+
+    if (!msg || len == 0)
+        return 0;
+    nl = memchr(msg, '\n', len);
+    l1 = nl ? (size_t)(nl - msg) : len;
+    if (l1 > 0 && msg[l1 - 1] == '\r')
+        l1--;
+    return l1;
+}
+
+static int arc_field_has_digit(const char *msg, size_t l1, size_t off, size_t w)
+{
+    if (!msg || off + w > l1)
+        return 0;
+    for (size_t i = 0; i < w; i++)
+        if (msg[off + i] >= '0' && msg[off + i] <= '9')
+            return 1;
+    return 0;
+}
+
+/* Modelo de velocidades del ARC (linea 1, offsets 182..194). */
 static void arc_vmodel(const char *msg, size_t len, char *out, size_t n)
 {
-    int i;
+    size_t l1 = arc_line1_len(msg, len);
+    char raw[EWGUI_ARC_VMODEL_LEN + 1];
+    const char *s;
+    size_t rl;
 
-    out[0] = '\0';
-    if (!msg || len < (size_t)(EWGUI_ARC_VMODEL_OFF + EWGUI_ARC_VMODEL_LEN))
+    if (!out || n == 0)
         return;
-    for (i = 0; i < EWGUI_ARC_VMODEL_LEN && (size_t)i < n - 1; i++)
-        out[i] = msg[EWGUI_ARC_VMODEL_OFF + i];
-    out[i] = '\0';
-    while (i > 0 && (out[i - 1] == ' ' || out[i - 1] == '\t'))
-        out[--i] = '\0';
+    out[0] = '\0';
+    if (l1 < (size_t)(EWGUI_ARC_VMODEL_OFF + EWGUI_ARC_VMODEL_LEN))
+        return;
+    memcpy(raw, msg + EWGUI_ARC_VMODEL_OFF, EWGUI_ARC_VMODEL_LEN);
+    raw[EWGUI_ARC_VMODEL_LEN] = '\0';
+    s = raw;
+    while (*s == ' ' || *s == '\t')
+        s++;
+    rl = strlen(s);
+    while (rl > 0 && (s[rl - 1] == ' ' || s[rl - 1] == '\t' ||
+                      (unsigned char)s[rl - 1] < 0x20))
+        rl--;
+    if (rl >= n)
+        rl = n - 1;
+    memcpy(out, s, rl);
+    out[rl] = '\0';
 }
 
 static int write_origin(HypodbState *st, HypodbGroup *g,
                         const CsnhypodbpSolution *sol, int mod,
-                        const char *vmodel, int confirmed, int history)
+                        const char *vmodel, int has_gap, int has_rms,
+                        int confirmed, int history)
 {
     char origin_id[64];
     EwGuiEventRow ev;
@@ -669,8 +868,11 @@ static int write_origin(HypodbState *st, HypodbGroup *g,
         /* Una iteracion SIEMPRE lleva version (1..9999): sin ella no se puede
            construir la fila propia y, sobre todo, no debe caer en la fila viva
            del asociador. */
-        if (sol->version == 0 || sol->version > 9999u)
+        if (sol->version == 0 || sol->version > 9999u) {
+            logit("e", "hypodb_ingest: iteracion sin version valida (qid=%d mod=%d version=%u): descartada\n",
+                  sol->qid, mod, sol->version);
             return -1;
+        }
         if (ewgui_origin_id_build_iter(origin_id, sizeof origin_id, g->event_id,
                                        mod, sol->version) != 0)
             return -1;
@@ -683,8 +885,11 @@ static int write_origin(HypodbState *st, HypodbGroup *g,
     memset(&ev, 0, sizeof ev);
     snprintf(ev.event_id, sizeof ev.event_id, "%s", g->event_id);
     snprintf(ev.event_type, sizeof ev.event_type, "EARTHQUAKE");
-    if (ewguidb_upsert_event(st->db, &ev) != 0)
+    if (ewguidb_upsert_event(st->db, &ev) != 0) {
+        logit("e", "hypodb_ingest: error upsert event %s: %s\n",
+              g->event_id, ewguidb_last_error(st->db));
         return -1;
+    }
 
     /* origin */
     memset(&o, 0, sizeof o);
@@ -709,14 +914,17 @@ static int write_origin(HypodbState *st, HypodbGroup *g,
     }
     if (vmodel && vmodel[0])
         snprintf(o.velocity_model, sizeof o.velocity_model, "%s", vmodel);
-    o.azimuthal_gap = (sol->gap > 0) ? (double)sol->gap : NAN;
+    o.azimuthal_gap = (has_gap && sol->gap >= 0) ? (double)sol->gap : NAN;
     o.station_count = sol->nph;
-    o.standard_error = (sol->rms > 0.0) ? sol->rms : NAN;
+    o.standard_error = (has_rms && sol->rms >= 0.0) ? sol->rms : NAN;
     /* MANUAL solo para una confirmacion desde la GUI (`InRingConf`). Una
        solucion con picadas manuales del pipeline sigue siendo AUTOMATIC. */
     snprintf(o.status, sizeof o.status, "%s", ewgui_origin_status(confirmed));
-    if (ewguidb_upsert_origin(st->db, &o) != 0)
+    if (ewguidb_upsert_origin(st->db, &o) != 0) {
+        logit("e", "hypodb_ingest: error upsert origin %s: %s\n",
+              origin_id, ewguidb_last_error(st->db));
         return -1;
+    }
 
     /* picks */
     rows = calloc(CSNHYPODBP_MAX_PICKS, sizeof(*rows));
@@ -725,25 +933,49 @@ static int write_origin(HypodbState *st, HypodbGroup *g,
     for (int i = 0; i < sol->npicks && nrows < CSNHYPODBP_MAX_PICKS; i++) {
         const CsnhypodbpPick *pk = &sol->picks[i];
         const char *ph = (pk->phase == 'S') ? "S" : "P";
+        char pid[64];
+        int is_man = is_manual_pick(st, pk);
+        int dst = -1;
 
-        if (hypodb_pick_id(rows[nrows].pick_id, sizeof rows[nrows].pick_id,
-                           origin_id, pk->sta, ph) != 0)
+        if (hypodb_pick_id(pid, sizeof pid, origin_id, pk->sta, ph) != 0) {
+            logit("e", "hypodb_ingest: pick_id > 63 chars (%s/%s.%s), omitida\n",
+                  origin_id, pk->sta, ph);
             continue;
-        snprintf(rows[nrows].origin_id, sizeof rows[nrows].origin_id, "%s",
+        }
+        /* Deduplicar por pick_id (<origin>/pick/<STA>.<FASE>): si la estacion
+           trae dos sensores (p. ej. HHZ+HNZ), gana la manual o la de mayor peso. */
+        for (int j = 0; j < nrows; j++) {
+            if (strcmp(rows[j].pick_id, pid) == 0) {
+                dst = j;
+                break;
+            }
+        }
+        if (dst >= 0) {
+            int cur_man = strcmp(rows[dst].pick_status, "manual") == 0;
+            if (!((is_man && !cur_man) ||
+                  (is_man == cur_man && pk->weight > rows[dst].weight)))
+                continue;
+        } else {
+            dst = nrows++;
+        }
+
+        snprintf(rows[dst].pick_id, sizeof rows[dst].pick_id, "%s", pid);
+        snprintf(rows[dst].origin_id, sizeof rows[dst].origin_id, "%s",
                  origin_id);
-        hypodb_channel_nslco(rows[nrows].channel, sizeof rows[nrows].channel,
+        hypodb_channel_nslco(rows[dst].channel, sizeof rows[dst].channel,
                              pk->net, pk->sta, pk->loc, pk->chan);
-        ewgui_epoch_to_iso(pk->t_pick, rows[nrows].pick_time,
-                     sizeof rows[nrows].pick_time);
-        snprintf(rows[nrows].phase, sizeof rows[nrows].phase, "%s", ph);
-        rows[nrows].weight = pk->weight;
+        ewgui_epoch_to_iso(pk->t_pick, rows[dst].pick_time,
+                           sizeof rows[dst].pick_time);
+        snprintf(rows[dst].phase, sizeof rows[dst].phase, "%s", ph);
+        rows[dst].weight = pk->weight;
         /* El residual del localizador viaja en `uncertainty`. */
-        rows[nrows].residual = pk->residual;
-        snprintf(rows[nrows].pick_status, sizeof rows[nrows].pick_status, "%s",
-                 is_manual_pick(st, pk) ? "manual" : "automatic");
-        nrows++;
+        rows[dst].residual = pk->residual;
+        snprintf(rows[dst].pick_status, sizeof rows[dst].pick_status, "%s",
+                 is_man ? "manual" : "automatic");
     }
     if (ewguidb_replace_picks(st->db, origin_id, rows, nrows) != 0) {
+        logit("e", "hypodb_ingest: error escribiendo picks de %s: %s\n",
+              origin_id, ewguidb_last_error(st->db));
         free(rows);
         return -1;
     }
@@ -764,10 +996,16 @@ static void flush_pending_mags(HypodbState *st, HypodbGroup *g, int mod)
 {
     for (int i = 0; i < HYPODB_MAX_PENDING_MAGS; i++) {
         HypodbPendingMag *pm = &st->pmag[i];
-        if (!pm->used || pm->qid != g->key.qid || pm->mod != mod)
+        if (!pm->used || !group_has_qid(g, pm->qid) || pm->mod != mod)
             continue;
-        apply_magnitude(st, g, pm->mod, pm->type, pm->value, pm->error,
-                        pm->nsta, pm->algorithm, pm->msg, (size_t)pm->msg_len);
+        if (apply_magnitude(st, g, pm->mod, pm->type, pm->value, pm->error,
+                            pm->nsta, pm->algorithm, pm->msg,
+                            (size_t)pm->msg_len) != 0) {
+            const char *err = st->db ? ewguidb_last_error(st->db) : NULL;
+            logit("e", "hypodb_ingest: magnitud pendiente no aplicada (qid=%d mod=%d tipo=%s): %s\n",
+                  pm->qid, pm->mod, pm->type,
+                  (err && err[0]) ? err : "sin detalle");
+        }
         free(pm->msg);
         pm->msg = NULL;
         pm->used = 0;
@@ -779,32 +1017,58 @@ static void store_pending_mag(HypodbState *st, int qid, int mod,
                               int nsta, const char *algorithm,
                               const char *msg, size_t len)
 {
+    HypodbPendingMag *pm = NULL;
+    char *copy;
+
+    /* 1) Deduplicar en sitio si ya habia una pendiente de (qid, mod, type). */
     for (int i = 0; i < HYPODB_MAX_PENDING_MAGS; i++) {
-        HypodbPendingMag *pm = &st->pmag[i];
-        if (pm->used)
-            continue;
-        pm->used = 1;
-        pm->qid = qid;
-        pm->mod = mod;
-        snprintf(pm->type, sizeof pm->type, "%s", type);
-        pm->value = value;
-        pm->error = error;
-        pm->nsta = nsta;
-        snprintf(pm->algorithm, sizeof pm->algorithm, "%s",
-                 (algorithm && algorithm[0]) ? algorithm : "");
-        /* Copia COMPLETA: truncar el mensaje hacia que `rd_chan_mag` escribiera
-           menos entradas de las que hay (y antes, directamente fuera del array).
-           El tamano lo fija el mensaje, no un buffer fijo. */
-        pm->msg = malloc(len + 1);
-        if (!pm->msg) {
-            pm->used = 0;
-            return;
+        if (st->pmag[i].used && st->pmag[i].qid == qid &&
+            st->pmag[i].mod == mod &&
+            strcmp(st->pmag[i].type, type) == 0) {
+            pm = &st->pmag[i];
+            break;
         }
-        pm->msg_len = (int)len;
-        memcpy(pm->msg, msg, len);
-        pm->msg[len] = '\0';
-        return;
     }
+    /* 2) Si no, primer slot libre. */
+    if (!pm) {
+        for (int i = 0; i < HYPODB_MAX_PENDING_MAGS; i++) {
+            if (!st->pmag[i].used) {
+                pm = &st->pmag[i];
+                break;
+            }
+        }
+    }
+    /* 3) Si los 256 estan llenos, reciclar el mas antiguo (menor seq). */
+    if (!pm) {
+        pm = &st->pmag[0];
+        for (int i = 1; i < HYPODB_MAX_PENDING_MAGS; i++) {
+            if (st->pmag[i].seq < pm->seq)
+                pm = &st->pmag[i];
+        }
+    }
+
+    /* Copia COMPLETA: truncar el mensaje hacia que `rd_chan_mag` escribiera
+       menos entradas de las que hay (y antes, directamente fuera del array).
+       El tamano lo fija el mensaje, no un buffer fijo. */
+    copy = malloc(len + 1);
+    if (!copy)
+        return;
+    memcpy(copy, msg, len);
+    copy[len] = '\0';
+
+    free(pm->msg);
+    pm->used = 1;
+    pm->seq = ++st->pmag_seq;
+    pm->qid = qid;
+    pm->mod = mod;
+    snprintf(pm->type, sizeof pm->type, "%s", type);
+    pm->value = value;
+    pm->error = error;
+    pm->nsta = nsta;
+    snprintf(pm->algorithm, sizeof pm->algorithm, "%s",
+             (algorithm && algorithm[0]) ? algorithm : "");
+    pm->msg = copy;
+    pm->msg_len = (int)len;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -847,8 +1111,13 @@ int hypodb_feed_arc(HypodbState *st, const char *msg, size_t len, int mod,
 
     if (st->db) {
         char vmodel[64];
+        size_t l1 = arc_line1_len(msg, len);
+        int has_gap = arc_field_has_digit(msg, l1, 42, 3);
+        int has_rms = arc_field_has_digit(msg, l1, 48, 4);
+
         arc_vmodel(msg, len, vmodel, sizeof vmodel);
-        if (write_origin(st, g, &sol, mod, vmodel, 0, history) != 0)
+        if (write_origin(st, g, &sol, mod, vmodel, has_gap, has_rms,
+                         0, history) != 0)
             return -1;
         flush_pending_mags(st, g, mod);
         if (sol.pref_mag) g->pref_mag = sol.pref_mag;
@@ -869,7 +1138,7 @@ int hypodb_feed_arc(HypodbState *st, const char *msg, size_t len, int mod,
  *     la ultima del pipeline; la confirmacion es un snapshot, no una version);
  *   - escribe con `origin_id` versionado, asi que cada confirmacion es una fila
  *     propia e inmutable;
- *   - no toca la meta del grupo (ni magnitud preferida ni guarda de version).
+ *   - no toca la meta de version del grupo; si el ARC trae BMTYPI lo honra.
  */
 int hypodb_feed_confirmed(HypodbState *st, const char *msg, size_t len, int mod)
 {
@@ -895,13 +1164,19 @@ int hypodb_feed_confirmed(HypodbState *st, const char *msg, size_t len, int mod)
     g = find_group_by_event(st, eid);
     if (!g)
         return -1;
+    if (sol.pref_mag)
+        g->pref_mag = sol.pref_mag;
     if (!st->db)
         return 0;
 
     {
         char vmodel[64];
+        size_t l1 = arc_line1_len(msg, len);
+        int has_gap = arc_field_has_digit(msg, l1, 42, 3);
+        int has_rms = arc_field_has_digit(msg, l1, 48, 4);
+
         arc_vmodel(msg, len, vmodel, sizeof vmodel);
-        if (write_origin(st, g, &sol, mod, vmodel, 1, 0) != 0)
+        if (write_origin(st, g, &sol, mod, vmodel, has_gap, has_rms, 1, 0) != 0)
             return -1;
     }
     logit("t", "hypodb_ingest: confirmacion %s:%d:%u guardada (qid=%d, %d picks)\n",
@@ -958,55 +1233,69 @@ int hypodb_feed_mag(HypodbState *st, const char *msg, size_t len)
 
 int hypodb_feed_pick(HypodbState *st, const char *msg, size_t len)
 {
-    char scnl[64] = "", fmwt[16] = "", tstr[64] = "";
-    char ptok[8] = "", otok[8] = "";
-    int  type, mod, inst, seq, amp1, amp2, amp3;
-    char *dot, sta[8] = "";
+    char line[512];
+    char *tok[14];
+    int ntok = 0;
+    size_t cplen;
+    char *p, *dot, *endp;
+    char sta[8] = "";
     char ph;
     double t;
 
     if (!st || !msg || len == 0)
         return -1;
 
-    if (sscanf(msg, "%d %d %d %d %63s %15s %63s %d %d %d",
-               &type, &mod, &inst, &seq, scnl, fmwt, tstr,
-               &amp1, &amp2, &amp3) < 7)
-        return -1;
+    cplen = (len < sizeof(line) - 1) ? len : (sizeof(line) - 1);
+    memcpy(line, msg, cplen);
+    line[cplen] = '\0';
 
-    sscanf(msg, "%*d %*d %*d %*d %*63s %*15s %*63s %*d %*d %*d %7s %7s",
-           ptok, otok);
-    if (!(otok[0] == 'M' || otok[0] == 'm'))
+    p = line;
+    while (*p && ntok < 14) {
+        while (*p && isspace((unsigned char)*p))
+            p++;
+        if (!*p)
+            break;
+        tok[ntok++] = p;
+        while (*p && !isspace((unsigned char)*p))
+            p++;
+        if (*p)
+            *p++ = '\0';
+    }
+    /* TYPE_PICK_SCNL: type mod inst seq scnl fmwt tstr [amp1 amp2 amp3 phase origin] */
+    if (ntok < 7)
+        return -1;
+    for (int i = 0; i < 4; i++) {
+        (void)strtol(tok[i], &endp, 10);
+        if (endp == tok[i] || *endp != '\0')
+            return -1;
+    }
+    if (ntok < 12 || !(tok[11][0] == 'M' || tok[11][0] == 'm'))
         return 0;   /* solo interesan los manuales */
 
-    dot = strchr(scnl, '.');
+    dot = strchr(tok[4], '.');
     if (dot) {
-        size_t l = (size_t)(dot - scnl);
+        size_t l = (size_t)(dot - tok[4]);
         if (l >= sizeof sta)
             l = sizeof sta - 1;
-        memcpy(sta, scnl, l);
+        memcpy(sta, tok[4], l);
         sta[l] = '\0';
     } else {
-        snprintf(sta, sizeof sta, "%s", scnl);
+        snprintf(sta, sizeof sta, "%s", tok[4]);
     }
 
-    ph = (ptok[0] == 'S' || ptok[0] == 's') ? 'S' : 'P';
-    t = pick_time_to_epoch(tstr);
+    ph = (tok[10][0] == 'S' || tok[10][0] == 's') ? 'S' : 'P';
+    t = pick_time_to_epoch(tok[6]);
     if (t <= 0.0)
         return -1;
 
-    HypodbManualPick *mp = &st->mpick[st->mpick_next];
-    st->mpick_next = (st->mpick_next + 1) % HYPODB_MAX_MANUAL_PICKS;
-    mp->used = 1;
-    snprintf(mp->sta, sizeof mp->sta, "%s", sta);
-    mp->phase = ph;
-    mp->t = t;
+    record_manual_pick(st, sta, ph, t);
     return 0;
 }
 
 int hypodb_load_from_db(HypodbState *st)
 {
     EwGuiEventRow *evs = NULL;
-    int nev = 0;
+    int nev = 0, take;
 
     if (!st || !st->db)
         return 0;
@@ -1014,20 +1303,40 @@ int hypodb_load_from_db(HypodbState *st)
                                     &nev) < 0)
         return -1;
 
-    for (int i = 0; i < nev && st->ngroups < HYPODB_MAX_GROUPS; i++) {
-        HypodbGroup *g = &st->groups[st->ngroups];
+    /* `query_recent_events` viene en ORDER BY creation_time DESC (evs[0] = mas
+       reciente). Se toman los `take` mas recientes y se cargan de mas antiguo a
+       mas nuevo (i = take - 1 .. 0) para mantener el invariante FIFO de
+       `st->groups[]` (groups[0] = mas antiguo al reciclar). */
+    take = (nev < HYPODB_MAX_GROUPS) ? nev : HYPODB_MAX_GROUPS;
+    for (int i = take - 1; i >= 0; i--) {
+        HypodbGroup *g = find_group_by_event(st, evs[i].event_id);
         EwGuiOriginRow *ors = NULL;
         int nor = 0;
 
-        memset(g, 0, sizeof(*g));
-        snprintf(g->event_id, sizeof g->event_id, "%s", evs[i].event_id);
-        g->key.qid = atoi(evs[i].event_id[0] == 'E' ? evs[i].event_id + 1
-                                                    : evs[i].event_id);
+        if (!g) {
+            if (st->ngroups >= HYPODB_MAX_GROUPS) {
+                memmove(&st->groups[0], &st->groups[1],
+                        sizeof(HypodbGroup) * (HYPODB_MAX_GROUPS - 1));
+                st->ngroups--;
+            }
+            g = &st->groups[st->ngroups++];
+            memset(g, 0, sizeof(*g));
+            snprintf(g->event_id, sizeof g->event_id, "%s", evs[i].event_id);
+            g->key.qid = atoi(evs[i].event_id[0] == 'E' ? evs[i].event_id + 1
+                                                        : evs[i].event_id);
+            group_add_qid(g, g->key.qid);
+        } else {
+            /* Grupo creado en memoria mientras la BD estaba caida: la guarda de
+               version debe reflejar solo lo que de verdad esta en PostgreSQL. */
+            g->norigins = 0;
+            group_add_qid(g, g->key.qid);
+        }
 
         if (ewguidb_query_origins(st->db, evs[i].event_id, &ors, &nor) > 0) {
             for (int j = 0; j < nor; j++) {
                 int mod = 0, confirmed = 0;
                 unsigned version = 0;
+                double otime = iso_to_epoch(ors[j].origin_time);
                 EwGuiPickRow *pks = NULL;
                 int npk = 0;
 
@@ -1050,9 +1359,9 @@ int hypodb_load_from_db(HypodbState *st)
                                        version, ors[j].station_count,
                                        isnan(ors[j].standard_error)
                                            ? 9999.0 : ors[j].standard_error,
-                                       0.0);
-                if (!(g->otime > 0.0))
-                    g->otime = iso_to_epoch(ors[j].origin_time);
+                                       otime > 0.0 ? otime : 0.0);
+                if (!(g->otime > 0.0) && otime > 0.0)
+                    g->otime = otime;
 
                 if (ewguidb_query_picks(st->db, ors[j].origin_id, &pks, &npk)
                     > 0) {
@@ -1062,6 +1371,7 @@ int hypodb_load_from_db(HypodbState *st)
                     for (int k = 0; k < npk && nt < CSNHYPODBP_MAX_PICKS; k++) {
                         char net[4], sta[8], loc[4], chan[8];
                         double t;
+                        char ph;
 
                         parse_nslco(pks[k].channel, net, sizeof net,
                                     sta, sizeof sta, loc, sizeof loc,
@@ -1069,9 +1379,12 @@ int hypodb_load_from_db(HypodbState *st)
                         t = iso_to_epoch(pks[k].pick_time);
                         if (t <= 0.0 || !sta[0])
                             continue;
+                        ph = (pks[k].phase[0] == 'S') ? 'S' : 'P';
+                        if (strcmp(pks[k].pick_status, "manual") == 0)
+                            record_manual_pick(st, sta, ph, t);
                         memset(&tmp[nt], 0, sizeof tmp[nt]);
                         snprintf(tmp[nt].sta, sizeof tmp[nt].sta, "%s", sta);
-                        tmp[nt].phase = (pks[k].phase[0] == 'S') ? 'S' : 'P';
+                        tmp[nt].phase = ph;
                         tmp[nt].t_pick = t;
                         nt++;
                     }
@@ -1083,7 +1396,6 @@ int hypodb_load_from_db(HypodbState *st)
             }
             ewguidb_rows_free(ors);
         }
-        st->ngroups++;
     }
 
     ewguidb_rows_free(evs);

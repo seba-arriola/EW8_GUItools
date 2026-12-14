@@ -36,9 +36,15 @@ int ewguidb_config_load(const char *envfile, EwGuiDbConfig *out);
 
 typedef struct EwGuiDb EwGuiDb;
 
-/* Abre la conexión. Devuelve 0 si OK; -1 (error en ewguidb_last_error). */
+/* Abre la conexión (fija la sesión en UTC). Devuelve 0 si OK; -1 (error en ewguidb_last_error). */
 int  ewguidb_open(const EwGuiDbConfig *cfg, EwGuiDb **out);
 void ewguidb_close(EwGuiDb *db);
+
+/* 1 si la conexión sigue activa (CONNECTION_OK), 0 si cayó o es NULL. */
+int  ewguidb_is_ok(const EwGuiDb *db);
+
+/* Si la conexión cayó, intenta PQreset + SET TIME ZONE 'UTC'. 0 si OK, -1 si sigue caída. */
+int  ewguidb_ping_or_reset(EwGuiDb *db);
 
 /* Último error (de conexión o de la última sentencia). Nunca NULL. */
 const char *ewguidb_last_error(const EwGuiDb *db);

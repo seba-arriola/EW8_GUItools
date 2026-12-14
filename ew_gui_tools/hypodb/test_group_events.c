@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <rw_mag.h>
+
 #include "hypodb_ingest.h"
 
 static void mkpick(CsnhypodbpPick *p, const char *sta, char phase, double t)
@@ -76,8 +78,8 @@ int main(void)
        la guarda EventMaxDtSec impide la fusión, así que es un evento nuevo y su
        id lleva otra hora. */
     {
-        CsnhypodbpSolution e;
-        char e5[64];
+        CsnhypodbpSolution e, e_v2;
+        char e5[64], e5_v2[64];
 
         memset(&e, 0, sizeof e);
         e.qid = 111;
@@ -89,6 +91,82 @@ int main(void)
         assert(hypodb_assign_event(st, &e, e5, sizeof e5) == 0);
         assert(strcmp(e5, e1) != 0);
         assert(strncmp(e5, "E111-", 5) == 0);
+
+        /* Regresión H3: una 2.ª iteración del MISMO sismo nuevo (con otime +2 s)
+           debe encontrar `e5` aunque `groups[0]` (el sismo viejo con qid=111)
+           falle `same_event_in_time`. Antes solo miraba `idx[0]` y partía el
+           evento creando un tercer event_id distinto. */
+        e_v2 = e;
+        e_v2.otime += 2.0;
+        assert(hypodb_assign_event(st, &e_v2, e5_v2, sizeof e5_v2) == 0);
+        assert(strcmp(e5_v2, e5) == 0);
+    }
+
+    /* Regresión H8: `hypodb_feed_pick` respeta `len` (sin depender de NUL al
+       final) y acepta amplitudes con punto decimal antes de `P M`. */
+    {
+        const char *raw =
+            "8 4 1 99 GO09.HHZ.C1.-- U0 20261010120005.120 123.45 -67.8 0.5 P M"
+            "BASURA_FUERA_DE_LEN";
+        size_t valid_len = strlen(raw) - strlen("BASURA_FUERA_DE_LEN");
+        assert(hypodb_feed_pick(st, raw, valid_len) == 0);
+        /* Truncado antes del token M -> no debe leer la M que queda fuera de len. */
+        assert(hypodb_feed_pick(st, raw, valid_len - 2) == 0);
+    }
+
+    /* Regresión H3 + H9: magnitudes pendientes con desalojo FIFO (> 256 entradas)
+       y deduplicación por (qid, mod, type) sin fugas de memoria. */
+    {
+        MAG_INFO m;
+        char mbuf[512];
+
+        for (int i = 0; i < 300; i++) {
+            memset(&m, 0, sizeof m);
+            snprintf(m.qid, sizeof m.qid, "%d", 900000 + i);
+            m.origin_version = 163;
+            snprintf(m.szmagtype, sizeof m.szmagtype, "ML");
+            m.mag = 3.5;
+            m.nstations = 1;
+            snprintf(m.algorithm, sizeof m.algorithm, "CSNNet");
+            assert(wr_mag_scnl(&m, mbuf, sizeof mbuf) == 0);
+            assert(hypodb_feed_mag(st, mbuf, strlen(mbuf)) == 0);
+        }
+        /* Actualización repetida del mismo (qid, mod, type) pendiente */
+        snprintf(m.qid, sizeof m.qid, "%d", 900299);
+        m.mag = 4.0;
+        assert(wr_mag_scnl(&m, mbuf, sizeof mbuf) == 0);
+        assert(hypodb_feed_mag(st, mbuf, strlen(mbuf)) == 0);
+
+        /* Magnitud con qid secundario fusionado en el grupo 1 (qid=222 -> e1) */
+        snprintf(m.qid, sizeof m.qid, "222");
+        m.origin_version = 162;
+        assert(wr_mag_scnl(&m, mbuf, sizeof mbuf) == 0);
+        assert(hypodb_feed_mag(st, mbuf, strlen(mbuf)) == 0);
+    }
+
+    /* Regresión H10: ARC con Línea 1 corta (164 bytes + '\n') no debe leer
+       version/manual de la Línea 2. */
+    {
+        char short_arc[512];
+        CsnhypodbpSolution ssol;
+
+        memset(short_arc, ' ', 164);
+        memcpy(short_arc, "2026101012000000", 16);
+        memcpy(short_arc + 16, "33S4500070W660001250   4180 10  35", 34);
+        memcpy(short_arc + 136, "0000777777", 10);
+        short_arc[161] = '3';
+        short_arc[164] = '\n';
+        /* En la línea 2 colocamos dígitos y 'M' donde caerían 174 y 178..181
+           si se indexara el mensaje completo sin cortar en '\n'. */
+        memset(short_arc + 165, '9', 60);
+        short_arc[174] = 'M';
+        short_arc[225] = '\n';
+        short_arc[226] = '\0';
+        assert(csnhypodbp_parse_solution(short_arc, strlen(short_arc), 162,
+                                         &ssol) == 0);
+        assert(ssol.qid == 777777);
+        assert(ssol.version == 3u);
+        assert(ssol.manual == 0);
     }
 
     hypodb_state_free(st);

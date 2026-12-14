@@ -4,6 +4,7 @@
  */
 
 #include <ctype.h>
+#include <locale.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,7 @@
 struct EwGuiDb {
     PGconn *conn;
     char    err[512];
+    int     in_tx;
 };
 
 /* --- Configuración -------------------------------------------------------- */
@@ -150,6 +152,19 @@ int ewguidb_open(const EwGuiDbConfig *cfg, EwGuiDb **out)
         return -1;
     }
 
+    {
+        PGresult *tz = PQexec(db->conn, "SET TIME ZONE 'UTC'");
+        if (PQresultStatus(tz) != PGRES_COMMAND_OK) {
+            snprintf(db->err, sizeof(db->err), "%s", PQerrorMessage(db->conn));
+            PQclear(tz);
+            PQfinish(db->conn);
+            db->conn = NULL;
+            *out = db;
+            return -1;
+        }
+        PQclear(tz);
+    }
+
     db->err[0] = '\0';
     *out = db;
     return 0;
@@ -162,6 +177,35 @@ void ewguidb_close(EwGuiDb *db)
     if (db->conn)
         PQfinish(db->conn);
     free(db);
+}
+
+int ewguidb_is_ok(const EwGuiDb *db)
+{
+    return (db && db->conn && PQstatus(db->conn) == CONNECTION_OK) ? 1 : 0;
+}
+
+int ewguidb_ping_or_reset(EwGuiDb *db)
+{
+    PGresult *tz;
+
+    if (!db || !db->conn)
+        return -1;
+    if (PQstatus(db->conn) == CONNECTION_OK)
+        return 0;
+    PQreset(db->conn);
+    if (PQstatus(db->conn) != CONNECTION_OK) {
+        snprintf(db->err, sizeof(db->err), "%s", PQerrorMessage(db->conn));
+        return -1;
+    }
+    tz = PQexec(db->conn, "SET TIME ZONE 'UTC'");
+    if (PQresultStatus(tz) != PGRES_COMMAND_OK) {
+        snprintf(db->err, sizeof(db->err), "%s", PQerrorMessage(db->conn));
+        PQclear(tz);
+        return -1;
+    }
+    PQclear(tz);
+    db->err[0] = '\0';
+    return 0;
 }
 
 const char *ewguidb_last_error(const EwGuiDb *db)
@@ -177,14 +221,38 @@ const char *ewguidb_last_error(const EwGuiDb *db)
 
 /* --- Utilidades internas -------------------------------------------------- */
 
+static PGresult *exec_params_retry(EwGuiDb *db, const char *sql, int nparams,
+                                   const char *const *values)
+{
+    PGresult *res;
+    ExecStatusType st;
+
+    if (!db->in_tx && PQstatus(db->conn) != CONNECTION_OK) {
+        if (ewguidb_ping_or_reset(db) != 0)
+            return NULL;
+    }
+    res = PQexecParams(db->conn, sql, nparams, NULL, values, NULL, NULL, 0);
+    st = PQresultStatus(res);
+    if (st != PGRES_COMMAND_OK && st != PGRES_TUPLES_OK &&
+        !db->in_tx && PQstatus(db->conn) != CONNECTION_OK) {
+        PQclear(res);
+        if (ewguidb_ping_or_reset(db) != 0)
+            return NULL;
+        res = PQexecParams(db->conn, sql, nparams, NULL, values, NULL, NULL, 0);
+    }
+    return res;
+}
+
 static int run_params(EwGuiDb *db, const char *sql, int nparams,
                       const char *const *values)
 {
-    PGresult *res = PQexecParams(db->conn, sql, nparams, NULL, values,
-                                 NULL, NULL, 0);
-    ExecStatusType st = PQresultStatus(res);
+    PGresult *res = exec_params_retry(db, sql, nparams, values);
+    ExecStatusType st;
     int rc = 0;
 
+    if (!res)
+        return -1;
+    st = PQresultStatus(res);
     if (st != PGRES_COMMAND_OK && st != PGRES_TUPLES_OK) {
         snprintf(db->err, sizeof(db->err), "%s", PQerrorMessage(db->conn));
         rc = -1;
@@ -212,6 +280,10 @@ static const char *nn(const char *s)
 static const char *dbl_fmt(double v, char *buf, size_t n)
 {
     snprintf(buf, n, "%.6f", v);
+    /* Independiente de LC_NUMERIC (p. ej. procesos GUI en es_CL.UTF-8). */
+    for (char *p = buf; *p; p++)
+        if (*p == ',')
+            *p = '.';
     return buf;
 }
 
@@ -220,8 +292,7 @@ static const char *dbl_or_null(double v, char *buf, size_t n)
 {
     if (isnan(v))
         return NULL;
-    snprintf(buf, n, "%.6f", v);
-    return buf;
+    return dbl_fmt(v, buf, n);
 }
 
 /* Formatea un int; NULL (SQL NULL) si es negativo. */
@@ -243,7 +314,26 @@ static void get_str(PGresult *r, int row, int col, char *out, size_t n)
 
 static double get_dbl(PGresult *r, int row, int col)
 {
-    return PQgetisnull(r, row, col) ? NAN : atof(PQgetvalue(r, row, col));
+    const char *s;
+    const struct lconv *lc;
+    char dec;
+
+    if (PQgetisnull(r, row, col))
+        return NAN;
+    s = PQgetvalue(r, row, col);
+    lc = localeconv();
+    dec = (lc && lc->decimal_point && lc->decimal_point[0])
+              ? lc->decimal_point[0] : '.';
+    if (dec != '.' && strchr(s, '.')) {
+        char tmp[64];
+        size_t i;
+
+        for (i = 0; s[i] && i + 1 < sizeof(tmp); i++)
+            tmp[i] = (s[i] == '.') ? dec : s[i];
+        tmp[i] = '\0';
+        return strtod(tmp, NULL);
+    }
+    return strtod(s, NULL);
 }
 
 static int get_int(PGresult *r, int row, int col)
@@ -410,37 +500,82 @@ int ewguidb_upsert_tensor(EwGuiDb *db, const EwGuiTensorRow *row)
     return run_params(db, sql, 17, v);
 }
 
+#define EWGUI_DB_BATCH_ROWS 32
+
 int ewguidb_replace_picks(EwGuiDb *db, const char *origin_id,
                           const EwGuiPickRow *rows, int n)
 {
-    if (!db || !db->conn || !origin_id || n < 0)
+    if (!db || !db->conn || !origin_id || n < 0 || (n > 0 && !rows))
         return -1;
     if (ewguidb_exec(db, "BEGIN") != 0)
         return -1;
+    db->in_tx = 1;
 
     const char *dv[1] = { origin_id };
     if (run_params(db, "DELETE FROM pick WHERE origin_id=$1", 1, dv) != 0)
         goto fail;
 
-    static const char *sql =
-        "INSERT INTO pick (pick_id,origin_id,channel,pick_time,phase,weight,"
-        "pick_status,uncertainty) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)";
-    for (int i = 0; i < n; i++) {
-        char w[32], u[32];
-        const char *v[8] = {
-            rows[i].pick_id, origin_id, nn(rows[i].channel),
-            rows[i].pick_time, nn(rows[i].phase),
-            dbl_fmt(rows[i].weight, w, sizeof w),
-            rows[i].pick_status[0] ? rows[i].pick_status : "automatic",
-            /* `uncertainty` guarda el residual del localizador (NULL si no hay). */
-            dbl_or_null(rows[i].residual, u, sizeof u),
-        };
-        if (run_params(db, sql, 8, v) != 0)
-            goto fail;
+    {
+        int i = 0;
+        while (i < n) {
+            char sql[4096];
+            char wbuf[EWGUI_DB_BATCH_ROWS][32];
+            char ubuf[EWGUI_DB_BATCH_ROWS][32];
+            const char *v[EWGUI_DB_BATCH_ROWS * 8];
+            int b = 0, np = 0;
+            int off = snprintf(sql, sizeof sql,
+                "INSERT INTO pick (pick_id,origin_id,channel,pick_time,phase,"
+                "weight,pick_status,uncertainty) VALUES ");
+
+            for (; i < n && b < EWGUI_DB_BATCH_ROWS; i++) {
+                int dup = 0;
+                /* Si el llamante trae pick_id repetido, gana la ultima ocurrencia
+                   (PostgreSQL prohibe repetir la misma PK dentro de un VALUES
+                   con ON CONFLICT DO UPDATE). */
+                for (int j = i + 1; j < n; j++) {
+                    if (strcmp(rows[i].pick_id, rows[j].pick_id) == 0) {
+                        dup = 1;
+                        break;
+                    }
+                }
+                if (dup)
+                    continue;
+
+                off += snprintf(sql + off, sizeof sql - (size_t)off,
+                    "%s($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
+                    b > 0 ? "," : "",
+                    np + 1, np + 2, np + 3, np + 4,
+                    np + 5, np + 6, np + 7, np + 8);
+                v[np++] = rows[i].pick_id;
+                v[np++] = origin_id;
+                v[np++] = nn(rows[i].channel);
+                v[np++] = rows[i].pick_time;
+                v[np++] = nn(rows[i].phase);
+                v[np++] = dbl_fmt(rows[i].weight, wbuf[b], sizeof wbuf[b]);
+                v[np++] = rows[i].pick_status[0] ? rows[i].pick_status
+                                                 : "automatic";
+                /* `uncertainty` guarda el residual del localizador (NULL si no hay). */
+                v[np++] = dbl_or_null(rows[i].residual, ubuf[b], sizeof ubuf[b]);
+                b++;
+            }
+            if (b > 0) {
+                snprintf(sql + off, sizeof sql - (size_t)off,
+                    " ON CONFLICT (pick_id) DO UPDATE SET "
+                    "channel=EXCLUDED.channel,pick_time=EXCLUDED.pick_time,"
+                    "phase=EXCLUDED.phase,weight=EXCLUDED.weight,"
+                    "pick_status=EXCLUDED.pick_status,"
+                    "uncertainty=EXCLUDED.uncertainty");
+                if (run_params(db, sql, np, v) != 0)
+                    goto fail;
+            }
+        }
     }
+
+    db->in_tx = 0;
     return ewguidb_exec(db, "COMMIT");
 
 fail:
+    db->in_tx = 0;
     ewguidb_exec(db, "ROLLBACK");
     return -1;
 }
@@ -448,34 +583,74 @@ fail:
 int ewguidb_replace_station_magnitudes(EwGuiDb *db, const char *magnitude_id,
                                        const EwGuiStaMagRow *rows, int n)
 {
-    if (!db || !db->conn || !magnitude_id || n < 0)
+    if (!db || !db->conn || !magnitude_id || n < 0 || (n > 0 && !rows))
         return -1;
     if (ewguidb_exec(db, "BEGIN") != 0)
         return -1;
+    db->in_tx = 1;
 
     const char *dv[1] = { magnitude_id };
     if (run_params(db, "DELETE FROM station_magnitude WHERE magnitude_id=$1",
                    1, dv) != 0)
         goto fail;
 
-    static const char *sql =
-        "INSERT INTO station_magnitude (station_magnitude_id,magnitude_id,"
-        "channel,read_amplitude,calculated_magnitude,amplitude_type) "
-        "VALUES ($1,$2,$3,$4,$5,$6)";
-    for (int i = 0; i < n; i++) {
-        char amp[32], mag[32];
-        const char *v[6] = {
-            rows[i].station_magnitude_id, magnitude_id, nn(rows[i].channel),
-            dbl_or_null(rows[i].read_amplitude, amp, sizeof amp),
-            dbl_or_null(rows[i].calculated_magnitude, mag, sizeof mag),
-            nn(rows[i].amplitude_type),
-        };
-        if (run_params(db, sql, 6, v) != 0)
-            goto fail;
+    {
+        int i = 0;
+        while (i < n) {
+            char sql[4096];
+            char abuf[EWGUI_DB_BATCH_ROWS][32];
+            char mbuf[EWGUI_DB_BATCH_ROWS][32];
+            const char *v[EWGUI_DB_BATCH_ROWS * 6];
+            int b = 0, np = 0;
+            int off = snprintf(sql, sizeof sql,
+                "INSERT INTO station_magnitude (station_magnitude_id,"
+                "magnitude_id,channel,read_amplitude,calculated_magnitude,"
+                "amplitude_type) VALUES ");
+
+            for (; i < n && b < EWGUI_DB_BATCH_ROWS; i++) {
+                int dup = 0;
+                for (int j = i + 1; j < n; j++) {
+                    if (strcmp(rows[i].station_magnitude_id,
+                               rows[j].station_magnitude_id) == 0) {
+                        dup = 1;
+                        break;
+                    }
+                }
+                if (dup)
+                    continue;
+
+                off += snprintf(sql + off, sizeof sql - (size_t)off,
+                    "%s($%d,$%d,$%d,$%d,$%d,$%d)",
+                    b > 0 ? "," : "",
+                    np + 1, np + 2, np + 3, np + 4, np + 5, np + 6);
+                v[np++] = rows[i].station_magnitude_id;
+                v[np++] = magnitude_id;
+                v[np++] = nn(rows[i].channel);
+                v[np++] = dbl_or_null(rows[i].read_amplitude, abuf[b],
+                                      sizeof abuf[b]);
+                v[np++] = dbl_or_null(rows[i].calculated_magnitude, mbuf[b],
+                                      sizeof mbuf[b]);
+                v[np++] = nn(rows[i].amplitude_type);
+                b++;
+            }
+            if (b > 0) {
+                snprintf(sql + off, sizeof sql - (size_t)off,
+                    " ON CONFLICT (station_magnitude_id) DO UPDATE SET "
+                    "channel=EXCLUDED.channel,"
+                    "read_amplitude=EXCLUDED.read_amplitude,"
+                    "calculated_magnitude=EXCLUDED.calculated_magnitude,"
+                    "amplitude_type=EXCLUDED.amplitude_type");
+                if (run_params(db, sql, np, v) != 0)
+                    goto fail;
+            }
+        }
     }
+
+    db->in_tx = 0;
     return ewguidb_exec(db, "COMMIT");
 
 fail:
+    db->in_tx = 0;
     ewguidb_exec(db, "ROLLBACK");
     return -1;
 }
@@ -521,14 +696,16 @@ int ewguidb_query_recent_events(EwGuiDb *db, int hours,
     snprintf(hbuf, sizeof hbuf, "%d", hours < 0 ? 0 : hours);
     const char *v[1] = { hbuf };
 
-    PGresult *res = PQexecParams(db->conn,
+    PGresult *res = exec_params_retry(db,
         "SELECT event_id,event_type,felt,published,preferred_origin_id,"
         "preferred_magnitude_id FROM event "
         "WHERE creation_time >= now() - ($1::int * interval '1 hour') "
-        "ORDER BY creation_time DESC, event_id", 1, NULL, v, NULL, NULL, 0);
-    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
-        snprintf(db->err, sizeof(db->err), "%s", PQerrorMessage(db->conn));
-        PQclear(res);
+        "ORDER BY creation_time DESC, event_id", 1, v);
+    if (!res || PQresultStatus(res) != PGRES_TUPLES_OK) {
+        if (res) {
+            snprintf(db->err, sizeof(db->err), "%s", PQerrorMessage(db->conn));
+            PQclear(res);
+        }
         return -1;
     }
 
@@ -569,17 +746,19 @@ int ewguidb_query_map_events(EwGuiDb *db, int hours,
     snprintf(hbuf, sizeof hbuf, "%d", hours < 0 ? 0 : hours);
     const char *v[1] = { hbuf };
 
-    PGresult *res = PQexecParams(db->conn,
+    PGresult *res = exec_params_retry(db,
         "SELECT e.event_id,e.preferred_origin_id,o.origin_time,o.latitude,"
         "o.longitude,o.depth,COALESCE(m.magnitude_value,0.0),"
         "COALESCE(m.magnitude_type,'') "
         "FROM event e JOIN origin o ON o.origin_id=e.preferred_origin_id "
         "LEFT JOIN magnitude m ON m.magnitude_id=e.preferred_magnitude_id "
         "WHERE e.creation_time >= now() - ($1::int * interval '1 hour') "
-        "ORDER BY o.origin_time DESC, e.event_id", 1, NULL, v, NULL, NULL, 0);
-    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
-        snprintf(db->err, sizeof(db->err), "%s", PQerrorMessage(db->conn));
-        PQclear(res);
+        "ORDER BY o.origin_time DESC, e.event_id", 1, v);
+    if (!res || PQresultStatus(res) != PGRES_TUPLES_OK) {
+        if (res) {
+            snprintf(db->err, sizeof(db->err), "%s", PQerrorMessage(db->conn));
+            PQclear(res);
+        }
         return -1;
     }
 
@@ -647,37 +826,29 @@ int ewguidb_search_events(EwGuiDb *db, const EwGuiSearchFilter *f,
     np = 2;
 
     if (f->have_lat) {
-        snprintf(vbuf[nbuf], sizeof vbuf[nbuf], "%.6f", f->lat_min);
-        v[np++] = vbuf[nbuf++];
-        snprintf(vbuf[nbuf], sizeof vbuf[nbuf], "%.6f", f->lat_max);
-        v[np++] = vbuf[nbuf++];
+        v[np++] = dbl_fmt(f->lat_min, vbuf[nbuf], sizeof vbuf[nbuf]); nbuf++;
+        v[np++] = dbl_fmt(f->lat_max, vbuf[nbuf], sizeof vbuf[nbuf]); nbuf++;
         off += snprintf(sql + off, sizeof sql - off,
                         " AND o.latitude >= $%d AND o.latitude <= $%d",
                         np - 1, np);
     }
     if (f->have_lon) {
-        snprintf(vbuf[nbuf], sizeof vbuf[nbuf], "%.6f", f->lon_min);
-        v[np++] = vbuf[nbuf++];
-        snprintf(vbuf[nbuf], sizeof vbuf[nbuf], "%.6f", f->lon_max);
-        v[np++] = vbuf[nbuf++];
+        v[np++] = dbl_fmt(f->lon_min, vbuf[nbuf], sizeof vbuf[nbuf]); nbuf++;
+        v[np++] = dbl_fmt(f->lon_max, vbuf[nbuf], sizeof vbuf[nbuf]); nbuf++;
         off += snprintf(sql + off, sizeof sql - off,
                         " AND o.longitude >= $%d AND o.longitude <= $%d",
                         np - 1, np);
     }
     if (f->have_depth) {
-        snprintf(vbuf[nbuf], sizeof vbuf[nbuf], "%.6f", f->depth_min);
-        v[np++] = vbuf[nbuf++];
-        snprintf(vbuf[nbuf], sizeof vbuf[nbuf], "%.6f", f->depth_max);
-        v[np++] = vbuf[nbuf++];
+        v[np++] = dbl_fmt(f->depth_min, vbuf[nbuf], sizeof vbuf[nbuf]); nbuf++;
+        v[np++] = dbl_fmt(f->depth_max, vbuf[nbuf], sizeof vbuf[nbuf]); nbuf++;
         off += snprintf(sql + off, sizeof sql - off,
                         " AND o.depth >= $%d AND o.depth <= $%d",
                         np - 1, np);
     }
     if (f->have_mag) {
-        snprintf(vbuf[nbuf], sizeof vbuf[nbuf], "%.6f", f->mag_min);
-        v[np++] = vbuf[nbuf++];
-        snprintf(vbuf[nbuf], sizeof vbuf[nbuf], "%.6f", f->mag_max);
-        v[np++] = vbuf[nbuf++];
+        v[np++] = dbl_fmt(f->mag_min, vbuf[nbuf], sizeof vbuf[nbuf]); nbuf++;
+        v[np++] = dbl_fmt(f->mag_max, vbuf[nbuf], sizeof vbuf[nbuf]); nbuf++;
         off += snprintf(sql + off, sizeof sql - off,
                         " AND m.magnitude_value >= $%d AND m.magnitude_value <= $%d",
                         np - 1, np);
@@ -688,10 +859,12 @@ int ewguidb_search_events(EwGuiDb *db, const EwGuiSearchFilter *f,
     snprintf(sql + off, sizeof sql - off,
              " ORDER BY o.origin_time DESC, e.event_id LIMIT $%d", np);
 
-    PGresult *res = PQexecParams(db->conn, sql, np, NULL, v, NULL, NULL, 0);
-    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
-        snprintf(db->err, sizeof(db->err), "%s", PQerrorMessage(db->conn));
-        PQclear(res);
+    PGresult *res = exec_params_retry(db, sql, np, v);
+    if (!res || PQresultStatus(res) != PGRES_TUPLES_OK) {
+        if (res) {
+            snprintf(db->err, sizeof(db->err), "%s", PQerrorMessage(db->conn));
+            PQclear(res);
+        }
         return -1;
     }
 
@@ -730,15 +903,17 @@ int ewguidb_query_origins(EwGuiDb *db, const char *event_id,
     *n = 0;
 
     const char *v[1] = { event_id };
-    PGresult *res = PQexecParams(db->conn,
+    PGresult *res = exec_params_retry(db,
         "SELECT origin_id,event_id,origin_time,latitude,longitude,depth,"
         "author,software,location_algorithm,velocity_model,azimuthal_gap,"
         "station_count,standard_error,status,creation_time FROM origin "
         "WHERE event_id=$1 ORDER BY creation_time DESC, origin_time DESC, origin_id",
-        1, NULL, v, NULL, NULL, 0);
-    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
-        snprintf(db->err, sizeof(db->err), "%s", PQerrorMessage(db->conn));
-        PQclear(res);
+        1, v);
+    if (!res || PQresultStatus(res) != PGRES_TUPLES_OK) {
+        if (res) {
+            snprintf(db->err, sizeof(db->err), "%s", PQerrorMessage(db->conn));
+            PQclear(res);
+        }
         return -1;
     }
 
@@ -785,14 +960,16 @@ int ewguidb_query_picks(EwGuiDb *db, const char *origin_id,
     *n = 0;
 
     const char *v[1] = { origin_id };
-    PGresult *res = PQexecParams(db->conn,
+    PGresult *res = exec_params_retry(db,
         "SELECT pick_id,origin_id,channel,pick_time,phase,weight,pick_status,"
         "uncertainty "
         "FROM pick WHERE origin_id=$1 ORDER BY pick_time, pick_id",
-        1, NULL, v, NULL, NULL, 0);
-    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
-        snprintf(db->err, sizeof(db->err), "%s", PQerrorMessage(db->conn));
-        PQclear(res);
+        1, v);
+    if (!res || PQresultStatus(res) != PGRES_TUPLES_OK) {
+        if (res) {
+            snprintf(db->err, sizeof(db->err), "%s", PQerrorMessage(db->conn));
+            PQclear(res);
+        }
         return -1;
     }
 
@@ -830,14 +1007,16 @@ int ewguidb_query_magnitudes(EwGuiDb *db, const char *origin_id,
     *n = 0;
 
     const char *v[1] = { origin_id };
-    PGresult *res = PQexecParams(db->conn,
+    PGresult *res = exec_params_retry(db,
         "SELECT magnitude_id,origin_id,magnitude_value,magnitude_type,"
         "mag_uncertainty,calculation_method,station_count FROM magnitude "
         "WHERE origin_id=$1 ORDER BY magnitude_type, magnitude_id",
-        1, NULL, v, NULL, NULL, 0);
-    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
-        snprintf(db->err, sizeof(db->err), "%s", PQerrorMessage(db->conn));
-        PQclear(res);
+        1, v);
+    if (!res || PQresultStatus(res) != PGRES_TUPLES_OK) {
+        if (res) {
+            snprintf(db->err, sizeof(db->err), "%s", PQerrorMessage(db->conn));
+            PQclear(res);
+        }
         return -1;
     }
 
@@ -877,14 +1056,16 @@ int ewguidb_query_station_magnitudes(EwGuiDb *db, const char *magnitude_id,
     *n = 0;
 
     const char *v[1] = { magnitude_id };
-    PGresult *res = PQexecParams(db->conn,
+    PGresult *res = exec_params_retry(db,
         "SELECT station_magnitude_id,magnitude_id,channel,read_amplitude,"
         "calculated_magnitude,amplitude_type FROM station_magnitude "
         "WHERE magnitude_id=$1 ORDER BY channel, station_magnitude_id",
-        1, NULL, v, NULL, NULL, 0);
-    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
-        snprintf(db->err, sizeof(db->err), "%s", PQerrorMessage(db->conn));
-        PQclear(res);
+        1, v);
+    if (!res || PQresultStatus(res) != PGRES_TUPLES_OK) {
+        if (res) {
+            snprintf(db->err, sizeof(db->err), "%s", PQerrorMessage(db->conn));
+            PQclear(res);
+        }
         return -1;
     }
 

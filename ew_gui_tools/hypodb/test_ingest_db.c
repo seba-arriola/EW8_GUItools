@@ -159,6 +159,9 @@ int main(void)
     memset(&cfg, 0, sizeof cfg);
     cfg.group_pick_tol_sec = 0.1;
     cfg.group_min_match_picks = 3;
+    cfg.event_max_dt_sec = 300.0;
+    cfg.event_load_hours = 24;
+    cfg.pick_match_tol_sec = 0.05;
     st = hypodb_state_new(&cfg);
     assert(st);
     hypodb_state_set_db(st, db);
@@ -501,6 +504,95 @@ int main(void)
             assert(seen_iter && seen_conf);
         }
         ewguidb_rows_free(ors);
+
+        /* Regresion H6: aunque 162 tenia CSNMan (ML 4.4) y 163 CSNNet (ML 4.8),
+           CSNMan manda sobre CSNNet; si 163 recibe Mwp, Mwp pasa a preferida y
+           sobrevive a un reinicio aunque luego llegue otro ML. */
+        {
+            MAG_INFO mg;
+            char mbuf[2048];
+            HypodbState *st3;
+
+            memset(&mg, 0, sizeof mg);
+            snprintf(mg.qid, sizeof mg.qid, "987654");
+            mg.origin_version = 163;
+            snprintf(mg.szmagtype, sizeof mg.szmagtype, "Mwp");
+            mg.mag = 5.2;
+            mg.error = 0.1;
+            mg.nstations = 3;
+            snprintf(mg.algorithm, sizeof mg.algorithm, "CSNNet");
+            assert(wr_mag_scnl(&mg, mbuf, sizeof mbuf) == 0);
+            assert(hypodb_feed_mag(st, mbuf, strlen(mbuf)) == 0);
+            check_preferred(db, EID ":163:8", EID ":163:8:I/mag/Mwp");
+
+            /* Reinicio: recargar de la BD y recibir un ML nuevo NO debe degradar
+               la preferida de Mwp a ML. */
+            st3 = hypodb_state_new(&cfg);
+            assert(st3);
+            hypodb_state_set_db(st3, db);
+            assert(hypodb_load_from_db(st3) == 0);
+            snprintf(mg.szmagtype, sizeof mg.szmagtype, "ML");
+            mg.mag = 4.9;
+            assert(wr_mag_scnl(&mg, mbuf, sizeof mbuf) == 0);
+            assert(hypodb_feed_mag(st3, mbuf, strlen(mbuf)) == 0);
+            check_preferred(db, EID ":163:8", EID ":163:8:I/mag/Mwp");
+            hypodb_state_free(st3);
+        }
+
+        /* Regresion H7 + H8 + H10:
+           - dos sensores en la misma estacion y fase (GO01 HHZ P + GO01 HNZ P)
+             no rompen `pick_pkey`;
+           - RMS = 0.00 ("0000") se persiste como 0.0 (no NULL);
+           - una picada manual persiste su `pick_status = "manual"` tras
+             recargar el estado desde PostgreSQL. */
+        {
+            const char *mpick =
+                "8 4 1 1 GO01.HHZ.C1.-- U0 20261010120005.120 100.5 200 300 P M";
+            char darc[8192];
+            EwGuiOriginRow *dors = NULL;
+            EwGuiPickRow *dpks = NULL;
+            int ndor = 0, ndpk = 0;
+            HypodbState *st4;
+
+            assert(hypodb_feed_pick(st, mpick, strlen(mpick)) == 0);
+            build_arc(darc, 987654, 12, 1);
+            memcpy(darc + 48, "0000", 4);   /* RMS = 0.00 s exacto */
+            add_phase(darc, "GO01", "C1", "HNZ", 'P',
+                      "20261010120005.13", "--");
+            assert(hypodb_feed_arc(st, darc, strlen(darc), 162, 0) == 0);
+
+            assert(ewguidb_query_origins(db, EID, &dors, &ndor) >= 1);
+            {
+                int found = 0;
+                for (int i = 0; i < ndor; i++) {
+                    if (strcmp(dors[i].origin_id, EID ":162") == 0) {
+                        found = 1;
+                        assert(!isnan(dors[i].standard_error));
+                        assert(fabs(dors[i].standard_error) < 1e-9);
+                    }
+                }
+                assert(found);
+            }
+            ewguidb_rows_free(dors);
+
+            assert(ewguidb_query_picks(db, EID ":162", &dpks, &ndpk) == 2);
+            assert(strcmp(dpks[0].phase, "P") == 0);
+            assert(strcmp(dpks[0].pick_status, "manual") == 0);
+            ewguidb_rows_free(dpks);
+
+            /* Tras reiniciar sin volver a leer PICK_RING, una nueva version
+               conserva `pick_status = "manual"`. */
+            st4 = hypodb_state_new(&cfg);
+            assert(st4);
+            hypodb_state_set_db(st4, db);
+            assert(hypodb_load_from_db(st4) == 0);
+            build_arc(darc, 987654, 13, 1);
+            assert(hypodb_feed_arc(st4, darc, strlen(darc), 162, 0) == 0);
+            assert(ewguidb_query_picks(db, EID ":162", &dpks, &ndpk) == 2);
+            assert(strcmp(dpks[0].pick_status, "manual") == 0);
+            ewguidb_rows_free(dpks);
+            hypodb_state_free(st4);
+        }
     }
 
     ewguidb_exec(db, "DELETE FROM event WHERE event_id='" EID "'");

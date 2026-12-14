@@ -64,6 +64,15 @@ ck  "iteraciones: version 1..9999 obligatoria"       'sol->version == 0 \|\| sol
 ck  "iteraciones: la meta se actualiza (ancla mags)" 'update_origin_meta\(g, origin_id, mod, sol->manual, sol->version' hypodb_ingest.c
 ck  "magnitudes: se proyectan a todas las filas del mod" 'omod != mod \|\| oconf'     hypodb_ingest.c
 
+# --- Robustez de anillo, latido, reconexion y zona horaria UTC (revision) ---
+ck  "anillo: procesa GET_MISS y GET_NOTRACK"           'rc == GET_MISS \|\| rc == GET_NOTRACK' hypodb_ingest_main.c
+ck  "anillo: purga inicial hasta GET_NONE"             '!= GET_NONE'                           hypodb_ingest_main.c
+ck  "heartbeat: resuelve MyModuleId y emite latidos"   'maybe_heartbeat\('                     hypodb_ingest_main.c
+ck  "reconexion: detecta caida de BD en caliente"      '!ewguidb_is_ok\(db\)'                  hypodb_ingest_main.c
+ck  "utc: ewguidb_open fija la sesion en UTC"          "SET TIME ZONE 'UTC'"                   ../common/src/ewgui_db.c
+ck  "grupos: recarga respeta orden FIFO"               'for \(int i = take - 1; i >= 0; i--\)' hypodb_ingest.c
+ck  "grupos: soporta multiples qid por evento"         'group_has_qid\('                       hypodb_ingest.c
+
 if [ "$fails" -eq 0 ]; then
     echo "OK: invariantes de hypodb_ingest"
 fi
