@@ -55,9 +55,9 @@ decir `run_working_v8/csnhypodbp/mww`, relativo a `$EW_PARAMS`; el default del c
 ```bash
 source ./ew8_unix.sh
 ew_gui_tools/csnwphase/csnwphase run_working_v8/params/csnwphase.d --print-config
-ew_gui_tools/csnwphase/csnwphase run_working_v8/params/csnwphase.d --prep  <rundir> <ISO> <lat> <lon> <prof> <mag> <nombre>
-ew_gui_tools/csnwphase/csnwphase run_working_v8/params/csnwphase.d --fetch <rundir>
-ew_gui_tools/csnwphase/csnwphase run_working_v8/params/csnwphase.d --run   <rundir> [--dry-run]
+ew_gui_tools/csnwphase/csnwphase run_working_v8/params/csnwphase.d --prep  <rundir> <ISO> <lat> <lon> <prof> <mag> [nombre]
+ew_gui_tools/csnwphase/csnwphase run_working_v8/params/csnwphase.d --fetch <net> <sta> <chan> <t0> <t1> [loc]
+ew_gui_tools/csnwphase/csnwphase run_working_v8/params/csnwphase.d --run   <rundir> <ISO> <lat> <lon> <prof> <mag> [nombre] [--dry-run]
 ew_gui_tools/csnwphase/csnwphase run_working_v8/params/csnwphase.d --parse <rundir>
 make -C ew_gui_tools/csnwphase check          # unitarios + tests contra los binarios reales del motor
 make -C ew_gui_tools/csnwphase check-engine   # e2e del grid search contra el motor real (lento)

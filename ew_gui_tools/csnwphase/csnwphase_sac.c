@@ -143,23 +143,30 @@ void csnwphase_distaz(double evla, double evlo, double stla, double stlo,
     if (dist_km)
         *dist_km = gcarc * 111.195;
 
-    if (az)
-        *az = atan2(sin(dl) * cos(p2),
-                    cos(p1) * sin(p2) - sin(p1) * cos(p2) * cos(dl)) * r2d;
-    if (baz)
-        *baz = atan2(sin(-dl) * cos(p1),
-                     cos(p2) * sin(p1) - sin(p2) * cos(p1) * cos(-dl)) * r2d;
+    if (az) {
+        double a = atan2(sin(dl) * cos(p2),
+                         cos(p1) * sin(p2) - sin(p1) * cos(p2) * cos(dl)) * r2d;
+        if (a < 0.0)
+            a += 360.0;
+        *az = a;
+    }
+    if (baz) {
+        double b = atan2(sin(-dl) * cos(p1),
+                         cos(p2) * sin(p1) - sin(p2) * cos(p1) * cos(-dl)) * r2d;
+        if (b < 0.0)
+            b += 360.0;
+        *baz = b;
+    }
 }
 
 int csnwphase_sac_write(const char *path, const CsnwphaseSAC *s)
 {
     int32_t h[SAC_WORDS];
-    float *data = NULL;
     FILE *f;
     struct tm tm;
     time_t t;
-    double dist, az, baz, gcarc;
-    long i;
+    double dist, az, baz, gcarc, sec_floor;
+    int msec;
 
     if (!path || !s || !s->data || s->npts <= 0 || s->rate <= 0.0)
         return -1;
@@ -189,14 +196,20 @@ int csnwphase_sac_write(const char *path, const CsnwphaseSAC *s)
     put_f(h, F_BAZ, (float)baz);
     put_f(h, F_GCARC, (float)gcarc);
 
-    t = (time_t)s->start_epoch;
+    sec_floor = floor(s->start_epoch);
+    msec = (int)lround((s->start_epoch - sec_floor) * 1000.0);
+    if (msec >= 1000) {
+        sec_floor += 1.0;
+        msec -= 1000;
+    }
+    t = (time_t)sec_floor;
     gmtime_r(&t, &tm);
     put_i(h, I_NZYEAR, tm.tm_year + 1900);
     put_i(h, I_NZJDAY, day_of_year(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday));
     put_i(h, I_NZHOUR, tm.tm_hour);
     put_i(h, I_NZMIN, tm.tm_min);
     put_i(h, I_NZSEC, tm.tm_sec);
-    put_i(h, I_NZMSEC, 0);
+    put_i(h, I_NZMSEC, msec);
     put_i(h, I_NVHDR, 6);
     put_i(h, I_NPTS, (int)s->npts);
 
@@ -233,20 +246,10 @@ int csnwphase_sac_write(const char *path, const CsnwphaseSAC *s)
         return -1;
     }
 
-    data = malloc((size_t)s->npts * sizeof(float));
-    if (!data) {
-        fclose(f);
-        return -1;
-    }
-    for (i = 0; i < s->npts; i++)
-        data[i] = s->data[i];
-
-    if (fwrite(data, sizeof(float), (size_t)s->npts, f) != (size_t)s->npts) {
-        free(data);
+    if (fwrite(s->data, sizeof(float), (size_t)s->npts, f) != (size_t)s->npts) {
         fclose(f);
         return -1;
     }
 
-    free(data);
     return fclose(f) == 0 ? 0 : -1;
 }

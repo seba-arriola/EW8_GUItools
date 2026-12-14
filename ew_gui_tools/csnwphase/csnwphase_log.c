@@ -50,12 +50,14 @@ int csnwphase_log_write(const char *rundir, const char *path)
         "xyz_WCMTSOLUTION",
         "ts_WCMTSOLUTION",
         "LOG/gs_o_wpinversion.log",
+        "LOG/gs_xyz_wpinversion.log",
         "LOG/wpinversion.noth.log",
         "LOG/wpinversion.log",
         "o_wpinversion",
         "grid_search_ts_out",
         "grid_search_xy_out",
         "grid_search_xyz_out",
+        "run.log",
     };
     FILE *out;
     char p[1024];

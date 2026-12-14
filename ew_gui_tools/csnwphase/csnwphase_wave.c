@@ -144,9 +144,10 @@ static int sds_get(CsnwphaseWave *w, const char *net, const char *sta,
     MSFileParam *msfp = NULL;
     MSRecord *msr = NULL;
     int32_t *buf = NULL;
+    uint8_t *seen = NULL;
     char path[1024];
-    double rate = 0.0;
-    long cap = 0, filled = 0;
+    double rate = 0.0, actual_t0 = t0;
+    long cap = 0, filled = 0, first_k = 0;
     double day;
 
     if (!w->sds_enabled)
@@ -162,12 +163,23 @@ static int sds_get(CsnwphaseWave *w, const char *net, const char *sta,
 
         while (ms_readmsr_r(&msfp, &msr, path, 0, NULL, NULL, 1, 1, 0) ==
                MS_NOERROR) {
-            double rstart = MS_HPTIME2EPOCH(msr_starttime(msr));
+            hptime_t hp = msr_starttime(msr);
+            double rstart;
             double rsrate = msr->samprate;
             long i, rn = (long)msr->numsamples;
             double rend;
 
+            if (hp == HPTERROR)
+                continue;
+            /* No usar MS_HPTIME2EPOCH(hp): hace división entera y trunca la
+             * fracción de segundo de cada registro miniSEED. */
+            rstart = (double)hp / (double)HPTMODULUS;
+
             if (rn <= 0 || rsrate <= 0.0)
+                continue;
+            if (!msr->datasamples ||
+                (msr->sampletype != 'i' && msr->sampletype != 'f' &&
+                 msr->sampletype != 'd'))
                 continue;
             rend = rstart + (double)(rn - 1) / rsrate;
             if (rstart > t1)
@@ -178,8 +190,12 @@ static int sds_get(CsnwphaseWave *w, const char *net, const char *sta,
             if (rate == 0.0) {
                 rate = rsrate;
                 cap = (long)((t1 - t0) * rate) + 2;
+                first_k = cap;
                 buf = calloc((size_t)cap, sizeof(int32_t));
-                if (!buf) {
+                seen = calloc((size_t)cap, sizeof(uint8_t));
+                if (!buf || !seen) {
+                    free(buf);
+                    free(seen);
                     ms_readmsr_r(&msfp, &msr, NULL, 0, NULL, NULL, 0, 0, 0);
                     return -1;
                 }
@@ -204,6 +220,9 @@ static int sds_get(CsnwphaseWave *w, const char *net, const char *sta,
                     else
                         v = ((int32_t *)msr->datasamples)[i];
                     buf[k] = v;
+                    seen[k] = 1;
+                    if (k < first_k)
+                        first_k = k;
                     if (k + 1 > filled)
                         filled = k + 1;
                 }
@@ -212,16 +231,59 @@ static int sds_get(CsnwphaseWave *w, const char *net, const char *sta,
         ms_readmsr_r(&msfp, &msr, NULL, 0, NULL, NULL, 0, 0, 0);
     }
 
-    if (!buf || filled <= 0) {
+    if (!buf || !seen || filled <= 0 || first_k >= filled) {
         free(buf);
+        free(seen);
         return 0;
     }
+
+    /* Si los datos reales arrancan después de t0, recortamos los ceros
+     * iniciales no escritos para no meter un escalón 0 -> DC en IDEC_2. */
+    if (first_k > 0) {
+        long valid_len = filled - first_k;
+
+        memmove(buf, buf + first_k, (size_t)valid_len * sizeof(int32_t));
+        memmove(seen, seen + first_k, (size_t)valid_len * sizeof(uint8_t));
+        filled = valid_len;
+        actual_t0 = t0 + (double)first_k / rate;
+    }
+
+    /* Interpolación lineal en huecos interiores entre muestras válidas:
+     * evita pulsos rectangulares 0 -> DC ante micro-cortes de paquetes. */
+    {
+        long k = 0;
+
+        while (k < filled) {
+            if (seen[k]) {
+                k++;
+                continue;
+            }
+            {
+                long gap_start = k;
+                long gap_end = k;
+                double v0 = (double)buf[gap_start - 1];
+                double v1, span;
+                long g;
+
+                while (gap_end < filled && !seen[gap_end])
+                    gap_end++;
+                v1 = (double)buf[gap_end];
+                span = (double)(gap_end - (gap_start - 1));
+                for (g = gap_start; g < gap_end; g++) {
+                    double frac = (double)(g - (gap_start - 1)) / span;
+                    buf[g] = (int32_t)lround(v0 + frac * (v1 - v0));
+                }
+                k = gap_end;
+            }
+        }
+    }
+    free(seen);
 
     snprintf(out->sta, sizeof(out->sta), "%s", sta);
     snprintf(out->net, sizeof(out->net), "%s", net);
     snprintf(out->chan, sizeof(out->chan), "%s", chan);
     set_loc(out->loc, sizeof(out->loc), loc);
-    out->t0 = t0;
+    out->t0 = actual_t0;
     out->samprate = rate;
     out->n = filled;
     out->samples = buf;
@@ -322,7 +384,7 @@ int csnwphase_sta_select(const CsnwphaseCfg *cfg, double evla, double evlo,
         CsnwphaseStation *s;
         double dist, az, baz, gcarc;
 
-        if (line[0] == '#' || line[0] == '\n')
+        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r')
             continue;
         if (sscanf(line, "%31s %31s %31s %31s %lf %lf %lf %lf", sta, net, chan,
                    loc, &lat, &lon, &elev, &sens) < 6)
@@ -331,10 +393,20 @@ int csnwphase_sta_select(const CsnwphaseCfg *cfg, double evla, double evlo,
         csnwphase_distaz(evla, evlo, lat, lon, &dist, &az, &baz, &gcarc);
         if (gcarc < dmin_deg || gcarc > dmax_deg)
             continue;
-        if (n >= max)
-            break;
+        if (n >= max) {
+            int k, far_i = 0;
 
-        s = &out[n];
+            for (k = 1; k < max; k++) {
+                if (out[k].dist_km > out[far_i].dist_km)
+                    far_i = k;
+            }
+            if (dist >= out[far_i].dist_km)
+                continue;
+            s = &out[far_i];
+        } else {
+            s = &out[n++];
+        }
+
         memset(s, 0, sizeof(*s));
         cpystr(s->sta, sizeof(s->sta), sta);
         cpystr(s->net, sizeof(s->net), net);
@@ -344,7 +416,7 @@ int csnwphase_sta_select(const CsnwphaseCfg *cfg, double evla, double evlo,
        y el motor nombra los GF `<STA>.<NET>.<CHAN>.--` igual que los busca
        `wpinversion`; con vacio, la inversion muere con
        `ERROR opening ./GF/gf_rr/STA.NET.CHAN..SAC.sac.bp` (visto 2026-10-13). */
-    cpystr(s->loc, sizeof(s->loc), loc);
+        cpystr(s->loc, sizeof(s->loc), loc);
         s->lat = lat;
         s->lon = lon;
         s->elev_m = elev;
@@ -353,7 +425,6 @@ int csnwphase_sta_select(const CsnwphaseCfg *cfg, double evla, double evlo,
         s->gcarc_deg = gcarc;
         s->az = az;
         s->baz = baz;
-        n++;
     }
 
     fclose(f);

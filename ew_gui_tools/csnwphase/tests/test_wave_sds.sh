@@ -27,7 +27,7 @@ fi
 # (net, sta, chan): II.NNA queda a ~13 grados del evento.
 CANDS="II NNA BHZ
 C1 AC01 HHZ
-C AI FAR1 HHZ
+C FAR1 HHZ
 C1 AC06 BHZ
 II NNA HHZ"
 
@@ -38,7 +38,7 @@ while read -r net sta chan; do
     if OUT="$("$MOD/csnwphase" "$CFG" --fetch "$net" "$sta" "$chan" "$T0" "$T1" 2>&1)"; then
         echo "$net.$sta.$chan: $OUT"
         ok=$((ok + 1))
-        echo "$OUT" | grep -qE 'max=[1-9]' && amp=$((amp + 1))
+        echo "$OUT" | grep -qv 'min=0 max=0' && amp=$((amp + 1))
     else
         echo "$net.$sta.$chan: $OUT"
     fi

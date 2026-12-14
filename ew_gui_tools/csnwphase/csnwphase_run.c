@@ -1,11 +1,13 @@
 #include "csnwphase.h"
 
+#include <dirent.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -35,6 +37,106 @@
 /* Llenado de DATA_org desde el SDS/store                              */
 /* ------------------------------------------------------------------ */
 
+/* Tope duro de sanidad (3 h a 1000 sps) contra cabeceras corruptas; el buffer
+ * de conversión a float32 crece dinámicamente en heap según la ventana real. */
+#define CSNWPHASE_HARD_MAX_SAMPLES 10800000L
+
+static void clean_dir_files(const char *dirpath)
+{
+    DIR *d = opendir(dirpath);
+    struct dirent *de;
+    char p[2400];
+    struct stat st;
+
+    if (!d)
+        return;
+    while ((de = readdir(d)) != NULL) {
+        int wn;
+
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        wn = snprintf(p, sizeof(p), "%s/%s", dirpath, de->d_name);
+        if (wn > 0 && (size_t)wn < sizeof(p) &&
+            lstat(p, &st) == 0 && !S_ISDIR(st.st_mode))
+            unlink(p);
+    }
+    closedir(d);
+}
+
+static void clean_rundir_for_prep(const char *rundir)
+{
+    static const char *subdirs[] = {
+        "DATA_org", "DATA", "LOG", "SYNTH", "gs_SYNTH"
+    };
+    static const char *stale[] = {
+        "WCMTSOLUTION", "WCMTSOLUTION.noth", "WCMTSOLUTION.screen",
+        "xy_WCMTSOLUTION", "xyz_WCMTSOLUTION", "ts_WCMTSOLUTION",
+        "_tmp_CMTSOLUTION.xyz", "o_wpinversion", "o_wpinv", "o_wpinv.screen",
+        "p_wpinversion", "p_wpinversion.noth", "p_wpinversion.screen",
+        "i_wpinversion", "coeffs_rec_lut", "pz_fil_list", "scr_dat_fil_list",
+        "dec_bp_dat_fil_list", "grid_search_ts_out", "grid_search_xy_out",
+        "grid_search_xyz_out", "fort.15.noth", "fort.15.screen",
+        "wphase.json", "full_output.txt", "run.log"
+    };
+    char p[2048];
+    size_t i;
+
+    if (!rundir || !rundir[0])
+        return;
+    for (i = 0; i < sizeof(subdirs) / sizeof(subdirs[0]); i++) {
+        snprintf(p, sizeof(p), "%s/%s", rundir, subdirs[i]);
+        clean_dir_files(p);
+    }
+    for (i = 0; i < sizeof(stale) / sizeof(stale[0]); i++) {
+        snprintf(p, sizeof(p), "%s/%s", rundir, stale[i]);
+        unlink(p);
+    }
+}
+
+/* 1 si existe un .pz específico para `loc` (p. ej. LCO_HHZ_IU_10.pz). */
+static int has_loc_specific_pz(const CsnwphaseCfg *cfg, const char *net,
+                               const char *sta, const char *chan,
+                               const char *loc)
+{
+    const char *p;
+    char base[256], loc_name[300], full[1024];
+    const char *ext;
+    size_t len = 0;
+
+    if (!loc || !loc[0] || strcmp(loc, "--") == 0)
+        return 0;
+    if (strstr(cfg->resp_pattern, "%L"))
+        return 1;
+
+    base[0] = '\0';
+    for (p = cfg->resp_pattern; *p && len + 1 < sizeof(base); ) {
+        const char *rep = NULL;
+        if (*p == '%' && p[1]) {
+            switch (p[1]) {
+            case 'S': rep = sta; break;
+            case 'C': rep = chan; break;
+            case 'N': rep = net; break;
+            default: break;
+            }
+            if (rep) {
+                len += (size_t)snprintf(base + len, sizeof(base) - len, "%s", rep);
+                p += 2;
+                continue;
+            }
+        }
+        base[len++] = *p++;
+        base[len] = '\0';
+    }
+    ext = strrchr(base, '.');
+    if (ext)
+        snprintf(loc_name, sizeof(loc_name), "%.*s_%s%s",
+                 (int)(ext - base), base, loc, ext);
+    else
+        snprintf(loc_name, sizeof(loc_name), "%s_%s", base, loc);
+    snprintf(full, sizeof(full), "%s/%s", cfg->resp_dir, loc_name);
+    return access(full, R_OK) == 0;
+}
+
 int csnwphase_input_prep(const CsnwphaseCfg *cfg, const CsnwphaseInput *in,
                          const char *rundir, int *n_sta_out, int *n_traces_out,
                          char *err, size_t errlen)
@@ -42,8 +144,10 @@ int csnwphase_input_prep(const CsnwphaseCfg *cfg, const CsnwphaseInput *in,
     CsnwphaseStation stas[512];
     CsnwphaseWave w;
     char dir[1024], path[2048];
+    float *buf = NULL;
+    long buf_cap = 0;
     double t0, t1;
-    int nsta, i, ntrace = 0;
+    int nsta, i, ntrace = 0, npz_missing = 0;
 
     if (err && errlen)
         err[0] = '\0';
@@ -52,12 +156,24 @@ int csnwphase_input_prep(const CsnwphaseCfg *cfg, const CsnwphaseInput *in,
     if (n_traces_out)
         *n_traces_out = 0;
 
+    if (!cfg || !in || !rundir || !rundir[0]) {
+        if (err && errlen)
+            snprintf(err, errlen, "argumentos invalidos");
+        return -1;
+    }
+
     if (in->origin_epoch <= 0.0) {
         if (err && errlen)
             snprintf(err, errlen, "falta el tiempo de origen en epoch");
         return -1;
     }
     t0 = in->origin_epoch;
+
+    /* Validar guarda GFDIR y parámetros ANTES de limpiar o crear directorios. */
+    if (csnwphase_gfdir_guard(cfg, rundir, err, errlen) != 0)
+        return -1;
+
+    clean_rundir_for_prep(rundir);
 
     snprintf(dir, sizeof(dir), "%s/DATA_org", rundir);
     if (csnwphase_mkdir_p(dir) != 0) {
@@ -88,24 +204,70 @@ int csnwphase_input_prep(const CsnwphaseCfg *cfg, const CsnwphaseInput *in,
 
     for (i = 0; i < nsta; i++) {
         char chans[3][16];
-        int nch = 0, c;
+        int nch = 0, c, prev;
+        int sens_conflict = 0;
+        const char *loc_tag = stas[i].loc[0] ? stas[i].loc : "--";
+
+        for (prev = 0; prev < i; prev++) {
+            if (strcmp(stas[prev].net, stas[i].net) == 0 &&
+                strcmp(stas[prev].sta, stas[i].sta) == 0 &&
+                strcmp(stas[prev].chan, stas[i].chan) == 0 &&
+                stas[prev].sens > 0.0 && stas[i].sens > 0.0 &&
+                fabs(stas[i].sens - stas[prev].sens) >
+                    0.05 * fabs(stas[prev].sens)) {
+                sens_conflict = 1;
+                break;
+            }
+        }
 
         csnwphase_chan_variants(stas[i].chan, chans, &nch);
         for (c = 0; c < nch; c++) {
             CsnwphaseTrace tr;
             CsnwphaseSAC sac;
-            static float buf[CSNWPHASE_MAX_SAMPLES];
             long k;
             int rc;
+
+            /* Si StaFile declara dos locations (00/10) con distinta ganancia y
+             * no existe .pz específico para esta location secundaria, no
+             * aplicamos el .pz genérico de la primaria (evita error de ×3). */
+            if (sens_conflict &&
+                !has_loc_specific_pz(cfg, stas[i].net, stas[i].sta, chans[c],
+                                     stas[i].loc)) {
+                if (c == 0)
+                    fprintf(stderr,
+                            "csnwphase: aviso: se omite %s.%s.%s.%s (sens=%.3e "
+                            "difiere de location primaria y no hay .pz propio)\n",
+                            stas[i].net, stas[i].sta, stas[i].loc, chans[c],
+                            stas[i].sens);
+                continue;
+            }
 
             rc = csnwphase_wave_get(&w, stas[i].net, stas[i].sta, chans[c],
                                     stas[i].loc, t0 - (double)cfg->win_pre_sec,
                                     t1, &tr);
             if (rc <= 0)
                 continue;
-            if (tr.n > CSNWPHASE_MAX_SAMPLES) {
+            if (tr.n <= 0 || tr.n > CSNWPHASE_HARD_MAX_SAMPLES) {
+                fprintf(stderr,
+                        "csnwphase: aviso: traza %s.%s.%s.%s descartada por n=%ld\n",
+                        stas[i].net, stas[i].sta, loc_tag, chans[c], tr.n);
                 csnwphase_trace_free(&tr);
                 continue;
+            }
+            if (tr.n > buf_cap) {
+                float *nb = realloc(buf, (size_t)tr.n * sizeof(float));
+
+                if (!nb) {
+                    csnwphase_trace_free(&tr);
+                    free(buf);
+                    csnwphase_wave_close(&w);
+                    if (err && errlen)
+                        snprintf(err, errlen, "sin memoria para traza (%ld muestras)",
+                                 tr.n);
+                    return -1;
+                }
+                buf = nb;
+                buf_cap = tr.n;
             }
 
             for (k = 0; k < tr.n; k++)
@@ -114,7 +276,8 @@ int csnwphase_input_prep(const CsnwphaseCfg *cfg, const CsnwphaseInput *in,
             memset(&sac, 0, sizeof(sac));
             snprintf(sac.sta, sizeof(sac.sta), "%s", stas[i].sta);
             snprintf(sac.net, sizeof(sac.net), "%s", stas[i].net);
-            snprintf(sac.chan, sizeof(sac.chan), "%s", chans[c]);
+            memcpy(sac.chan, chans[c], sizeof(sac.chan));
+            sac.chan[sizeof(sac.chan) - 1] = '\0';
             snprintf(sac.loc, sizeof(sac.loc), "%s", stas[i].loc);
             sac.stla = stas[i].lat;
             sac.stlo = stas[i].lon;
@@ -129,32 +292,44 @@ int csnwphase_input_prep(const CsnwphaseCfg *cfg, const CsnwphaseInput *in,
             sac.npts = tr.n;
             sac.data = buf;
 
-            snprintf(path, sizeof(path), "%s/%s.%s.%s.SAC", dir, stas[i].net,
-                     stas[i].sta, chans[c]);
+            snprintf(path, sizeof(path), "%s/%s.%s.%s.%s.SAC", dir, stas[i].net,
+                     stas[i].sta, loc_tag, chans[c]);
             if (csnwphase_sac_write(path, &sac) == 0) {
                 char pz[1200];
 
                 /* Respuesta del canal: el motor la busca en DATA_org y luego
-                   la copia a DATA/ (prepare_wp.csh). */
+                   la copia a DATA/ (prepare_wp.csh). Si falta el .pz, borramos
+                   el .SAC para no dejar trazas sin respuesta ni contar falso. */
                 if (csnwphase_pz_write(cfg, dir, stas[i].net, stas[i].sta,
                                        chans[c], stas[i].loc, pz,
-                                       sizeof(pz)) != 0)
+                                       sizeof(pz)) != 0) {
                     fprintf(stderr,
                             "csnwphase: aviso: sin .pz para %s.%s.%s.%s\n",
-                            stas[i].net, stas[i].sta, chans[c], stas[i].loc);
-                ntrace++;
+                            stas[i].net, stas[i].sta, chans[c], loc_tag);
+                    unlink(path);
+                    npz_missing++;
+                } else {
+                    ntrace++;
+                }
             }
             csnwphase_trace_free(&tr);
         }
     }
 
+    free(buf);
     csnwphase_wave_close(&w);
 
     if (ntrace == 0) {
-        if (err && errlen)
-            snprintf(err, errlen,
-                     "sin ondas para el evento (0 trazas; %d estaciones en [%g,%g] grados)",
-                     nsta, cfg->dmin_deg, cfg->dmax_deg);
+        if (err && errlen) {
+            if (npz_missing > 0)
+                snprintf(err, errlen,
+                         "ondas leidas pero faltan respuestas .pz en %s (%d canales sin .pz)",
+                         cfg->resp_dir, npz_missing);
+            else
+                snprintf(err, errlen,
+                         "sin ondas para el evento (0 trazas; %d estaciones en [%g,%g] grados)",
+                         nsta, cfg->dmin_deg, cfg->dmax_deg);
+        }
         return -1;
     }
 
@@ -213,28 +388,43 @@ int csnwphase_run_script(const CsnwphaseCfg *cfg, const char *rundir,
     fprintf(f, "export LC_ALL=C\n");
     fprintf(f, "export PATH='%s':$PATH\n", cfg->wphase_bin);
     fprintf(f, "WBIN='%s'\n", cfg->wphase_bin);
+    if (cfg->debug)
+        fprintf(f, "set -x\n");
     fprintf(f, "\n");
+    fprintf(f, "# Limpieza defensiva de salidas previas en el run dir (preserva DATA_org/i_master/CMTSOLUTION)\n");
+    fprintf(f, "rm -rf DATA LOG SYNTH gs_SYNTH\n");
+    fprintf(f, "rm -f WCMTSOLUTION WCMTSOLUTION.noth WCMTSOLUTION.screen \\\n");
+    fprintf(f, "      xy_WCMTSOLUTION xyz_WCMTSOLUTION ts_WCMTSOLUTION _tmp_CMTSOLUTION.xyz \\\n");
+    fprintf(f, "      o_wpinversion o_wpinv o_wpinv.screen p_wpinversion p_wpinversion.noth \\\n");
+    fprintf(f, "      p_wpinversion.screen i_wpinversion coeffs_rec_lut pz_fil_list \\\n");
+    fprintf(f, "      scr_dat_fil_list dec_bp_dat_fil_list grid_search_ts_out \\\n");
+    fprintf(f, "      grid_search_xy_out grid_search_xyz_out fort.15.noth fort.15.screen\n");
     fprintf(f, "mkdir -p DATA LOG SYNTH\n");
     fprintf(f, "\n# 1. respuestas: se copian al directorio de trabajo del motor\n");
     fprintf(f, "cp -f DATA_org/SAC_PZs_* DATA/ 2>/dev/null || true\n");
     fprintf(f, "\n# 2. diezmado a 1 sps (trim_sac_files EXIGE delta == 1 s)\n");
+    fprintf(f, "[ -x \"$WBIN/decim_one_sac_file_to_1sps\" ] || { echo \"ERROR: no existe $WBIN/decim_one_sac_file_to_1sps\"; exit 127; }\n");
     fprintf(f, "for f in DATA_org/*.SAC; do\n");
     fprintf(f, "  [ -e \"$f\" ] || continue\n");
     fprintf(f, "  \"$WBIN/decim_one_sac_file_to_1sps\" \"$f\" DATA/ || echo \"aviso: no se pudo diezmar $f\"\n");
     fprintf(f, "done\n");
+    fprintf(f, "ls DATA/*.SAC >/dev/null 2>&1 || { echo \"ERROR: ninguna traza pudo diezmarse a 1 sps\"; exit 1; }\n");
     fprintf(f, "ls DATA/*.SAC > DATA/_sac_files_list\n");
     fprintf(f, "\n# 3. ventanas W (usa P_tt_JB de $WPHASE_HOME y DMIN/DMAX/WP_WIN de i_master)\n");
     fprintf(f, "run \"$WBIN/trim_sac_files\" i_master DATA/_sac_files_list scr_dat_fil_list -u\n");
+    fprintf(f, "[ -s scr_dat_fil_list ] || { echo \"ERROR: 0 trazas tras trim_sac_files (revisa WinPre/WinPost para DMIN..DMAX)\"; exit 1; }\n");
     fprintf(f, "\n# 4. LUT de respuesta (id NET_STA_LOC_CHAN)\n");
     fprintf(f, "run_out pz_fil_list ls DATA/SAC_PZs*\n");
     fprintf(f, "lut \"$WBIN/make_resp_lookup_table\" pz_fil_list i_master coeffs_rec_lut\n");
     fprintf(f, "\n# 5. deconvolucion + filtrado de datos, y kernels de las GF\n");
     fprintf(f, "run \"$WBIN/rec_dec_filt\" coeffs_rec_lut i_master scr_dat_fil_list dec_bp_dat_fil_list\n");
+    fprintf(f, "[ -s dec_bp_dat_fil_list ] || { echo \"ERROR: 0 trazas tras rec_dec_filt (verifica respuestas SAC_PZs)\"; exit 1; }\n");
     fprintf(f, "run \"$WBIN/prep_kernels\" scr_dat_fil_list l\n");
     fprintf(f, "run_out i_wpinversion cut -d' ' -f1 dec_bp_dat_fil_list\n");
     fprintf(f, "\n# 6. inversion base: screening de mediana (pre-screening)\n");
     fprintf(f, "run \"$WBIN/wpinversion\" -log LOG/wpinversion.noth.log -osyndir SYNTH \\\n");
     fprintf(f, "  -pdata fort.15.noth -med\n");
+    fprintf(f, "[ -s o_wpinversion ] || { echo \"ERROR: 0 trazas tras inversion inicial (-med)\"; exit 1; }\n");
     fprintf(f, "cp -f o_wpinversion o_wpinv\n");
     fprintf(f, "cp -f WCMTSOLUTION WCMTSOLUTION.noth 2>/dev/null || true\n");
     fprintf(f, "cp -f p_wpinversion p_wpinversion.noth 2>/dev/null || true\n");
@@ -251,6 +441,7 @@ int csnwphase_run_script(const CsnwphaseCfg *cfg, const char *rundir,
     fprintf(f, "cp -f o_wpinv.screen o_wpinversion\n");
     fprintf(f, "cp -f WCMTSOLUTION.screen WCMTSOLUTION 2>/dev/null || true\n");
     fprintf(f, "cp -f p_wpinversion.screen p_wpinversion 2>/dev/null || true\n");
+    fprintf(f, "[ -s o_wpinversion ] || { echo \"ERROR: 0 trazas sobrevivieron al screening (-th/-nr)\"; exit 1; }\n");
     if (cfg->grid_search) {
         /* Dos pasadas, como el `--xyz` de wp_grid_search.py (python2, no se usa):
          *   1) 3D lat/lon/prof: la profundidad entra en la MISMA pasada xy con
@@ -268,10 +459,10 @@ int csnwphase_run_script(const CsnwphaseCfg *cfg, const char *rundir,
         if (cfg->gs_old)
             fprintf(f, "ncol=$(awk 'NF{print NF; exit}' o_wpinversion)\n"
                        "if [ \"${ncol:-0}\" -lt 13 ]; then \\\n"
-                       "  echo \"##### -old exige 13 columnas en o_wpinversion (hay ${ncol:-0}) #####\"; \\\n"
+                       "  echo \"##### ERROR: -old exige 13 columnas en o_wpinversion (hay ${ncol:-0}) #####\"; \\\n"
                        "  exit 1; fi\n");
         fprintf(f, "run \"$WBIN/wpinversion_gs\" -imas i_master -ifil o_wpinversion \\\n");
-        fprintf(f, "  -icmtf %s -log LOG/gs_o_wpinversion.log -osyndir gs_SYNTH \\\n",
+        fprintf(f, "  -icmtf %s -log LOG/gs_xyz_wpinversion.log -osyndir gs_SYNTH \\\n",
                 cfg->cmtfile);
         fprintf(f, "  -ts %g %g %g -ts_Nit %d -otsgsf grid_search_ts_out \\\n",
                 cfg->gs_ts_min, cfg->gs_ts_dt, ts_max, cfg->gs_ts_nit);
@@ -346,6 +537,7 @@ int csnwphase_run(const CsnwphaseCfg *cfg, const char *rundir, int dry_run,
             fputs(line, log);
         fclose(p);
     }
+    fprintf(log, "##### fin script run.sh #####\n");
     fflush(log);
 
     if (dry_run) {
@@ -356,8 +548,13 @@ int csnwphase_run(const CsnwphaseCfg *cfg, const char *rundir, int dry_run,
 
     /* timeout absoluto: en este entorno `timeout` está ensombrecido por
        SeisComP, así que se usa la ruta absoluta. */
-    snprintf(cmd, sizeof(cmd), "/usr/bin/timeout %.0f /bin/sh '%s' >> '%s/run.log' 2>&1",
-             remain, script, rundir);
+    if (cfg->timeout_sec > 0)
+        snprintf(cmd, sizeof(cmd),
+                 "/usr/bin/timeout -k 5 %.0f /bin/sh '%s' >> '%s/run.log' 2>&1",
+                 remain, script, rundir);
+    else
+        snprintf(cmd, sizeof(cmd), "/bin/sh '%s' >> '%s/run.log' 2>&1",
+                 script, rundir);
 
     p = popen(cmd, "r");
     if (!p) {
@@ -369,14 +566,26 @@ int csnwphase_run(const CsnwphaseCfg *cfg, const char *rundir, int dry_run,
     while (fgets(line, sizeof(line), p))
         total += (long)strlen(line);
     {
-        int rc = pclose(p);
+        int status = pclose(p);
+        int exit_rc = -1;
 
-        fprintf(log, "##### fin run.sh (rc=%d) #####\n", rc);
+        if (status >= 0 && WIFEXITED(status))
+            exit_rc = WEXITSTATUS(status);
+        else if (status >= 0 && WIFSIGNALED(status))
+            exit_rc = 128 + WTERMSIG(status);
+
+        fprintf(log, "##### fin run.sh (rc=%d) #####\n", exit_rc);
         fclose(log);
-        if (rc != 0) {
-            if (err && errlen)
-                snprintf(err, errlen,
-                         "run.sh termino con rc=%d (ver %s/run.log)", rc, rundir);
+        if (exit_rc != 0) {
+            if (err && errlen) {
+                if (cfg->timeout_sec > 0 && (exit_rc == 124 || exit_rc == 137))
+                    snprintf(err, errlen, "timeout tras %d s (ver %s/run.log)",
+                             cfg->timeout_sec, rundir);
+                else
+                    snprintf(err, errlen,
+                             "run.sh termino con rc=%d (ver %s/run.log)",
+                             exit_rc, rundir);
+            }
             return -1;
         }
     }

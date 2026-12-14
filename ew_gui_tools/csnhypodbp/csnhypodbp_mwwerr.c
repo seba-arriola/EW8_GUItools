@@ -65,13 +65,32 @@ static int scan_file(const char *path, char *buf, size_t n)
 {
     FILE *f = fopen(path, "r");
     char line[1024], step[1024];
-    int found = 0;
+    int found = 0, in_script_echo = 0;
 
     if (!f)
         return -1;
     step[0] = '\0';
     while (fgets(line, sizeof line, f)) {
+        const char *p = line;
         size_t len;
+
+        /* Saltar el volcado literal del run.sh al tope de run.log para no
+         * hacer falso positivo con `run() { ... rc=$? ... }` ni comentarios. */
+        if (strstr(line, "##### run.sh (")) {
+            in_script_echo = 1;
+            continue;
+        }
+        if (in_script_echo) {
+            if (strstr(line, "##### fin script run.sh #####"))
+                in_script_echo = 0;
+            continue;
+        }
+
+        while (*p == ' ' || *p == '\t')
+            p++;
+        /* Ignorar comentarios de shell/ficheros salvo las marcas `##### ...`. */
+        if (*p == '#' && strncmp(p, "#####", 5) != 0)
+            continue;
 
         /* Marca de paso en curso (aun sin rc): recuerda la orden. */
         if (strstr(line, "##### paso ") && !strstr(line, "rc=")) {

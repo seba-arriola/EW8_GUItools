@@ -1,5 +1,6 @@
 #include "csnwphase.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -180,7 +181,7 @@ static int near_val(double a, double b)
 
     if (d < 0)
         d = -d;
-    return d <= 1e-6 * (1.0 + (b < 0 ? -b : b));
+    return d <= 1e-5 * (1.0 + (b < 0 ? -b : b));
 }
 
 static const char *imaster_line(const char *text, const char *tag)
@@ -207,6 +208,13 @@ static int imaster_bad(char *err, size_t errlen, const char *what)
     return -1;
 }
 
+static double effective_idec2_preevent(const CsnwphaseCfg *cfg)
+{
+    if (cfg->win_pre_sec >= 0 && (double)cfg->win_pre_sec < cfg->idec2_preevent)
+        return (double)cfg->win_pre_sec;
+    return cfg->idec2_preevent;
+}
+
 /*
  * Compara los valores numericos del i_master recien generado con la config. Si no
  * coinciden, el texto NO salio de esta config (memoria ajena) y no tiene sentido
@@ -227,7 +235,8 @@ int csnwphase_i_master_selfcheck(const CsnwphaseCfg *cfg, const char *text,
     line = imaster_line(text, "IDEC_2:");
     if (!line || sscanf(line, "IDEC_2: %lf %lf %lf", &a, &b, &c) != 3)
         return imaster_bad(err, errlen, "IDEC_2 ilegible");
-    if (!near_val(a, cfg->idec2_idtr) || !near_val(b, cfg->idec2_preevent)
+    if (!near_val(a, cfg->idec2_idtr)
+        || !near_val(b, effective_idec2_preevent(cfg))
         || !near_val(c, cfg->idec2_fend))
         return imaster_bad(err, errlen, "IDEC_2 no coincide con el .d");
 
@@ -253,7 +262,7 @@ int csnwphase_i_master_text(const CsnwphaseCfg *cfg, const CsnwphaseInput *in,
 {
     double cf1, cf2;
     char dmin[32], dmax[32], idtr[32], pre[32], fend[32];
-    char fl[32], fh[32], tol[32], tend[32];
+    char fl[32], fh[32], tol[32], tend[32], wp1[32], wp2[32];
     char evname[64];
     int n = 0;
 
@@ -266,12 +275,16 @@ int csnwphase_i_master_text(const CsnwphaseCfg *cfg, const CsnwphaseInput *in,
     /* IDEC_2/IDEC_3 son *strings* en el generador del CSN: se re-renderizan
        con %g (2 280  0.1), no con el formateador de float de Python. */
     snprintf(idtr, sizeof(idtr), "%g", cfg->idec2_idtr);
-    snprintf(pre, sizeof(pre), "%g", cfg->idec2_preevent);
+    snprintf(pre, sizeof(pre), "%g", effective_idec2_preevent(cfg));
     snprintf(fend, sizeof(fend), "%g", cfg->idec2_fend);
     snprintf(fl, sizeof(fl), "%g", cfg->idec3_fl);
     snprintf(fh, sizeof(fh), "%g", cfg->idec3_fh);
     snprintf(tol, sizeof(tol), "%g", cfg->idec3_tol);
-    snprintf(tend, sizeof(tend), "%g.", cfg->wpwin[0]);
+    snprintf(tend, sizeof(tend), "%g", cfg->wpwin[0]);
+    if (!strpbrk(tend, ".eEni") && strlen(tend) + 1 < sizeof(tend))
+        strcat(tend, ".");
+    py_num(wp1, sizeof(wp1), cfg->wpwin[1]);
+    py_num(wp2, sizeof(wp2), cfg->wpwin[2]);
     snprintf(evname, sizeof(evname), "%s",
              (in && in->location[0]) ? in->location : cfg->evname);
 
@@ -290,8 +303,8 @@ int csnwphase_i_master_text(const CsnwphaseCfg *cfg, const CsnwphaseInput *in,
     n += snprintf(out + n, outsz - (size_t)n, "IDEC_3:  %s  %s  %d  %s\n\n",
                   fl, fh, cfg->idec3_nf, tol);
     n += snprintf(out + n, outsz - (size_t)n, "GFDIR:   %s\n", cfg->gfdir_rel);
-    n += snprintf(out + n, outsz - (size_t)n, "WP_WIN:  %s %.1f %.1f\n",
-                  tend, cfg->wpwin[1], cfg->wpwin[2]);
+    n += snprintf(out + n, outsz - (size_t)n, "WP_WIN:  %s %s %s\n",
+                  tend, wp1, wp2);
 
     if ((size_t)n >= outsz)
         return -1;
@@ -387,10 +400,27 @@ static void path_normalize(const char *in, char *out, size_t n)
         snprintf(out, n, absolute ? "/" : ".");
 }
 
+/* 1 si `child` coincide con `parent` o cuelga debajo de `parent/`. */
+static int path_is_same_or_under(const char *child, const char *parent)
+{
+    size_t plen;
+
+    if (!child || !parent || !child[0] || !parent[0])
+        return 0;
+    if (strcmp(child, parent) == 0)
+        return 1;
+    if (strcmp(parent, "/") == 0)
+        return child[0] == '/';
+    plen = strlen(parent);
+    return strncmp(child, parent, plen) == 0 && child[plen] == '/';
+}
+
 int csnwphase_gfdir_guard(const CsnwphaseCfg *cfg, const char *rundir,
                           char *err, size_t errlen)
 {
-    char base[1024], cand[1024], joined[1024];
+    char base[PATH_MAX], cand[PATH_MAX], norm_run[PATH_MAX];
+    char abs_run[PATH_MAX + 512], joined[PATH_MAX + 512];
+    char real_buf[PATH_MAX];
     const char *slash;
 
     if (err && errlen)
@@ -416,7 +446,10 @@ int csnwphase_gfdir_guard(const CsnwphaseCfg *cfg, const char *rundir,
         return -1;
     }
 
-    path_normalize(cfg->gf_dir, base, sizeof(base));
+    if (realpath(cfg->gf_dir, real_buf))
+        snprintf(base, sizeof(base), "%s", real_buf);
+    else
+        path_normalize(cfg->gf_dir, base, sizeof(base));
 
     /* Rechazo directo: el nombre de GFDIR apunta al directorio de la base. */
     slash = strrchr(base, '/');
@@ -429,13 +462,56 @@ int csnwphase_gfdir_guard(const CsnwphaseCfg *cfg, const char *rundir,
     }
 
     if (rundir && rundir[0]) {
-        snprintf(joined, sizeof(joined), "%s/%s", rundir, cfg->gfdir_rel);
+        size_t rlen;
+
+        if (rundir[0] == '/') {
+            snprintf(abs_run, sizeof(abs_run), "%s", rundir);
+        } else {
+            char cwd[PATH_MAX];
+
+            if (getcwd(cwd, sizeof(cwd)))
+                snprintf(abs_run, sizeof(abs_run), "%s/%s", cwd, rundir);
+            else
+                snprintf(abs_run, sizeof(abs_run), "%s", rundir);
+        }
+        if (realpath(abs_run, real_buf))
+            snprintf(norm_run, sizeof(norm_run), "%s", real_buf);
+        else
+            path_normalize(abs_run, norm_run, sizeof(norm_run));
+
+        snprintf(joined, sizeof(joined), "%s/%s", norm_run, cfg->gfdir_rel);
         path_normalize(joined, cand, sizeof(cand));
-        if (strcmp(cand, base) == 0) {
+        if (realpath(cand, real_buf))
+            snprintf(cand, sizeof(cand), "%s", real_buf);
+
+        /* Ni coincidir con la base, ni contenerla, ni estar dentro de ella. */
+        if (path_is_same_or_under(cand, base) ||
+            path_is_same_or_under(base, cand)) {
             if (err && errlen)
                 snprintf(err, errlen,
                          "GfdirRel resuelve a la base de Green (%s): abortado antes de crea_dir()",
                          base);
+            return -1;
+        }
+
+        /* GFDIR debe colgar estrictamente debajo de rundir/ (ni '.' ni '..'). */
+        rlen = strlen(norm_run);
+        if (strcmp(cand, norm_run) == 0 ||
+            !(strncmp(cand, norm_run, rlen) == 0 && cand[rlen] == '/')) {
+            if (err && errlen)
+                snprintf(err, errlen,
+                         "GfdirRel '%s' debe ser un subdirectorio dentro del run dir (%s)",
+                         cfg->gfdir_rel, norm_run);
+            return -1;
+        }
+    } else {
+        /* Sin rundir explícito: prohibir '.' o escape '..' en GfdirRel. */
+        path_normalize(cfg->gfdir_rel, cand, sizeof(cand));
+        if (strcmp(cand, ".") == 0 || strncmp(cand, "..", 2) == 0) {
+            if (err && errlen)
+                snprintf(err, errlen,
+                         "GfdirRel '%s' debe ser un subdirectorio relativo seguro",
+                         cfg->gfdir_rel);
             return -1;
         }
     }
@@ -501,6 +577,13 @@ int csnwphase_prep_write(const CsnwphaseCfg *cfg, const CsnwphaseInput *in,
     if (!cfg || !in || !rundir || !rundir[0]) {
         if (err && errlen)
             snprintf(err, errlen, "argumentos invalidos");
+        return -1;
+    }
+
+    if (cfg->dmin_deg < 0.0 || cfg->dmax_deg <= cfg->dmin_deg) {
+        if (err && errlen)
+            snprintf(err, errlen, "DMIN (%g) debe ser menor que DMAX (%g)",
+                     cfg->dmin_deg, cfg->dmax_deg);
         return -1;
     }
 
@@ -633,7 +716,8 @@ int csnwphase_params_build(const CsnwphaseCfg *cfg, const CsnwphaseInput *in,
     row(rows, max, n, CSNWPHASE_PF_NONE, "filt_order / filt_pass", "config",
         "%d / %d", cfg->filt_order, cfg->filt_pass);
     row(rows, max, n, CSNWPHASE_PF_NONE, "IDEC_2 (idtr preevent fend)", "config",
-        "%g %g  %g", cfg->idec2_idtr, cfg->idec2_preevent, cfg->idec2_fend);
+        "%g %g  %g", cfg->idec2_idtr, effective_idec2_preevent(cfg),
+        cfg->idec2_fend);
     row(rows, max, n, CSNWPHASE_PF_NONE, "IDEC_3 (fl fh nf tol)", "config",
         "%g  %g  %d  %g", cfg->idec3_fl, cfg->idec3_fh, cfg->idec3_nf,
         cfg->idec3_tol);

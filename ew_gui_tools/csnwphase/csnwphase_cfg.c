@@ -55,6 +55,20 @@ static void copy_str(char *dst, size_t n, const char *src)
     dst[len] = '\0';
 }
 
+static void read_req_str(char *dst, size_t n, const char *key,
+                         const char *path, int *rc)
+{
+    char *val = k_str();
+
+    if (!val || val[0] == '\0') {
+        fprintf(stderr, "csnwphase: falta argumento para '%s' en %s\n", key,
+                path);
+        *rc = -1;
+        return;
+    }
+    copy_str(dst, n, val);
+}
+
 void csnwphase_resolve_path(char *out, size_t n, const char *in)
 {
     const char *params;
@@ -172,23 +186,35 @@ int csnwphase_cfg_load(CsnwphaseCfg *cfg, const char *path)
             continue;
 
         if (k_its("WphaseHome")) {
-            copy_str(cfg->wphase_home, sizeof(cfg->wphase_home), k_str());
+            read_req_str(cfg->wphase_home, sizeof(cfg->wphase_home), "WphaseHome", path, &rc);
         } else if (k_its("WphaseBin")) {
-            copy_str(cfg->wphase_bin, sizeof(cfg->wphase_bin), k_str());
+            read_req_str(cfg->wphase_bin, sizeof(cfg->wphase_bin), "WphaseBin", path, &rc);
         } else if (k_its("GfDir")) {
-            copy_str(cfg->gf_dir, sizeof(cfg->gf_dir), k_str());
+            read_req_str(cfg->gf_dir, sizeof(cfg->gf_dir), "GfDir", path, &rc);
         } else if (k_its("StoreRoot")) {
-            copy_str(cfg->store_root, sizeof(cfg->store_root), k_str());
+            char *v = k_str();
+            if (!v) {
+                fprintf(stderr, "csnwphase: falta argumento para 'StoreRoot' en %s\n", path);
+                rc = -1;
+            } else {
+                copy_str(cfg->store_root, sizeof(cfg->store_root), v);
+            }
         } else if (k_its("SdsRoot")) {
-            copy_str(cfg->sds_root, sizeof(cfg->sds_root), k_str());
+            char *v = k_str();
+            if (!v) {
+                fprintf(stderr, "csnwphase: falta argumento para 'SdsRoot' en %s\n", path);
+                rc = -1;
+            } else {
+                copy_str(cfg->sds_root, sizeof(cfg->sds_root), v);
+            }
         } else if (k_its("SdsFallbackHours")) {
             cfg->sds_fallback_hours = k_int();
         } else if (k_its("StaFile")) {
-            copy_str(cfg->sta_file, sizeof(cfg->sta_file), k_str());
+            read_req_str(cfg->sta_file, sizeof(cfg->sta_file), "StaFile", path, &rc);
         } else if (k_its("ResponseDir")) {
-            copy_str(cfg->resp_dir, sizeof(cfg->resp_dir), k_str());
+            read_req_str(cfg->resp_dir, sizeof(cfg->resp_dir), "ResponseDir", path, &rc);
         } else if (k_its("ResponsePattern")) {
-            copy_str(cfg->resp_pattern, sizeof(cfg->resp_pattern), k_str());
+            read_req_str(cfg->resp_pattern, sizeof(cfg->resp_pattern), "ResponsePattern", path, &rc);
         } else if (k_its("ResponseInNm")) {
             cfg->resp_in_nm = k_int();
         } else if (k_its("Dmin")) {
@@ -257,13 +283,13 @@ int csnwphase_cfg_load(CsnwphaseCfg *cfg, const char *path)
         } else if (k_its("Debug")) {
             cfg->debug = k_int();
         } else if (k_its("Evname")) {
-            copy_str(cfg->evname, sizeof(cfg->evname), k_str());
+            read_req_str(cfg->evname, sizeof(cfg->evname), "Evname", path, &rc);
         } else if (k_its("SeedRef")) {
-            copy_str(cfg->seed_ref, sizeof(cfg->seed_ref), k_str());
+            read_req_str(cfg->seed_ref, sizeof(cfg->seed_ref), "SeedRef", path, &rc);
         } else if (k_its("CmtFile")) {
-            copy_str(cfg->cmtfile, sizeof(cfg->cmtfile), k_str());
+            read_req_str(cfg->cmtfile, sizeof(cfg->cmtfile), "CmtFile", path, &rc);
         } else if (k_its("GfdirRel")) {
-            copy_str(cfg->gfdir_rel, sizeof(cfg->gfdir_rel), k_str());
+            read_req_str(cfg->gfdir_rel, sizeof(cfg->gfdir_rel), "GfdirRel", path, &rc);
         } else if (k_its("FiltOrder")) {
             cfg->filt_order = k_int();
         } else if (k_its("FiltPass")) {
@@ -281,6 +307,16 @@ int csnwphase_cfg_load(CsnwphaseCfg *cfg, const char *path)
             cfg->wpwin[0] = k_val();
             cfg->wpwin[1] = k_val();
             cfg->wpwin[2] = k_val();
+        } else {
+            fprintf(stderr, "csnwphase: clave desconocida '%s' en %s\n", com, path);
+            rc = -1;
+        }
+
+        if (k_err()) {
+            const char *raw = k_com();
+            fprintf(stderr, "csnwphase: error de parseo en '%s' (%s)\n",
+                    raw ? raw : com, path);
+            rc = -1;
         }
     }
 
@@ -292,6 +328,20 @@ int csnwphase_cfg_load(CsnwphaseCfg *cfg, const char *path)
 
     if (!cfg->wphase_home[0] || !cfg->wphase_bin[0] || !cfg->gf_dir[0]) {
         fprintf(stderr, "csnwphase: WphaseHome/WphaseBin/GfDir son obligatorias\n");
+        rc = -1;
+    }
+    if (cfg->dmin_deg < 0.0 || cfg->dmax_deg <= cfg->dmin_deg) {
+        fprintf(stderr, "csnwphase: Dmin (%g) debe ser >= 0 y menor que Dmax (%g)\n",
+                cfg->dmin_deg, cfg->dmax_deg);
+        rc = -1;
+    }
+    if (cfg->win_pre_sec < 0 || cfg->win_post_sec <= 0) {
+        fprintf(stderr, "csnwphase: WinPre (%d) / WinPost (%d) invalidos\n",
+                cfg->win_pre_sec, cfg->win_post_sec);
+        rc = -1;
+    }
+    if (!cfg->cmtfile[0] || strpbrk(cfg->cmtfile, " \t/'\"\r\n")) {
+        fprintf(stderr, "csnwphase: CmtFile invalido '%s'\n", cfg->cmtfile);
         rc = -1;
     }
 

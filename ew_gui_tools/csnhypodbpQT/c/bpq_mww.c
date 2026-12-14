@@ -71,6 +71,12 @@ BpqMww *bpq_mww_new(const BpqConfig *cfg, char *err, size_t errn)
         if (err && errn) snprintf(err, errn, "Mww: falta la configuracion");
         return NULL;
     }
+    if (csnwphase_abi_check(sizeof(CsnwphaseCfg), sizeof(CsnwphaseInput)) != 0) {
+        if (err && errn)
+            snprintf(err, errn,
+                     "Mww: ABI desfasada con libcsnwphase (recompila con make clean && make)");
+        return NULL;
+    }
     m = (BpqMww *)calloc(1, sizeof(*m));
     if (!m) {
         if (err && errn) snprintf(err, errn, "Mww: sin memoria");
@@ -159,19 +165,24 @@ int bpq_mww_seed(BpqMww *m, const CsnhypodbpSolution *sol, double mag,
     }
 
     memset(&m->in, 0, sizeof(m->in));
-    t = (time_t)sol->otime;
-    if (!gmtime_r(&t, &tm)) {
-        if (err && errn) snprintf(err, errn, "Mww: origen fuera de rango");
-        return 0;
+    /* Redondear a centésimas antes de descomponer para que :59.996 acarree al
+     * minuto siguiente en vez de imprimir :60.00 en la tabla y CMTSOLUTION. */
+    {
+        double ot_cs = floor(sol->otime * 100.0 + 0.5) / 100.0;
+        double ot_fl = floor(ot_cs);
+
+        t = (time_t)ot_fl;
+        if (!gmtime_r(&t, &tm)) {
+            if (err && errn) snprintf(err, errn, "Mww: origen fuera de rango");
+            return 0;
+        }
+        m->in.year = tm.tm_year + 1900;
+        m->in.month = tm.tm_mon + 1;
+        m->in.day = tm.tm_mday;
+        m->in.hour = tm.tm_hour;
+        m->in.minute = tm.tm_min;
+        m->in.second = (double)tm.tm_sec + (ot_cs - ot_fl);
     }
-    m->in.year = tm.tm_year + 1900;
-    m->in.month = tm.tm_mon + 1;
-    m->in.day = tm.tm_mday;
-    m->in.hour = tm.tm_hour;
-    m->in.minute = tm.tm_min;
-    /* La GTK conserva la fraccion de segundo del origen (fmod 60), no el
-     * entero de gmtime: el t0 de la tabla y el run.sh deben coincidir. */
-    m->in.second = fmod(sol->otime, 60.0);
     m->in.latitude = sol->lat;
     m->in.longitude = sol->lon;
     m->in.depth_km = sol->depth;
@@ -248,18 +259,25 @@ int bpq_mww_field_limits(int field, double *lo, double *hi)
     return mww_field_limits(field, lo, hi);
 }
 
-/* Motivo real de un fallo: el del parser si lo trae; si no, la primera linea de
- * error del log del motor (un run.sh abortado solo deja un rc generico). */
+/* Motivo real de un fallo: cancelación/timeout/input_prep directo; si falló
+ * run.sh, la primera línea de error real del motor en run.log; luego runerr y
+ * por último el mensaje genérico del parser. */
 static void why(const BpqMww *m, char *out, size_t n)
 {
     if (!out || !n) return;
     out[0] = '\0';
-    if (m->res.out.err[0])
-        copy_str(out, n, m->res.out.err);
-    else if (m->runerr[0])
+    if (m->runerr[0] &&
+        (strncmp(m->runerr, "cancelado", 9) == 0 ||
+         strncmp(m->runerr, "timeout ", 8) == 0)) {
         copy_str(out, n, m->runerr);
-    else if (csnhypodbp_mww_first_error(m->rundir, out, n) != 0)
-        return;                              /* ya dejo el texto */
+        return;
+    }
+    if (csnhypodbp_mww_first_error(m->rundir, out, n) == 0 && out[0])
+        return;
+    if (m->runerr[0])
+        copy_str(out, n, m->runerr);
+    else if (m->res.out.err[0])
+        copy_str(out, n, m->res.out.err);
     else
         snprintf(out, n, "sin resultado (run dir %s)", m->rundir);
 }
@@ -320,26 +338,28 @@ static void build_texts(BpqMww *m)
     if (m->logtxt) m->logtxt[0] = '\0';
     m->logsrc = "";
     if (m->rundir[0]) {
-        char path[BPQ_MAX_STR];
-        int rc;
+        char path[BPQ_MAX_STR + 64];
 
-        snprintf(path, sizeof(path), "%s/full_output.txt", m->rundir);
-        /* `csnwphase_log_write` devuelve los BYTES de los archivos del motor
-         * (0 = todos ausentes: el full_output solo tendria la cabecera) o -1.
-         * Comparar con 0 (como antes) invertia el sentido: en una corrida con
-         * salida real nunca se leia `full_output.txt` y se mostraba `run.log`. */
-        rc = csnwphase_log_write(m->rundir, path);
-        if (rc > 0)
-            got = read_all(path, &m->logtxt, &m->logcap);
+        if (m->have_out && o->ok) {
+            snprintf(path, sizeof(path), "%s/full_output.txt", m->rundir);
+            if (csnwphase_log_write(m->rundir, path) > 0)
+                got = read_all(path, &m->logtxt, &m->logcap);
+        }
         if (got > 0) {
             m->logsrc = "full_output.txt";
         } else {
-            /* Sin `full_output.txt` util (corrida que fallo antes del visor) se
-             * muestra `run.log`, tambien COMPLETO: el cuadro derecho nunca queda
-             * vacio si el motor dijo algo. */
+            /* Sin solución del motor (corrida que falló en un paso intermedio)
+             * se muestra `run.log` COMPLETO para no ocultar stdout/stderr tras
+             * secciones `(ausente)`. Si tampoco existe, cae a full_output.txt. */
             snprintf(path, sizeof(path), "%s/run.log", m->rundir);
-            if (read_all(path, &m->logtxt, &m->logcap) > 0)
+            if (read_all(path, &m->logtxt, &m->logcap) > 0) {
                 m->logsrc = "run.log";
+            } else {
+                snprintf(path, sizeof(path), "%s/full_output.txt", m->rundir);
+                if (csnwphase_log_write(m->rundir, path) > 0 &&
+                    read_all(path, &m->logtxt, &m->logcap) > 0)
+                    m->logsrc = "full_output.txt";
+            }
         }
     }
 
@@ -393,6 +413,7 @@ static int run_mww_script(BpqMww *m, const CsnwphaseCfg *cfg, double magnitude,
             fputs(line, log);
         fclose(sf);
     }
+    fprintf(log, "##### fin script run.sh #####\n");
     fclose(log);
 
     if (m->cancel) {
@@ -638,7 +659,10 @@ int bpq_mww_result_rows(const BpqMww *m, BpqMwwResultRow *rows, int max)
 
 int bpq_mww_tensor_ready(const BpqMww *m)
 {
-    return (m && m->have_out && m->res.out.ok && m->res.out.have_mt) ? 1 : 0;
+    return (m && m->have_out && m->res.out.ok && m->res.out.converged &&
+            isfinite(m->res.out.mw) && m->res.out.have_mt)
+               ? 1
+               : 0;
 }
 
 void bpq_mww_ball_snapshot(const BpqMww *m, BpqMwwBallCtx *out)
@@ -676,8 +700,6 @@ int bpq_mww_load_rundir(BpqMww *m, const char *rundir)
     memset(&m->res, 0, sizeof(m->res));
     if (csnwphase_parse(m->rundir, &m->res.out) == 0 && m->res.out.ok)
         m->have_out = 1;
-    else if (m->res.out.err[0])
-        copy_str(m->runerr, sizeof(m->runerr), m->res.out.err);
     build_texts(m);
     return m->have_out;
 }

@@ -38,6 +38,106 @@ static void mkdir_p(const char *path)
     mkdir(tmp, 0777);
 }
 
+static char *slurp_pz(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    char *buf;
+    long n;
+
+    assert(f);
+    fseek(f, 0, SEEK_END);
+    n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    buf = malloc((size_t)n + 1);
+    assert(buf);
+    assert(fread(buf, 1, (size_t)n, f) == (size_t)n);
+    buf[n] = '\0';
+    fclose(f);
+    return buf;
+}
+
+/* Unitarios autosuficientes (H-04, H-07): ceros implicitos en (0,0), CONSTANT
+ * obligatorio y preferencia por <STA>_<CHAN>_<NET>_<LOC>.pz cuando existe. */
+static void test_pz_unit(void)
+{
+    const char *udir = "/tmp/csnwphase_pz_unit";
+    char rdir[512], odir[512], pfile[600], out[1200];
+    CsnwphaseCfg cfg;
+    FILE *f;
+    char *txt;
+
+    snprintf(rdir, sizeof(rdir), "%s/resp", udir);
+    snprintf(odir, sizeof(odir), "%s/out", udir);
+    mkdir_p(rdir);
+    mkdir_p(odir);
+
+    csnwphase_cfg_defaults(&cfg);
+    snprintf(cfg.resp_dir, sizeof(cfg.resp_dir), "%s", rdir);
+
+    /* 1) ZEROS 3 con 0 filas explicitas (todos en el origen) + espacios. */
+    snprintf(pfile, sizeof(pfile), "%s/TSTA_HHZ_C1.pz", rdir);
+    f = fopen(pfile, "w");
+    assert(f);
+    fprintf(f, "* comentario SAC PZ estandar\n");
+    fprintf(f, "  ZEROS 3\n");
+    fprintf(f, "  POLES 2\n");
+    fprintf(f, "  -3.700400e-02  3.701600e-02\n");
+    fprintf(f, "  -3.700400e-02 -3.701600e-02\n");
+    fprintf(f, "  CONSTANT 5.0e+08\n");
+    fclose(f);
+    assert(csnwphase_pz_write(&cfg, odir, "C1", "TSTA", "HHZ", "", out,
+                              sizeof(out)) == 0);
+    txt = slurp_pz(out);
+    assert(strstr(txt, "CONSTANT 5.000000000e+17\n") != NULL);
+    assert(strstr(txt, "ZEROS 3\n0.000000e+00 0.000000e+00\n"
+                       "0.000000e+00 0.000000e+00\n"
+                       "0.000000e+00 0.000000e+00\n") != NULL);
+    free(txt);
+
+    /* 2) ZEROS 3 con 1 cero fuera del origen + 2 ceros implicitos en (0,0). */
+    snprintf(pfile, sizeof(pfile), "%s/TSTB_HHZ_C1.pz", rdir);
+    f = fopen(pfile, "w");
+    assert(f);
+    fprintf(f, "ZEROS 3\n-5.032000e+02 0.000000e+00\n");
+    fprintf(f, "POLES 1\n-1.000000e+00 0.000000e+00\n");
+    fprintf(f, "CONSTANT 2.0e+08\n");
+    fclose(f);
+    assert(csnwphase_pz_write(&cfg, odir, "C1", "TSTB", "HHZ", "", out,
+                              sizeof(out)) == 0);
+    txt = slurp_pz(out);
+    assert(strstr(txt, "ZEROS 3\n-5.032000e+02 0.000000e+00\n"
+                       "0.000000e+00 0.000000e+00\n"
+                       "0.000000e+00 0.000000e+00\n") != NULL);
+    free(txt);
+
+    /* 3) Sin CONSTANT -> debe fallar (-1), nunca asumir 1.0. */
+    snprintf(pfile, sizeof(pfile), "%s/BAD_HHZ_C1.pz", rdir);
+    f = fopen(pfile, "w");
+    assert(f);
+    fprintf(f, "ZEROS 2\n0.0 0.0\n0.0 0.0\nPOLES 1\n-1.0 0.0\n");
+    fclose(f);
+    assert(csnwphase_pz_write(&cfg, odir, "C1", "BAD", "HHZ", "", out,
+                              sizeof(out)) == -1);
+
+    /* 4) Preferencia por .pz especifico de location (_10.pz sobre generico). */
+    snprintf(pfile, sizeof(pfile), "%s/LCO_HHZ_IU.pz", rdir);
+    f = fopen(pfile, "w");
+    assert(f);
+    fprintf(f, "ZEROS 2\nPOLES 1\n-1.0 0.0\nCONSTANT 5.45e+09\n");
+    fclose(f);
+    snprintf(pfile, sizeof(pfile), "%s/LCO_HHZ_IU_10.pz", rdir);
+    f = fopen(pfile, "w");
+    assert(f);
+    fprintf(f, "ZEROS 2\nPOLES 1\n-1.0 0.0\nCONSTANT 1.98e+09\n");
+    fclose(f);
+    assert(csnwphase_pz_write(&cfg, odir, "IU", "LCO", "HHZ", "10", out,
+                              sizeof(out)) == 0);
+    txt = slurp_pz(out);
+    assert(strstr(txt, "CONSTANT 1.980000000e+18\n") != NULL);
+    free(txt);
+    printf("pz unitarios (ceros implicitos, CONSTANT y _LOC): ok\n");
+}
+
 int main(int argc, char **argv)
 {
     CsnwphaseCfg cfg;
@@ -45,6 +145,8 @@ int main(int argc, char **argv)
     const char *dir = (argc > 1) ? argv[1] : "/tmp/csnwphase_pz";
     char data[512], path[1200], err[256];
     FILE *f;
+
+    test_pz_unit();
 
     snprintf(data, sizeof(data), "%s/DATA", dir);
     mkdir_p(data);

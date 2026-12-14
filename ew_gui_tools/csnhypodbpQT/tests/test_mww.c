@@ -428,6 +428,45 @@ int main(void)
         CK(strstr(bpq_mww_summary(m), "sin resultado") != NULL);
     }
 
+    /* --- 9. fallo tras input_prep (i_master+CMTSOLUTION presentes + eco de
+     *        run.sh en run.log): sigue mostrando run.log y extrae el ERROR real
+     *        sin falso positivo en el eco del script; :59.997 acarrea a :00.00 */
+    {
+        char base[128], path[512];
+        BpqMwwResultRow rr[BPQ_MWW_MAX_ROWS];
+        CsnhypodbpSolution s59 = sol;
+
+        snprintf(base, sizeof base, "/tmp/bpq_mww_test/fail_prep_%d", (int)getpid());
+        mkdir(base, 0777);
+        snprintf(path, sizeof path, "%s/i_master", base);
+        write_file(path, "EVNAME:     Chile\n");
+        snprintf(path, sizeof path, "%s/CMTSOLUTION", base);
+        write_file(path, " PDE 2024  7 19  1 50 47.00 -23.05 -67.98 117.0 7.4 7.4 Chile\n");
+        snprintf(path, sizeof path, "%s/run.log", base);
+        write_file(path,
+                   "\n##### run.sh (ejecucion) #####\n"
+                   "run() { n=$((n+1)); echo \"##### paso $n: $* #####\"; set +e; \"$@\"; rc=$?; \\\n"
+                   "        set -e; echo \"##### paso $n: rc=$rc #####\"; return $rc; }\n"
+                   "# comentario que dice aborta y ERROR pero es parte del script\n"
+                   "##### fin script run.sh #####\n"
+                   "##### paso 1: trim_sac_files i_master #####\n"
+                   "ERROR: 0 trazas tras trim_sac_files (revisa WinPre/WinPost)\n"
+                   "##### paso 1: rc=1 #####\n"
+                   "##### fin run.sh (rc=1) #####\n");
+        CK(bpq_mww_load_rundir(m, base) == 0);
+        CK(strcmp(bpq_mww_log_source(m), "run.log") == 0);
+        n = bpq_mww_result_rows(m, rr, BPQ_MWW_MAX_ROWS);
+        CK(n == 2);
+        CK(strstr(rr[1].value, "ERROR: 0 trazas tras trim_sac_files") != NULL);
+
+        /* :59.997 -> :00.00 del minuto siguiente (nunca :60.00). */
+        s59.otime = 1721353859.997; /* 2024-07-19 01:50:59.997 UTC */
+        CK(bpq_mww_seed(m, &s59, 6.5, err, sizeof(err)) == 1);
+        n = bpq_mww_rows(m, rows, BPQ_MWW_MAX_ROWS);
+        CK(strstr(find_name(rows, n, "origen t0 (UTC)"), "01:51:00.00") != NULL);
+        CK(strstr(find_name(rows, n, "origen t0 (UTC)"), ":60.") == NULL);
+    }
+
     bpq_mww_free(m);
     printf("== mww checks=%d fallas=%d ==\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

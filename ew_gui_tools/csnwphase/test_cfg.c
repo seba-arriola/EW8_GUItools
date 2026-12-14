@@ -168,6 +168,29 @@ static void test_gfdir_guard(void)
     snprintf(cfg.gf_dir, sizeof(cfg.gf_dir), "/tmp/csnwphase_guard/noexiste");
     assert(csnwphase_gfdir_guard(&cfg, run, err, sizeof(err)) == -1);
 
+    /* GfdirRel = "." o "./" -> rechazo (prep_kernels borraria el propio rundir). */
+    snprintf(cfg.gf_dir, sizeof(cfg.gf_dir), "/tmp/csnwphase_guard/base/GF_0.1d");
+    snprintf(cfg.gfdir_rel, sizeof(cfg.gfdir_rel), ".");
+    assert(csnwphase_gfdir_guard(&cfg, run, err, sizeof(err)) == -1);
+    snprintf(cfg.gfdir_rel, sizeof(cfg.gfdir_rel), "./");
+    assert(csnwphase_gfdir_guard(&cfg, run, err, sizeof(err)) == -1);
+
+    /* Contencion: subdirectorio dentro de GfDir o directorio padre de GfDir. */
+    snprintf(cfg.gfdir_rel, sizeof(cfg.gfdir_rel), "../base/GF_0.1d/H003.5");
+    assert(csnwphase_gfdir_guard(&cfg, run, err, sizeof(err)) == -1);
+    snprintf(cfg.gfdir_rel, sizeof(cfg.gfdir_rel), "../base");
+    assert(csnwphase_gfdir_guard(&cfg, run, err, sizeof(err)) == -1);
+
+    /* rundir relativo apuntando a la base -> rechazo. */
+    {
+        char oldcwd[512];
+        assert(getcwd(oldcwd, sizeof(oldcwd)) != NULL);
+        assert(chdir("/tmp/csnwphase_guard") == 0);
+        snprintf(cfg.gfdir_rel, sizeof(cfg.gfdir_rel), "../base/GF_0.1d");
+        assert(csnwphase_gfdir_guard(&cfg, "run", err, sizeof(err)) == -1);
+        assert(chdir(oldcwd) == 0);
+    }
+
     /* La base sigue intacta (nadie llamó a crea_dir). */
     assert(dir_exists(gfcopy));
     assert(dir_exists(base));
@@ -217,6 +240,40 @@ static void test_abi_and_selfcheck(void)
     assert(err[0] != '\0');
 }
 
+static void test_invalid_configs(void)
+{
+    const char *path = "/tmp/csnwphase_bad.d";
+    CsnwphaseCfg cfg;
+    FILE *f;
+
+    /* Clave desconocida (typo) -> -1. */
+    f = fopen(path, "w");
+    assert(f);
+    fprintf(f, "WphaseHome /tmp/wh\nWphaseBin /tmp/wh/bin\nGfDir /tmp/gf\n");
+    fprintf(f, "ScreenTH_TYPO 1.5\n");
+    fclose(f);
+    assert(csnwphase_cfg_load(&cfg, path) == -1);
+
+    /* Dmin >= Dmax -> -1. */
+    f = fopen(path, "w");
+    assert(f);
+    fprintf(f, "WphaseHome /tmp/wh\nWphaseBin /tmp/wh/bin\nGfDir /tmp/gf\n");
+    fprintf(f, "Dmin 60.0\nDmax 50.0\n");
+    fclose(f);
+    assert(csnwphase_cfg_load(&cfg, path) == -1);
+
+    /* Clave string obligatoria sin valor -> -1. */
+    f = fopen(path, "w");
+    assert(f);
+    fprintf(f, "WphaseHome /tmp/wh\nWphaseBin /tmp/wh/bin\nGfDir /tmp/gf\n");
+    fprintf(f, "StaFile\n");
+    fclose(f);
+    assert(csnwphase_cfg_load(&cfg, path) == -1);
+
+    remove(path);
+    printf("  rechazo de configs invalidas ok\n");
+}
+
 int main(void)
 {
     printf("csnwphase: tests de configuracion\n");
@@ -225,6 +282,7 @@ int main(void)
     test_screen_th();
     test_gfdir_guard();
     test_abi_and_selfcheck();
+    test_invalid_configs();
     printf("ALL CSNWPHASE CFG TESTS PASSED\n");
     return 0;
 }

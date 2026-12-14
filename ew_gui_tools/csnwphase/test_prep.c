@@ -430,6 +430,38 @@ int main(void)
                                 err, sizeof(err)) != 0);
     assert(err[0] != '\0');
 
+    /* H-10: WP_WIN con decimales en los 3 campos no genera doble punto ni falla
+     * selfcheck por truncamiento %.1f. */
+    {
+        CsnwphaseCfg c2 = cfg;
+        char im2[4096];
+
+        c2.wpwin[0] = 0.5;
+        c2.wpwin[1] = 15.25;
+        c2.wpwin[2] = 12.75;
+        assert(csnwphase_i_master_text(&c2, &in, im2, sizeof(im2)) > 0);
+        assert(strstr(im2, "WP_WIN:  0.5 15.25 12.75\n") != NULL);
+        assert(csnwphase_i_master_selfcheck(&c2, im2, err, sizeof(err)) == 0);
+    }
+
+    /* H-14: WinPre < IDEC_2 preevent recorta automaticamente preevent en
+     * i_master, selfcheck y tabla de parametros; DMIN >= DMAX se rechaza. */
+    {
+        CsnwphaseCfg c3 = cfg;
+        char im3[4096];
+
+        c3.win_pre_sec = 120;
+        assert(csnwphase_i_master_text(&c3, &in, im3, sizeof(im3)) > 0);
+        assert(strstr(im3, "IDEC_2:  2 120  0.1\n") != NULL);
+        assert(csnwphase_i_master_selfcheck(&c3, im3, err, sizeof(err)) == 0);
+
+        c3.dmin_deg = 55.0;
+        c3.dmax_deg = 50.0;
+        assert(csnwphase_prep_write(&c3, &in, "/tmp/csnwphase_prep", err,
+                                    sizeof(err)) != 0);
+        assert(err[0] != '\0');
+    }
+
     test_epoch_utc();
     test_band_table();
     test_ts_max_table();

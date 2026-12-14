@@ -39,6 +39,7 @@ static void print_config(const CsnwphaseCfg *c)
     printf("StaFile %s\n", c->sta_file);
     printf("ResponseDir %s\n", c->resp_dir);
     printf("ResponsePattern %s\n", c->resp_pattern);
+    printf("ResponseInNm %d\n", c->resp_in_nm);
     printf("Dmin %g\n", c->dmin_deg);
     printf("Dmax %g\n", c->dmax_deg);
     printf("MinMagnitude %g\n", c->min_magnitude);
@@ -81,31 +82,15 @@ static void print_config(const CsnwphaseCfg *c)
     printf("WpWin %g %g %g\n", c->wpwin[0], c->wpwin[1], c->wpwin[2]);
 }
 
-static int parse_time(const char *s, CsnwphaseInput *in)
-{
-    return sscanf(s, "%d-%d-%dT%d:%d:%lf", &in->year, &in->month, &in->day,
-                  &in->hour, &in->minute, &in->second) == 6
-               ? 0
-               : -1;
-}
-
-/* "YYYY-MM-DDTHH:MM:SS" -> epoch UTC. */
+/* "YYYY-MM-DDTHH:MM:SS[.ss]" (o con espacio) -> epoch UTC validado. */
 static double epoch_of(const char *s)
 {
-    struct tm tm;
-    int y = 0, mo = 0, d = 0, h = 0, mi = 0;
-    double sec = 0.0;
+    CsnwphaseInput tmp;
 
-    if (sscanf(s, "%d-%d-%dT%d:%d:%lf", &y, &mo, &d, &h, &mi, &sec) != 6)
+    memset(&tmp, 0, sizeof(tmp));
+    if (csnwphase_time_parse(s, &tmp) != 0)
         return 0.0;
-    memset(&tm, 0, sizeof(tm));
-    tm.tm_year = y - 1900;
-    tm.tm_mon = mo - 1;
-    tm.tm_mday = d;
-    tm.tm_hour = h;
-    tm.tm_min = mi;
-    tm.tm_sec = (int)sec;
-    return (double)timegm(&tm) + (sec - (int)sec);
+    return tmp.origin_epoch;
 }
 
 int main(int argc, char **argv)
@@ -220,22 +205,9 @@ int main(int argc, char **argv)
             return 2;
         }
         memset(&in, 0, sizeof(in));
-        in.origin_epoch = epoch_of(argv[4]);
-        if (in.origin_epoch <= 0.0) {
+        if (csnwphase_time_parse(argv[4], &in) != 0 || in.origin_epoch <= 0.0) {
             fprintf(stderr, "csnwphase: fecha invalida '%s'\n", argv[4]);
             return 2;
-        }
-        {
-            struct tm tm;
-            time_t t = (time_t)in.origin_epoch;
-
-            gmtime_r(&t, &tm);
-            in.year = tm.tm_year + 1900;
-            in.month = tm.tm_mon + 1;
-            in.day = tm.tm_mday;
-            in.hour = tm.tm_hour;
-            in.minute = tm.tm_min;
-            in.second = tm.tm_sec;
         }
         in.latitude = atof(argv[5]);
         in.longitude = atof(argv[6]);
@@ -312,7 +284,7 @@ int main(int argc, char **argv)
     }
 
     memset(&in, 0, sizeof(in));
-    if (parse_time(argv[4], &in) != 0) {
+    if (csnwphase_time_parse(argv[4], &in) != 0) {
         fprintf(stderr, "csnwphase: fecha invalida '%s' (usa YYYY-MM-DDTHH:MM:SS)\n",
                 argv[4]);
         return 2;

@@ -210,8 +210,93 @@ static void test_json_and_log(void)
     assert(strstr(txt, "Mrr:") != NULL);
     /* lo que no existe se declara ausente, no se omite en silencio */
     assert(strstr(txt, "===== o_wpinversion =====\n(ausente)") != NULL);
+    assert(strstr(txt, "===== run.log =====") != NULL);
+    assert(strstr(txt, "===== LOG/gs_xyz_wpinversion.log =====") != NULL);
     free(txt);
     printf("  salida completa ok\n");
+}
+
+/* H-03 y H-08: prioridad wpinversion.log sobre noth.log, no acumular n_sta,
+ * y rechazo de NaN/Inf o tensor nulo con wphase.json valido RFC 8259. */
+static void test_log_priority_and_nan(void)
+{
+    CsnwphaseOut out;
+    char run[512], src[512], p[600], json[600];
+    FILE *f;
+    char *txt;
+
+    /* 1) GridSearch 0: coexisten WCMTSOLUTION + noth.log (7.10) + wpinversion.log (7.48). */
+    snprintf(run, sizeof(run), ROOT "/run_prio");
+    mkdir_p(run);
+    snprintf(p, sizeof(p), "%s/LOG", run);
+    mkdir_p(p);
+    snprintf(src, sizeof(src), "%s/xy_wcmtsolution.txt", data_dir());
+    snprintf(p, sizeof(p), "%s/WCMTSOLUTION", run);
+    copy_file(src, p);
+
+    snprintf(p, sizeof(p), "%s/LOG/wpinversion.noth.log", run);
+    f = fopen(p, "w");
+    assert(f);
+    fprintf(f, " Wmag: 7.10 ;\n ;Wmom 5.0e+26 ;\n n_used_rec: 99\n"
+               "stat: A1\nstat: A2\n");
+    fclose(f);
+
+    snprintf(p, sizeof(p), "%s/LOG/wpinversion.log", run);
+    f = fopen(p, "w");
+    assert(f);
+    fprintf(f, " Wmag: 7.48 ;\n ;Wmom 1.9e+27 ;\n n_used_rec: 45\n"
+               "stat: B1\nstat: B2\nstat: B3\n");
+    fclose(f);
+
+    assert(csnwphase_parse(run, &out) == 0);
+    assert(out.converged == 1);
+    assert(strcmp(out.cmt_file, "WCMTSOLUTION") == 0);
+    assert(strcmp(out.log_file, "LOG/wpinversion.log") == 0);
+    assert(fabs(out.mw - 7.48) < 1e-9);
+    assert(out.n_used == 45);
+    assert(out.n_sta == 3); /* nunca 2 + 3 = 5 */
+
+    /* 2) Corrida degenerada con -nan y tensor nulo: no marca convergencia ni
+     * have_mt, y wphase.json no contiene literales nan/inf. */
+    snprintf(run, sizeof(run), ROOT "/run_nan");
+    mkdir_p(run);
+    snprintf(p, sizeof(p), "%s/LOG", run);
+    mkdir_p(p);
+    snprintf(p, sizeof(p), "%s/WCMTSOLUTION", run);
+    f = fopen(p, "w");
+    assert(f);
+    fprintf(f, " PDE 2024  7 19  1 50 47.00 -23.0500  -67.9800 117.0 7.4 7.4 Chile\n"
+               "event name:      Chile\n"
+               "time shift:     10.0\n"
+               "half duration:  10.0\n"
+               "latitude:      -23.05\n"
+               "longitude:     -67.98\n"
+               "depth:         117.0\n"
+               "Mrr:            -nan\n"
+               "Mtt:             0.0\n"
+               "Mpp:             0.0\n"
+               "Mrt:             0.0\n"
+               "Mrp:             0.0\n"
+               "Mtp:             0.0\n");
+    fclose(f);
+
+    snprintf(p, sizeof(p), "%s/LOG/wpinversion.log", run);
+    f = fopen(p, "w");
+    assert(f);
+    fprintf(f, " Wmag: -nan ;\n ;Wmom inf ;\n n_used_rec: 1\n");
+    fclose(f);
+
+    assert(csnwphase_parse(run, &out) == 0);
+    assert(out.converged == 0);
+    assert(out.have_mt == 0);
+
+    snprintf(json, sizeof(json), "%s/wphase.json", run);
+    assert(csnwphase_json_write(json, &out) == 0);
+    txt = slurp(json);
+    assert(strstr(txt, "nan") == NULL);
+    assert(strstr(txt, "inf") == NULL);
+    free(txt);
+    printf("  prioridad wpinversion.log y guarda anti-NaN ok\n");
 }
 
 int main(void)
@@ -224,6 +309,7 @@ int main(void)
     test_not_converged();
     test_empty();
     test_json_and_log();
+    test_log_priority_and_nan();
 
     printf("ALL CSNWPHASE PARSE TESTS PASSED\n");
     return 0;

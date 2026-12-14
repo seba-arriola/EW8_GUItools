@@ -91,11 +91,12 @@ while IFS="$(printf '\t')" read -r t0 lat lon dep mag ev; do
 
     # Reanudado: se recupera lo que ya estaba parseado.
     json="$run/wphase.json"
-    mw=$(sed -n 's/.*"mw": *\([-0-9.]*\).*/\1/p'       "$json" | head -1)
-    nu=$(sed -n 's/.*"n_used": *\([0-9]*\).*/\1/p'      "$json" | head -1)
+    ok=$(sed -n 's/.*"ok": *\([0-9]*\).*/\1/p'          "$json" | head -1)
+    mw=$(sed -n 's/.*"mw": *\([-0-9.]*\).*/\1/p'        "$json" | head -1)
+    nu=$(sed -n 's/.*"n_used_rec": *\([0-9]*\).*/\1/p'  "$json" | head -1)
     cv=$(sed -n 's/.*"converged": *\([0-9]*\).*/\1/p'   "$json" | head -1)
     printf '%s,%s,%s,%s,%s,%s,0,%s,%s,%s,%s,\n' "$ev" "$mag" "$t0" "$lat" \
-        "$lon" "$dep" "${cv:-}" "${cv:-}" "${mw:-}" "${nu:-}" >> "$OUT"
+        "$lon" "$dep" "${ok:-${cv:-}}" "${cv:-}" "${mw:-}" "${nu:-}" >> "$OUT"
 done < "$EVENTS"
 
 echo "corridas nuevas en esta pasada: $ran; CSV: $OUT"

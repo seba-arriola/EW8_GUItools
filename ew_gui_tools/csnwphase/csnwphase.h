@@ -12,7 +12,10 @@
  * invoca desde la GUI (pestaña Procesar → magnitudes → Mww) o por CLI:
  *
  *     csnwphase <csnwphase.d> --print-config
- *     csnwphase <csnwphase.d> <hypo.jsonl> [--out F] [--keep-tmp]
+ *     csnwphase <csnwphase.d> --prep  <rundir> <ISO> <lat> <lon> <prof> <mag> [loc]
+ *     csnwphase <csnwphase.d> --fetch <net> <sta> <chan> <t0> <t1> [loc]
+ *     csnwphase <csnwphase.d> --run   <rundir> <ISO> <lat> <lon> <prof> <mag> [loc] [--dry-run]
+ *     csnwphase <csnwphase.d> --parse <rundir>
  *
  * Reparto de responsabilidades:
  *   - nosotros: ondas (store/SDS), respuesta (SAC PZ), i_master, CMTSOLUTION,

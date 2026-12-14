@@ -1,5 +1,6 @@
 #include "csnwphase.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,43 +37,109 @@ typedef struct {
     double re, im;
 } PzPair;
 
+static int kw_match(const char *p, const char *kw)
+{
+    size_t klen = strlen(kw);
+
+    if (strncmp(p, kw, klen) != 0)
+        return 0;
+    return p[klen] == ' ' || p[klen] == '\t' || p[klen] == '\r' ||
+           p[klen] == '\n' || p[klen] == '\0';
+}
+
 static int read_pz(const char *path, double *constant, PzPair *zeros, int *nz,
                    PzPair *poles, int *np)
 {
     FILE *f = fopen(path, "r");
     char line[256];
-    int i, n;
+    int sect = 0; /* 0 = ninguno, 1 = ZEROS, 2 = POLES */
+    int z_idx = 0, p_idx = 0;
+    int have_const = 0, have_zeros = 0, have_poles = 0;
+    int i, n, bad = 0;
 
     if (!f)
         return -1;
 
     *nz = 0;
     *np = 0;
-    *constant = 1.0;
+    *constant = 0.0;
 
     while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "CONSTANT", 8) == 0) {
-            sscanf(line + 8, "%lf", constant);
-        } else if (strncmp(line, "ZEROS", 5) == 0) {
-            if (sscanf(line + 5, "%d", &n) != 1 || n < 0 || n > CSNWPHASE_MAX_PZ)
+        const char *p = line;
+
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p == '\0' || *p == '\n' || *p == '\r' || *p == '*' || *p == '#')
+            continue;
+
+        if (kw_match(p, "CONSTANT")) {
+            double cval = 0.0;
+
+            if (sscanf(p + 8, "%lf", &cval) != 1 || !isfinite(cval) ||
+                cval == 0.0) {
+                bad = 1;
                 break;
-            for (i = 0; i < n; i++) {
-                if (fscanf(f, "%lf %lf", &zeros[i].re, &zeros[i].im) != 2)
-                    break;
             }
-            *nz = i;
-        } else if (strncmp(line, "POLES", 5) == 0) {
-            if (sscanf(line + 5, "%d", &n) != 1 || n < 0 || n > CSNWPHASE_MAX_PZ)
+            *constant = cval;
+            have_const = 1;
+            sect = 0;
+        } else if (kw_match(p, "ZEROS")) {
+            if (sscanf(p + 5, "%d", &n) != 1 || n <= 0 ||
+                n > CSNWPHASE_MAX_PZ) {
+                bad = 1;
                 break;
-            for (i = 0; i < n; i++) {
-                if (fscanf(f, "%lf %lf", &poles[i].re, &poles[i].im) != 2)
-                    break;
             }
-            *np = i;
+            /* En SAC PZ estándar los ceros implícitos en (0,0) al final del
+             * bloque pueden omitirse: pre-rellenamos con (0,0) hasta n. */
+            for (i = 0; i < n; i++) {
+                zeros[i].re = 0.0;
+                zeros[i].im = 0.0;
+            }
+            *nz = n;
+            z_idx = 0;
+            have_zeros = 1;
+            sect = 1;
+        } else if (kw_match(p, "POLES")) {
+            if (sscanf(p + 5, "%d", &n) != 1 || n <= 0 ||
+                n > CSNWPHASE_MAX_PZ) {
+                bad = 1;
+                break;
+            }
+            for (i = 0; i < n; i++) {
+                poles[i].re = 0.0;
+                poles[i].im = 0.0;
+            }
+            *np = n;
+            p_idx = 0;
+            have_poles = 1;
+            sect = 2;
+        } else if (sect == 1 || sect == 2) {
+            double re = 0.0, im = 0.0;
+
+            if (sscanf(p, "%lf %lf", &re, &im) != 2 || !isfinite(re) ||
+                !isfinite(im)) {
+                bad = 1;
+                break;
+            }
+            if (sect == 1) {
+                if (z_idx < *nz) {
+                    zeros[z_idx].re = re;
+                    zeros[z_idx].im = im;
+                    z_idx++;
+                }
+            } else {
+                if (p_idx < *np) {
+                    poles[p_idx].re = re;
+                    poles[p_idx].im = im;
+                    p_idx++;
+                }
+            }
         }
     }
 
     fclose(f);
+    if (bad || !have_const || !have_zeros || !have_poles)
+        return -1;
     return (*nz > 0 && *np > 0) ? 0 : -1;
 }
 
@@ -125,10 +192,31 @@ int csnwphase_pz_write(const CsnwphaseCfg *cfg, const char *dir, const char *net
     resp_name(src, sizeof(src), name, net, sta, chan, loc);
 
     {
-        char full[1200];
-        snprintf(full, sizeof(full), "%s/%s", cfg->resp_dir, src);
-        if (read_pz(full, &constant, zeros, &nz, poles, &np) != 0)
-            return -1;
+        char full[1800];
+        int loaded = 0;
+
+        /* Si el patrón no lleva %L y la estación tiene location explícito
+         * (p. ej. 00/10 en IU/II), probamos primero la variante con _<LOC>. */
+        if (loc && loc[0] && strcmp(loc, "--") != 0 &&
+            !strstr(cfg->resp_pattern, "%L")) {
+            const char *ext = strrchr(src, '.');
+            char loc_src[1060];
+
+            if (ext)
+                snprintf(loc_src, sizeof(loc_src), "%.*s_%s%s",
+                         (int)(ext - src), src, loc, ext);
+            else
+                snprintf(loc_src, sizeof(loc_src), "%s_%s", src, loc);
+            snprintf(full, sizeof(full), "%s/%s", cfg->resp_dir, loc_src);
+            if (read_pz(full, &constant, zeros, &nz, poles, &np) == 0)
+                loaded = 1;
+        }
+
+        if (!loaded) {
+            snprintf(full, sizeof(full), "%s/%s", cfg->resp_dir, src);
+            if (read_pz(full, &constant, zeros, &nz, poles, &np) != 0)
+                return -1;
+        }
     }
 
     if (cfg->resp_in_nm)

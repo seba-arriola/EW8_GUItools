@@ -1,5 +1,6 @@
 #include "csnwphase.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,7 +32,28 @@ static int grab_double(const char *line, const char *key, double *out)
     while (*p == ':' || *p == ' ' || *p == '\t')
         p++;
     v = strtod(p, &end);
-    if (end == p)
+    if (end == p || !isfinite(v))
+        return 0;
+    *out = v;
+    return 1;
+}
+
+static int grab_cmt_field(const char *line, const char *field_colon, double *out)
+{
+    const char *p = line;
+    size_t klen = strlen(field_colon);
+    char *end;
+    double v;
+
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (strncmp(p, field_colon, klen) != 0)
+        return 0;
+    p += klen;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    v = strtod(p, &end);
+    if (end == p || !isfinite(v))
         return 0;
     *out = v;
     return 1;
@@ -67,9 +89,11 @@ static int grab_doubles(const char *line, const char *key, double *out, int n)
     while (*p == ':' || *p == ' ' || *p == '\t')
         p++;
     for (i = 0; i < n; i++) {
-        out[i] = strtod(p, &end);
-        if (end == p)
+        double v = strtod(p, &end);
+
+        if (end == p || !isfinite(v))
             return 0;
+        out[i] = v;
         p = end;
         while (*p == ' ' || *p == '\t' || *p == ',')
             p++;
@@ -119,33 +143,74 @@ static int read_cmt(const char *path, CsnwphaseOut *out)
 {
     FILE *f = fopen(path, "r");
     char line[1024];
+    unsigned mt_mask = 0;
+    int mt_nonzero = 0;
 
     if (!f)
         return 0;
 
     while (fgets(line, sizeof(line), f)) {
-        if (strstr(line, "PDE") && strlen(line) > 27)
+        const char *p = line;
+
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p == '#' || *p == '\0' || *p == '\n' || *p == '\r')
+            continue;
+
+        if (strncmp(p, "PDE", 3) == 0 && (p[3] == ' ' || p[3] == '\t') &&
+            strlen(line) > 27) {
             parse_pde(line, out);
+            continue;
+        }
 
-        grab_double(line, "time shift", &out->t_shift_s);
-        grab_double(line, "half duration", &out->half_dur_s);
-        grab_double(line, "latitude", &out->lat);
-        grab_double(line, "longitude", &out->lon);
-        grab_double(line, "depth", &out->depth_km);
+        grab_cmt_field(line, "time shift:", &out->t_shift_s);
+        grab_cmt_field(line, "half duration:", &out->half_dur_s);
+        grab_cmt_field(line, "latitude:", &out->lat);
+        grab_cmt_field(line, "longitude:", &out->lon);
+        grab_cmt_field(line, "depth:", &out->depth_km);
 
-        if (grab_double(line, "Mrr", &out->m_rr) |
-            grab_double(line, "Mtt", &out->m_tt) |
-            grab_double(line, "Mpp", &out->m_pp) |
-            grab_double(line, "Mrt", &out->m_rt) |
-            grab_double(line, "Mrp", &out->m_rp) |
-            grab_double(line, "Mtp", &out->m_tp))
-            out->have_mt = 1;
+        if (grab_cmt_field(line, "Mrr:", &out->m_rr)) {
+            mt_mask |= 1u << 0;
+            if (out->m_rr != 0.0) mt_nonzero = 1;
+        } else if (grab_cmt_field(line, "Mtt:", &out->m_tt)) {
+            mt_mask |= 1u << 1;
+            if (out->m_tt != 0.0) mt_nonzero = 1;
+        } else if (grab_cmt_field(line, "Mpp:", &out->m_pp)) {
+            mt_mask |= 1u << 2;
+            if (out->m_pp != 0.0) mt_nonzero = 1;
+        } else if (grab_cmt_field(line, "Mrt:", &out->m_rt)) {
+            mt_mask |= 1u << 3;
+            if (out->m_rt != 0.0) mt_nonzero = 1;
+        } else if (grab_cmt_field(line, "Mrp:", &out->m_rp)) {
+            mt_mask |= 1u << 4;
+            if (out->m_rp != 0.0) mt_nonzero = 1;
+        } else if (grab_cmt_field(line, "Mtp:", &out->m_tp)) {
+            mt_mask |= 1u << 5;
+            if (out->m_tp != 0.0) mt_nonzero = 1;
+        }
     }
 
     fclose(f);
+    out->have_mt = (mt_mask == 0x3Fu && mt_nonzero) ? 1 : 0;
     return 1;
 }
 
+static void clear_log_fields(CsnwphaseOut *out)
+{
+    out->converged = 0;
+    out->n_used = 0;
+    out->n_sta = 0;
+    out->mw = 0.0;
+    out->m0 = 0.0;
+    out->strike1 = out->dip1 = out->rake1 = 0.0;
+    out->strike2 = out->dip2 = out->rake2 = 0.0;
+    out->eig[0] = out->eig[1] = out->eig[2] = 0.0;
+    out->global_rms = 0.0;
+    out->have_planes = 0;
+    out->log_file[0] = '\0';
+}
+
+/* Devuelve -1 si el archivo no existe, 0 si existe sin Wmag, 1 si convergió. */
 static int read_log(const char *path, CsnwphaseOut *out)
 {
     FILE *f = fopen(path, "r");
@@ -154,7 +219,9 @@ static int read_log(const char *path, CsnwphaseOut *out)
     int have_mw = 0;
 
     if (!f)
-        return 0;
+        return -1;
+
+    clear_log_fields(out);
 
     while (fgets(line, sizeof(line), f)) {
         if (grab_double(line, "Wmag", &out->mw))
@@ -178,17 +245,13 @@ static int read_log(const char *path, CsnwphaseOut *out)
 
     fclose(f);
     out->converged = have_mw;
-    return have_mw;
+    return have_mw ? 1 : 0;
 }
 
 int csnwphase_parse(const char *rundir, CsnwphaseOut *out)
 {
-    static const char *cmt_names[] = { "xy_WCMTSOLUTION", "WCMTSOLUTION" };
-    static const char *log_names[] = { "LOG/gs_o_wpinversion.log",
-                                       "LOG/wpinversion.noth.log",
-                                       "LOG/wpinversion.log" };
     char path[1024];
-    int i, have_log = 0;
+    int have_log = 0, lrc;
 
     if (!out)
         return -1;
@@ -199,20 +262,91 @@ int csnwphase_parse(const char *rundir, CsnwphaseOut *out)
         return -1;
     }
 
-    for (i = 0; i < (int)(sizeof(cmt_names) / sizeof(cmt_names[0])); i++) {
-        snprintf(path, sizeof(path), "%s/%s", rundir, cmt_names[i]);
+    /* Emparejamiento estricto CMT <-> LOG de la misma etapa:
+     *   1) xy_WCMTSOLUTION  -> LOG/gs_o_wpinversion.log (pasada xy fina)
+     *   2) xyz_WCMTSOLUTION -> LOG/gs_xyz_wpinversion.log (pasada 3D)
+     *   3) WCMTSOLUTION     -> LOG/wpinversion.log (paso 7, screening -th/-nr)
+     *                          y sólo si ese archivo no existe,
+     *                          LOG/wpinversion.noth.log (paso 6, -med) o
+     *                          LOG/gs_o_wpinversion.log (compatibilidad tests). */
+    snprintf(path, sizeof(path), "%s/xy_WCMTSOLUTION", rundir);
+    if (read_cmt(path, out)) {
+        snprintf(out->cmt_file, sizeof(out->cmt_file), "xy_WCMTSOLUTION");
+        snprintf(path, sizeof(path), "%s/LOG/gs_o_wpinversion.log", rundir);
+        lrc = read_log(path, out);
+        if (lrc >= 0) {
+            if (lrc > 0) {
+                snprintf(out->log_file, sizeof(out->log_file),
+                         "LOG/gs_o_wpinversion.log");
+                have_log = 1;
+            }
+        }
+    } else {
+        snprintf(path, sizeof(path), "%s/xyz_WCMTSOLUTION", rundir);
         if (read_cmt(path, out)) {
-            snprintf(out->cmt_file, sizeof(out->cmt_file), "%s", cmt_names[i]);
-            break;
+            snprintf(out->cmt_file, sizeof(out->cmt_file), "xyz_WCMTSOLUTION");
+            snprintf(path, sizeof(path), "%s/LOG/gs_xyz_wpinversion.log", rundir);
+            lrc = read_log(path, out);
+            if (lrc >= 0) {
+                if (lrc > 0) {
+                    snprintf(out->log_file, sizeof(out->log_file),
+                             "LOG/gs_xyz_wpinversion.log");
+                    have_log = 1;
+                }
+            } else {
+                snprintf(path, sizeof(path), "%s/LOG/gs_o_wpinversion.log", rundir);
+                lrc = read_log(path, out);
+                if (lrc > 0) {
+                    snprintf(out->log_file, sizeof(out->log_file),
+                             "LOG/gs_o_wpinversion.log");
+                    have_log = 1;
+                }
+            }
+        } else {
+            static const char *wcmt_logs[] = {
+                "LOG/wpinversion.log",
+                "LOG/wpinversion.noth.log",
+                "LOG/gs_o_wpinversion.log"
+            };
+            int i;
+
+            snprintf(path, sizeof(path), "%s/WCMTSOLUTION", rundir);
+            if (read_cmt(path, out)) {
+                snprintf(out->cmt_file, sizeof(out->cmt_file), "WCMTSOLUTION");
+                for (i = 0; i < (int)(sizeof(wcmt_logs) / sizeof(wcmt_logs[0])); i++) {
+                    snprintf(path, sizeof(path), "%s/%s", rundir, wcmt_logs[i]);
+                    lrc = read_log(path, out);
+                    if (lrc >= 0) {
+                        if (lrc > 0) {
+                            snprintf(out->log_file, sizeof(out->log_file), "%s",
+                                     wcmt_logs[i]);
+                            have_log = 1;
+                        }
+                        break;
+                    }
+                }
+            }
         }
     }
 
-    for (i = 0; i < (int)(sizeof(log_names) / sizeof(log_names[0])); i++) {
-        snprintf(path, sizeof(path), "%s/%s", rundir, log_names[i]);
-        if (read_log(path, out)) {
-            snprintf(out->log_file, sizeof(out->log_file), "%s", log_names[i]);
-            have_log = 1;
-            break;
+    /* Si no hubo ningún CMT pero sí algún log convergente en LOG/, lo exponemos. */
+    if (out->cmt_file[0] == '\0') {
+        static const char *all_logs[] = {
+            "LOG/gs_o_wpinversion.log",
+            "LOG/gs_xyz_wpinversion.log",
+            "LOG/wpinversion.log",
+            "LOG/wpinversion.noth.log"
+        };
+        int i;
+
+        for (i = 0; i < (int)(sizeof(all_logs) / sizeof(all_logs[0])); i++) {
+            snprintf(path, sizeof(path), "%s/%s", rundir, all_logs[i]);
+            lrc = read_log(path, out);
+            if (lrc > 0) {
+                snprintf(out->log_file, sizeof(out->log_file), "%s", all_logs[i]);
+                have_log = 1;
+                break;
+            }
         }
     }
 
@@ -224,6 +358,11 @@ int csnwphase_parse(const char *rundir, CsnwphaseOut *out)
                  "sin xy_WCMTSOLUTION/WCMTSOLUTION ni LOG/*.log en %s", rundir);
 
     return out->ok ? 0 : -1;
+}
+
+static double jnum(double v)
+{
+    return isfinite(v) ? v : 0.0;
 }
 
 int csnwphase_json_write(const char *path, const CsnwphaseOut *out)
@@ -244,25 +383,27 @@ int csnwphase_json_write(const char *path, const CsnwphaseOut *out)
     fprintf(f, "{\n");
     fprintf(f, "  \"ok\": %d,\n", out->ok);
     fprintf(f, "  \"converged\": %d,\n", out->converged);
-    fprintf(f, "  \"mw\": %.4f,\n", out->mw);
-    fprintf(f, "  \"m0_nm\": %.6e,\n", out->m0);
+    fprintf(f, "  \"mw\": %.4f,\n", jnum(out->mw));
+    fprintf(f, "  \"m0_nm\": %.6e,\n", jnum(out->m0));
     fprintf(f, "  \"n_used_rec\": %d,\n", out->n_used);
     fprintf(f, "  \"n_sta_log\": %d,\n", out->n_sta);
-    fprintf(f, "  \"global_rms\": %.6g,\n", out->global_rms);
+    fprintf(f, "  \"global_rms\": %.6g,\n", jnum(out->global_rms));
     fprintf(f, "  \"centroid\": { \"lat\": %.4f, \"lon\": %.4f, \"depth_km\": %.1f },\n",
-            out->lat, out->lon, out->depth_km);
+            jnum(out->lat), jnum(out->lon), jnum(out->depth_km));
     fprintf(f, "  \"origin_time\": \"%s\",\n", iso);
     fprintf(f, "  \"centroid_time\": \"%s\",\n", ciso);
-    fprintf(f, "  \"time_shift_s\": %.4f,\n", out->t_shift_s);
-    fprintf(f, "  \"half_duration_s\": %.4f,\n", out->half_dur_s);
+    fprintf(f, "  \"time_shift_s\": %.4f,\n", jnum(out->t_shift_s));
+    fprintf(f, "  \"half_duration_s\": %.4f,\n", jnum(out->half_dur_s));
     fprintf(f, "  \"moment_tensor\": { \"m_rr\": %.6e, \"m_tt\": %.6e, \"m_pp\": %.6e, "
                "\"m_rt\": %.6e, \"m_rp\": %.6e, \"m_tp\": %.6e },\n",
-            out->m_rr, out->m_tt, out->m_pp, out->m_rt, out->m_rp, out->m_tp);
-    fprintf(f, "  \"eigenvalues\": [%.6e, %.6e, %.6e],\n", out->eig[0],
-            out->eig[1], out->eig[2]);
+            jnum(out->m_rr), jnum(out->m_tt), jnum(out->m_pp),
+            jnum(out->m_rt), jnum(out->m_rp), jnum(out->m_tp));
+    fprintf(f, "  \"eigenvalues\": [%.6e, %.6e, %.6e],\n", jnum(out->eig[0]),
+            jnum(out->eig[1]), jnum(out->eig[2]));
     fprintf(f, "  \"nodal_planes\": [ { \"strike\": %.2f, \"dip\": %.2f, \"rake\": %.2f }, "
                "{ \"strike\": %.2f, \"dip\": %.2f, \"rake\": %.2f } ],\n",
-            out->strike1, out->dip1, out->rake1, out->strike2, out->dip2, out->rake2);
+            jnum(out->strike1), jnum(out->dip1), jnum(out->rake1),
+            jnum(out->strike2), jnum(out->dip2), jnum(out->rake2));
     fprintf(f, "  \"have_mt\": %d,\n", out->have_mt);
     fprintf(f, "  \"have_planes\": %d,\n", out->have_planes);
     fprintf(f, "  \"cmt_file\": \"%s\",\n", out->cmt_file);
