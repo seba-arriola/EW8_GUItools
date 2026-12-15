@@ -17,32 +17,48 @@ struct BpqMagPanel {
     CsnhypodbpMagCfg    cfg;         /* copia: no depende del BpqConfig vivo */
     CsnhypodbpMagMarks  marks;
     int                 kind;        /* magnitud activa */
-    CsnhypodbpMagGateOv gate;        /* override de la puerta */
+    CsnhypodbpMagGateOv gate[BPQ_MAG_KINDS];  /* override independiente por magnitud */
     int                 auto_on, manual_on, theo_on;
 };
 
-/* Config efectiva: la del .d con el override de la puerta si esta puesto. */
+static void gate_init_kind(const CsnhypodbpMagCfg *c, int kind,
+                           CsnhypodbpMagGateOv *g)
+{
+    double lo = 0.0, hi = 0.0, km = 0.0;
+
+    if (!g) return;
+    memset(g, 0, sizeof(*g));
+    csnhypodbp_magcfg_gate_limits(c, kind, &lo, &hi, &km);
+    g->on = 0;
+    g->min_delta = lo;
+    g->max_delta = hi;
+    g->min_depth = csnhypodbp_magcfg_min_depth(c, kind);
+    g->max_depth = csnhypodbp_magcfg_max_depth(c, kind);
+}
+
+/* Config efectiva: la del .d con el override de la puerta de `kind` si esta puesto. */
 static void eff_cfg(const BpqMagPanel *p, int kind, CsnhypodbpMagCfg *out)
 {
-    csnhypodbp_magcfg_apply_override(&p->cfg, kind,
-                                     p->gate.on ? &p->gate : NULL, out);
+    const CsnhypodbpMagGateOv *g =
+        (kind >= 0 && kind < BPQ_MAG_KINDS && p->gate[kind].on)
+            ? &p->gate[kind]
+            : NULL;
+    csnhypodbp_magcfg_apply_override(&p->cfg, kind, g, out);
 }
 
 BpqMagPanel *bpq_magpanel_new(const BpqConfig *cfg)
 {
     BpqMagPanel *p = (BpqMagPanel *)calloc(1, sizeof(*p));
+    int k;
 
     if (!p) return NULL;
     if (cfg) {
         p->cfg = cfg->magcfg;
-        /* Defaults del .d: el override solo cambia lo que el usuario teclee. */
-        p->gate.min_delta = cfg->magcfg.ml_min_delta;
-        p->gate.max_delta = cfg->magcfg.ml_max_delta;
-        p->gate.min_depth = cfg->magcfg.ml_min_depth;
-        p->gate.max_depth = cfg->magcfg.ml_max_depth;
     } else {
         csnhypodbp_magcfg_defaults(&p->cfg);
     }
+    for (k = 0; k < BPQ_MAG_KINDS; k++)
+        gate_init_kind(&p->cfg, k, &p->gate[k]);
     csnhypodbp_magmarks_init(&p->marks);
     p->kind = 0;
     p->auto_on = 1;
@@ -353,18 +369,22 @@ static double gate_hi(const CsnhypodbpMagGateOv *g, const CsnhypodbpMagCfg *c,
 void bpq_magpanel_gate_texts(const BpqMagPanel *p, int kind,
                              char *lo, size_t nlo, char *hi, size_t nhi)
 {
+    const CsnhypodbpMagGateOv *g;
+
     if (lo && nlo) lo[0] = '\0';
     if (hi && nhi) hi[0] = '\0';
-    if (!p) return;
-    if (lo && nlo) snprintf(lo, nlo, "%.1f", gate_lo(&p->gate, &p->cfg, kind));
-    if (hi && nhi) snprintf(hi, nhi, "%.1f", gate_hi(&p->gate, &p->cfg, kind));
+    if (!p || kind < 0 || kind >= BPQ_MAG_KINDS) return;
+    g = &p->gate[kind];
+    if (lo && nlo) snprintf(lo, nlo, "%.1f", gate_lo(g, &p->cfg, kind));
+    if (hi && nhi) snprintf(hi, nhi, "%.1f", gate_hi(g, &p->cfg, kind));
 }
 
 int bpq_magpanel_gate_set(BpqMagPanel *p, const char *lo_txt, const char *hi_txt)
 {
     double lo = 0.0, hi = 0.0;
+    CsnhypodbpMagGateOv *g;
 
-    if (!p) return 0;
+    if (!p || p->kind < 0 || p->kind >= BPQ_MAG_KINDS) return 0;
     /* Solo se aplica si las dos cajas valen (como la barra de la GTK).
      * OJO: el nucleo devuelve 0 en exito (no 1). */
     if (csnhypodbp_mag_ov_parse(lo_txt, CSNHYPODBP_MAG_OV_MIN_DELTA, &lo) != 0)
@@ -373,20 +393,33 @@ int bpq_magpanel_gate_set(BpqMagPanel *p, const char *lo_txt, const char *hi_txt
         return 0;
     if (hi > 0.0 && hi < lo) return 0;
 
-    p->gate.on = 1;
-    p->gate.min_delta = lo;
-    p->gate.max_delta = hi;
+    g = &p->gate[p->kind];
+    g->on = 1;
+    g->min_delta = lo;
+    g->max_delta = hi;
+    g->min_depth = csnhypodbp_magcfg_min_depth(&p->cfg, p->kind);
+    g->max_depth = csnhypodbp_magcfg_max_depth(&p->cfg, p->kind);
     return 1;
 }
 
 void bpq_magpanel_gate_reset(BpqMagPanel *p)
 {
+    if (!p || p->kind < 0 || p->kind >= BPQ_MAG_KINDS) return;
+    gate_init_kind(&p->cfg, p->kind, &p->gate[p->kind]);
+}
+
+void bpq_magpanel_gates(const BpqMagPanel *p, BpqMagGate out[BPQ_MAG_KINDS])
+{
+    int k;
+
+    if (!out) return;
+    memset(out, 0, BPQ_MAG_KINDS * sizeof(*out));
     if (!p) return;
-    p->gate.on = 0;
-    p->gate.min_delta = p->cfg.ml_min_delta;
-    p->gate.max_delta = p->cfg.ml_max_delta;
-    p->gate.min_depth = p->cfg.ml_min_depth;
-    p->gate.max_depth = p->cfg.ml_max_depth;
+    for (k = 0; k < BPQ_MAG_KINDS; k++) {
+        out[k].on      = p->gate[k].on ? 1 : 0;
+        out[k].min_deg = p->gate[k].min_delta;
+        out[k].max_deg = p->gate[k].max_delta;
+    }
 }
 
 void bpq_magpanel_status(const CsnhypodbpMagRow *rows, int n, char *out,

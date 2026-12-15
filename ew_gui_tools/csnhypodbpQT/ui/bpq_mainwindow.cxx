@@ -10,6 +10,7 @@
 #include "bpq_mainwindow.h"
 
 #include "bpq_canvas_widget.h"
+#include "bpq_db_worker.h"
 #include "bpq_events_model.h"
 #include "bpq_filters_dialog.h"
 #include "bpq_locate_worker.h"
@@ -90,7 +91,8 @@ static QString solKey(const CsnhypodbpSolution *s)
 {
     char buf[BPQ_PIN_KEY_MAX];
 
-    if (!s || bpq_origin_key(s->qid, s->mod, s->version, buf, sizeof(buf)) != 0)
+    if (!s || bpq_origin_key_ex(s->qid, s->mod, s->version, s->confirmed,
+                                buf, sizeof(buf)) != 0)
         return QString();
     return QString::fromLatin1(buf);
 }
@@ -231,7 +233,7 @@ BpqMainWindow::BpqMainWindow(const BpqConfig *cfg, QWidget *parent)
 {
     setWindowTitle(QStringLiteral("CSNhypodbpQT - Hypocenter database picker (EW8/Qt)"));
     resize(1100, 750);
-    csnhypodbp_magsta_init(&m_magSta);
+    bpq_magsta_init(&m_magSta);
     /* FilterPhase del .d: el dialogo Filters… lo puede cambiar en memoria. */
     m_phaseZero = cfg && cfg->filtercfg.phase_zero != 0;
     buildUi();
@@ -260,6 +262,14 @@ BpqMainWindow::~BpqMainWindow()
         app->removeEventFilter(this);
     if (m_worker) { m_worker->stop(); delete m_worker; m_worker = nullptr; }
     if (m_rings)  { bpq_rings_close(m_rings); m_rings = nullptr; }
+    if (m_dbThread) {
+        m_dbThread->quit();
+        m_dbThread->wait();
+        m_dbWorker = nullptr;
+        delete m_dbThread;
+        m_dbThread = nullptr;
+    }
+    if (m_originsModel) m_originsModel->setEvent(nullptr);
     if (m_events) { bpq_events_free(m_events); m_events = nullptr; }
     /* Los hilos de ondas y locate tienen que parar ANTES de liberar la cache y
      * cerrar el store. */
@@ -480,6 +490,14 @@ void BpqMainWindow::openData()
         if (job != m_waveJob) return;
         m_waveDone = job;
         rebuildStalta();          /* ya estan todas las trazas del pedido */
+        if (requested > 0 && withData == 0 && !m_selSta.isEmpty() &&
+            qgetenv("BPQ_TEST_FIXTURE").isEmpty()) {
+            m_noDataStas.insert(m_selSta);
+            if (m_cfg && m_cfg->hide_sta_without_data) {
+                if (const CsnhypodbpSolution *sol = currentSolution())
+                    rebuildStaTable(sol);
+            }
+        }
         statusBar()->showMessage(QStringLiteral("ondas: %1/%2 estaciones")
                                      .arg(withData).arg(requested), 5000);
         /* Hook de test: repetir el MISMO pedido demuestra que la cache evita
@@ -631,23 +649,32 @@ void BpqMainWindow::openData()
         const int srcRow = src.row();
         const BpqEvent *ev = m_eventsModel->eventAt(srcRow);
         if (!ev) return;
+        const QString newEventKey = m_eventsModel->eventKeyAt(srcRow);
+        const bool sameEvent = (ev == m_curEv) ||
+                               (!m_selEventKey.isEmpty() && m_selEventKey == newEventKey);
         m_selKey = m_eventsModel->keyAt(srcRow);
-        m_selEventKey = m_eventsModel->eventKeyAt(srcRow);
+        m_selEventKey = newEventKey;
 
         /* El pin no cruza de evento: si cambia el evento mostrado se suelta. */
         if (ev != m_pinEvent) {
             bpq_pin_clear(&m_pin);
             m_pinEvent = nullptr;
         }
+        if (!sameEvent) {
+            m_candMww.clear();
+            m_noDataStas.clear();
+        }
 
         m_syncOrigins = true;
         m_originsModel->setEvent(ev);
         reapplySort(m_originsProxy);
         fitEventTables();
-        const QString keep = bpq_pin_active(&m_pin)
-                                 ? QString::fromLatin1(bpq_pin_key(&m_pin))
-                                 : QString();
-        buildPoints(ev, keep);
+        QString keep;
+        if (bpq_pin_active(&m_pin))
+            keep = QString::fromLatin1(bpq_pin_key(&m_pin));
+        else if (sameEvent && m_refreshKeepOrig && !m_refreshOrigKey.isEmpty())
+            keep = m_refreshOrigKey;
+        buildPoints(ev, keep, /*resetView=*/!sameEvent);
         int row = -1;
         if (bpq_pin_active(&m_pin)) {
             row = m_originsModel->rowForKey(keep);
@@ -655,6 +682,8 @@ void BpqMainWindow::openData()
                 bpq_pin_clear(&m_pin);
                 m_pinEvent = nullptr;
             }
+        } else if (!keep.isEmpty()) {
+            row = m_originsModel->rowForKey(keep);
         }
         if (row < 0) row = m_originsModel->rowForPreferred();
         if (row >= 0) {
@@ -724,7 +753,7 @@ void BpqMainWindow::openData()
         m_mapPlan->requestRepaint();
     });
     auto selectOriginByPt = [this](int idx) {
-        if (idx < 0 || idx >= m_npts) return;
+        if (idx < 0 || idx >= m_npts || m_ptSol[idx] < 0) return;
         const int row = m_originsModel->rowForSolution(m_ptSol[idx]);
         if (row < 0) return;
         /* Sin pin, un clic elige (como siempre). Con pin, el marcador es una
@@ -816,8 +845,7 @@ void BpqMainWindow::openData()
         connect(m_worker, &BpqRingWorker::eventsChanged,
                 this, [this]() { refreshFromStore(); });
         connect(m_worker, &BpqRingWorker::magReceived, this,
-                [this](const BpqMagMsg &m) { onMagReceived(m); },
-                Qt::DirectConnection);
+                [this](const BpqMagMsg &m) { onMagReceived(m); });
         connect(m_worker, &BpqRingWorker::quitRequested,
                 this, []() { QCoreApplication::quit(); });
         connect(m_worker, &BpqRingWorker::errorOccurred, this,
@@ -841,6 +869,15 @@ void BpqMainWindow::openData()
         if (m_db && bpq_db_available(m_db)) {
             const int n = bpq_db_load_recent(m_db, m_cfg, m_events, hist, derr,
                                              sizeof(derr));
+            m_dbThread = new QThread(this);
+            m_dbWorker = new BpqDbWorker(m_cfg);
+            m_dbWorker->moveToThread(m_dbThread);
+            connect(m_dbThread, &QThread::finished, m_dbWorker, &QObject::deleteLater);
+            connect(m_dbWorker, &BpqDbWorker::searchFinished, this,
+                    &BpqMainWindow::onDbSearchFinished);
+            connect(m_dbWorker, &BpqDbWorker::recentFinished, this,
+                    &BpqMainWindow::onDbRecentFinished);
+            m_dbThread->start();
             refreshFromStore();
             m_status->setText(m_status->text()
                               + QStringLiteral("  |  historial %1 eventos/%2h")
@@ -865,34 +902,43 @@ void BpqMainWindow::openData()
     }
 }
 
-/* Soluciones del evento -> puntos del mapa (kind 0 = resto, 1 = preferida).
- * La candidata del locate sera kind 2 en la fase 5. */
-void BpqMainWindow::buildPoints(const BpqEvent *ev, const QString &keepKey)
+/* Soluciones del evento -> puntos del mapa (kind 0 = resto, 1 = preferida,
+ * 2 = candidata del locate en naranja). `resetView=false` conserva el zoom y
+ * paneo del analista cuando se actualiza el mismo evento. */
+void BpqMainWindow::buildPoints(const BpqEvent *ev, const QString &keepKey,
+                                bool resetView)
 {
+    m_pts.clear();
+    m_ptSol.clear();
     m_npts = 0;
     m_pref = -1;
-    /* Evento nuevo: se vuelve al auto-encuadre y al perfil sin zoom. */
-    m_mapUserView = false;
-    m_profUserView = false;
+    if (resetView) {
+        m_mapUserView = false;
+        m_profUserView = false;
+    }
     if (!ev) {
         m_mapCtx.selected = -1;
         return;
     }
     m_pref = bpq_event_preferred(ev);
-    for (int j = 0; j < bpq_event_nsols(ev) && m_npts < 64; j++) {
+    const int nsol = bpq_event_nsols(ev);
+    m_pts.reserve(nsol + 1);
+    m_ptSol.reserve(nsol + 1);
+    for (int j = 0; j < nsol; j++) {
         const CsnhypodbpSolution *s = bpq_event_sol(ev, j);
         if (!s) continue;
-        m_pts[m_npts].lat   = s->lat;
-        m_pts[m_npts].lon   = s->lon;
-        m_pts[m_npts].depth = s->depth;
-        m_pts[m_npts].mag   = 0.0;
-        m_pts[m_npts].kind  = (j == m_pref) ? 1 : 0;
-        m_ptSol[m_npts]     = j;
-        m_npts++;
+        CsnhypodbpMapPt pt;
+        pt.lat   = s->lat;
+        pt.lon   = s->lon;
+        pt.depth = s->depth;
+        pt.mag   = 0.0;
+        pt.kind  = (j == m_pref) ? 1 : 0;
+        m_pts.append(pt);
+        m_ptSol.append(j);
     }
-    /* Sin pin, arranca marcando la preferida; con pin, la solucion fijada
-     * (que puede no ser la preferida). El clic simple no mueve el verde si
-     * hay pin; el doble clic re-fija. */
+    m_npts = m_pts.size();
+    /* Sin pin, arranca marcando la preferida; con pin (o keepKey en el mismo
+     * evento), la solucion conservada. */
     {
         const int keep = keepKey.isEmpty() ? -1 : solutionIndexForKey(ev, keepKey);
 
@@ -900,7 +946,21 @@ void BpqMainWindow::buildPoints(const BpqEvent *ev, const QString &keepKey)
                             : ((m_pref >= 0 && m_pref < m_npts) ? m_pref : -1);
     }
 
-    if (m_pref >= 0 && m_pref < m_npts)
+    /* Candidata del `locate` (kind 2 = naranja) sobre el evento activo. */
+    if (m_candValid && !m_candKey.isEmpty() &&
+        solutionIndexForKey(ev, m_candKey) >= 0) {
+        CsnhypodbpMapPt cp;
+        cp.lat   = m_cand.lat;
+        cp.lon   = m_cand.lon;
+        cp.depth = m_cand.depth;
+        cp.mag   = 0.0;
+        cp.kind  = 2;
+        m_pts.append(cp);
+        m_ptSol.append(-1);
+        m_npts = m_pts.size();
+    }
+
+    if (resetView && m_pref >= 0 && m_pref < m_npts)
         selectProfileFor(m_pts[m_pref].lat, m_pts[m_pref].lon);
 }
 
@@ -942,7 +1002,7 @@ void BpqMainWindow::refreshPanels()
     if (!m_cfg) return;
 
     /* --- planta --- */
-    m_mapCtx.pts = m_pts;
+    m_mapCtx.pts = m_pts.isEmpty() ? nullptr : m_pts.constData();
     m_mapCtx.npts = m_npts;
     m_mapCtx.map = m_map;
     m_mapCtx.show_grid = 1;
@@ -981,7 +1041,7 @@ void BpqMainWindow::refreshPanels()
     m_mapPlan->setContext(&m_mapCtx);
 
     /* --- perfil --- */
-    m_profCtx.pts = m_pts;
+    m_profCtx.pts = m_pts.isEmpty() ? nullptr : m_pts.constData();
     m_profCtx.npts = m_npts;
     m_profCtx.preferred = m_pref;
     m_profCtx.selected = m_mapCtx.selected;
@@ -1029,10 +1089,10 @@ void BpqMainWindow::refreshStations(const BpqEvent *ev, bool forceFetch)
                                       sizeof(pbuf)) == 0) {
             m_manualPath = QString::fromUtf8(pbuf);
             /* Primero el archivo del evento; si no existe, el legado unico
-             * (solo si su clave es de este evento; el load lo comprueba). */
+             * exigiendo cabecera v2 coincidente para no contaminar otros eventos. */
             if (bpq_manual_load(pbuf, evkey.constData()) <= 0)
-                (void)bpq_manual_load(m_manualBase.toUtf8().constData(),
-                                      evkey.constData());
+                (void)bpq_manual_load_legacy(m_manualBase.toUtf8().constData(),
+                                             evkey.constData());
             m_manKey = m_selEventKey;
         }
     }
@@ -1054,6 +1114,11 @@ void BpqMainWindow::refreshStations(const BpqEvent *ev, bool forceFetch)
 
     const int solIdx = m_ptSol[pi];
     const CsnhypodbpSolution *sol = bpq_event_sol(ev, solIdx);
+    if (m_db && sol && sol->npicks == 0 && sol->origin_id[0]) {
+        /* Carga diferida de picadas para origenes secundarios de PostgreSQL. */
+        (void)bpq_db_ensure_origin_picks(m_db, m_events, ev, solIdx);
+        sol = bpq_event_sol(ev, solIdx);
+    }
     if (!sol) {
         m_candValid = false;
         m_candKey.clear();
@@ -1095,10 +1160,31 @@ void BpqMainWindow::rebuildStaTable(const CsnhypodbpSolution *sol)
     nman = bpq_manual_list(man, CSNHYPODBP_MANUAL_MAX);
     m_staRows.resize(BPQ_MAX_STA_ROWS);
     {
-        const int n = bpq_stations_build_resid(m_staCat, sol, resid, man, nman,
-                                               m_staRows.data(), m_staRows.size());
+        QVector<CsnhypodbpTracePick> caps;
+        if (m_worker && m_cfg && m_cfg->pick_capture_window_s > 0.0 && sol->otime > 0.0) {
+            m_worker->capturedPicks(sol->otime - 5.0,
+                                    sol->otime + m_cfg->pick_capture_window_s,
+                                    &caps);
+        }
+        const int n = bpq_stations_build_resid_caps(
+            m_staCat, sol, resid, man, nman,
+            caps.isEmpty() ? nullptr : caps.constData(), caps.size(),
+            m_staRows.data(), m_staRows.size());
         m_staRows.resize(n);
-        m_staModel->setRows(m_staRows.constData(), n);
+        if (m_cfg && m_cfg->hide_sta_without_data && !m_noDataStas.isEmpty()) {
+            QVector<CsnhypodbpStaRow> kept;
+            kept.reserve(m_staRows.size());
+            for (const CsnhypodbpStaRow &r : m_staRows) {
+                const QString sn = QString::fromUtf8(r.sta);
+                const bool obs = (r.p.present && r.p.origin != 'T' && r.p.origin != 't') ||
+                                 (r.s.present && r.s.origin != 'T' && r.s.origin != 't');
+                if (!obs && sn != m_selSta && m_noDataStas.contains(sn))
+                    continue;
+                kept.append(r);
+            }
+            m_staRows.swap(kept);
+        }
+        m_staModel->setRows(m_staRows.constData(), m_staRows.size());
         reapplySort(m_staProxy);
         fitProcesarTable(m_staView, m_splitPicking);
         syncStationViews();
@@ -1892,19 +1978,28 @@ bool BpqMainWindow::handlePickingKey(QKeyEvent *ke)
  * asi el operador mueve el pick sin que csnloc asocie nada a medio hacer. */
 void BpqMainWindow::emitManualPick(int row, double t)
 {
-    const char *sta = nullptr, *net = nullptr, *chan = nullptr, *loc = nullptr;
+    const char *sta = nullptr, *net = nullptr, *catChan = nullptr, *loc = nullptr;
+    const char *useChan = nullptr;
+    QByteArray clickedChan;
 
     if (!m_staCat || row < 0 || row >= m_traceRows.size()) return;
     {
         const CsnhypodbpStaRow &r = m_traceRows.at(row);
 
-        if (!bpq_stations_scnl(m_staCat, r.idx, &sta, &net, &chan, &loc)) return;
+        if (row < m_chanLabels.size() && !m_chanLabels.at(row).isEmpty())
+            clickedChan = m_chanLabels.at(row);
+        if (bpq_stations_scnl(m_staCat, r.idx, &sta, &net, &catChan, &loc)) {
+            useChan = !clickedChan.isEmpty() ? clickedChan.constData() : catChan;
+        } else if (r.sta[0]) {
+            sta = r.sta;
+            useChan = !clickedChan.isEmpty() ? clickedChan.constData() : "";
+        } else {
+            return;
+        }
     }
-    if (bpq_manual_set(sta, chan, m_pickPhase, t) != 0) return;
+    if (bpq_manual_set(sta, useChan ? useChan : "", m_pickPhase, t) != 0) return;
 
-    /* Marcada: el modo se apaga de inmediato y el puntero vuelve al default.
-     * El siguiente clic es el zoom de siempre, no otra picada. Si el clic no
-     * acerto una traza (o el overlay fallo), se sigue armado para reintentar. */
+    /* Marcada: el modo se apaga de inmediato y el puntero vuelve al default. */
     m_pickArmed = false;
     m_zoomAnchorX = -1.0;
     m_zoomAnchorT = 0.0;
@@ -1916,8 +2011,9 @@ void BpqMainWindow::emitManualPick(int row, double t)
     refreshAfterManual();
 
     statusBar()->showMessage(
-        QStringLiteral("pick %1 %2  t=%3  (local; se publica al Confirmar)")
+        QStringLiteral("pick %1.%2 %3  t=%4  (local; se publica al Confirmar)")
             .arg(QString::fromUtf8(sta))
+            .arg(QString::fromUtf8(useChan ? useChan : ""))
             .arg(QLatin1Char(m_pickPhase))
             .arg(t, 0, 'f', 3),
         4000);
@@ -2430,7 +2526,7 @@ void BpqMainWindow::locateNow()
     if (pi < 0) pi = (m_mapCtx.selected >= 0) ? m_mapCtx.selected : m_pref;
     const CsnhypodbpSolution *sol = nullptr;
 
-    if (m_locBusy) return;
+    if (m_locBusy || m_magBusy) return;
     m_candErr.clear();
 
     if (!m_cfg || !m_staCat || m_staRows.isEmpty() || !m_curEv) {
@@ -2542,21 +2638,26 @@ void BpqMainWindow::locateNow()
         m_locTimer.start();
         if (m_locTick) m_locTick->start();
         if (m_locBtn) m_locBtn->setEnabled(false);
+        if (m_magCalc) m_magCalc->setEnabled(false);
+        if (m_magCalcAll) m_magCalcAll->setEnabled(false);
         if (m_locCancel) m_locCancel->setEnabled(true);
         renderPreview();          /* RUNNING: guiones + "calculando ..." */
         tickLocate();
 
+        std::array<BpqMagGate, BPQ_MAG_KINDS> gates{};
+        if (m_magPanel) bpq_magpanel_gates(m_magPanel, gates.data());
+        w->resetCancel();
         QMetaObject::invokeMethod(w, [w, id, base, rows, on, am, mm, tm, fix, loc,
-                                      magReq, magOvr]() {
+                                      magReq, magOvr, gates]() {
             w->runJob(id, base, rows, on, am, mm, tm, fix, loc, magReq, magOvr,
-                      0u);
+                      0u, gates);
         }, Qt::QueuedConnection);
     }
 }
 
 void BpqMainWindow::cancelLocate()
 {
-    if (!m_locBusy || !m_locWorker) return;
+    if ((!m_locBusy && !m_magBusy) || !m_locWorker) return;
     /* Directo, no por cola: el worker esta bloqueado dentro de la cadena. */
     m_locWorker->requestCancel();
     statusBar()->showMessage(QStringLiteral("locate: cancelando..."), 0);
@@ -2590,6 +2691,8 @@ void BpqMainWindow::locateFinished(quint64 job, bool ok, BpqLocateOut *out,
     m_candSecs = secs;
     if (m_locTick) m_locTick->stop();
     if (m_locBtn) m_locBtn->setEnabled(true);
+    if (m_magCalc) m_magCalc->setEnabled(true);
+    if (m_magCalcAll) m_magCalcAll->setEnabled(true);
     if (m_locCancel) m_locCancel->setEnabled(false);
 
     if (ok && out) {
@@ -2640,6 +2743,12 @@ void BpqMainWindow::locateFinished(quint64 job, bool ok, BpqLocateOut *out,
                 updateTracesContext();
                 if (m_waves) m_waves->requestRepaint();
             }
+            /* Dibujar la candidata (naranja, kind 2) en planta y perfil sin mover zoom. */
+            const QString keep = (pi >= 0 && pi < m_npts && m_ptSol[pi] >= 0)
+                                     ? solKey(bpq_event_sol(m_curEv, m_ptSol[pi]))
+                                     : QString();
+            buildPoints(m_curEv, keep, /*resetView=*/false);
+            refreshPanels();
         }
     } else {
         m_candValid = false;
@@ -2647,6 +2756,15 @@ void BpqMainWindow::locateFinished(quint64 job, bool ok, BpqLocateOut *out,
         m_candErr = err.isEmpty()
                         ? QStringLiteral("sin solucion nueva") : err;
         statusBar()->showMessage(QStringLiteral("locate: %1").arg(m_candErr), 0);
+        if (m_curEv) {
+            int pi = pinnedSolutionIndex();
+            if (pi < 0) pi = (m_mapCtx.selected >= 0) ? m_mapCtx.selected : m_pref;
+            const QString keep = (pi >= 0 && pi < m_npts && m_ptSol[pi] >= 0)
+                                     ? solKey(bpq_event_sol(m_curEv, m_ptSol[pi]))
+                                     : QString();
+            buildPoints(m_curEv, keep, /*resetView=*/false);
+            refreshPanels();
+        }
     }
     renderPreview();
     delete out;
@@ -2692,16 +2810,21 @@ void BpqMainWindow::renderPreview()
         csnhypodbp_preview_set_error(&v, loc.constData(),
                                      m_candErr.toUtf8().constData());
     } else if (cand) {
+        char mww[32] = "";
+        if (!m_candMww.isEmpty())
+            std::snprintf(mww, sizeof(mww), "%s", m_candMww.toUtf8().constData());
+        else if (m_curEv && pi >= 0 && pi < m_npts && m_ptSol[pi] >= 0)
+            bpq_event_mww(m_curEv, m_ptSol[pi], mww, sizeof(mww));
         csnhypodbp_preview_from_candidate(&v, m_cand.otime, loc.constData(),
                                           m_cand.lat, m_cand.lon, m_cand.depth,
                                           m_cand.nph, m_cand.rms,
                                           m_candMag.ml, m_candMag.mwp,
-                                          m_candMag.mb, m_candMag.ms, "");
-    } else if (m_curEv && pi >= 0 && pi < m_npts) {
+                                          m_candMag.mb, m_candMag.ms, mww);
+    } else if (m_curEv && pi >= 0 && pi < m_npts && m_ptSol[pi] >= 0) {
         const int j = m_ptSol[pi];
         const CsnhypodbpSolution *sol = bpq_event_sol(m_curEv, j);
         char res[32] = "", nph[32] = "", ml[32] = "", mwp[32] = "", mb[32] = "",
-             ms[32] = "";
+             ms[32] = "", mww[32] = "";
 
         if (sol) {
             bpq_origin_cell(m_curEv, j, 8, res, sizeof(res));
@@ -2710,9 +2833,12 @@ void BpqMainWindow::renderPreview()
             bpq_origin_cell(m_curEv, j, 12, mwp, sizeof(mwp));
             bpq_origin_cell(m_curEv, j, 13, mb, sizeof(mb));
             bpq_origin_cell(m_curEv, j, 14, ms, sizeof(ms));
+            bpq_event_mww(m_curEv, j, mww, sizeof(mww));
+            if (!mww[0] && !m_candMww.isEmpty())
+                std::snprintf(mww, sizeof(mww), "%s", m_candMww.toUtf8().constData());
             csnhypodbp_preview_from_selected(&v, sol->otime, sol->lat, sol->lon,
                                              sol->depth, res, nph,
-                                             ml, mwp, mb, ms, "");
+                                             ml, mwp, mb, ms, mww);
         }
     }
 
@@ -2747,7 +2873,7 @@ void BpqMainWindow::confirmCandidate()
     int fed = 0;
     int magn = 0;
 
-    if (!m_candValid || m_locBusy) return;
+    if (!m_candValid || m_locBusy || m_magBusy) return;
     if (m_cand.mod <= 0) {
         statusBar()->showMessage(
             QStringLiteral("confirm: la solucion no tiene modulo de localizador "
@@ -2755,7 +2881,10 @@ void BpqMainWindow::confirmCandidate()
             0);
         return;
     }
+    const unsigned origVer = m_cand.version;
+    m_cand.version = bpq_events_next_version(m_curEv, m_cand.mod, m_cand.version);
     if (csnhypodbp_confirmation_arc(&m_cand, arc, sizeof(arc)) != 0) {
+        m_cand.version = origVer;
         statusBar()->showMessage(
             QStringLiteral("confirm: el ARC de confirmacion no se pudo construir"),
             0);
@@ -2763,6 +2892,7 @@ void BpqMainWindow::confirmCandidate()
     }
     if (m_rings) rc = bpq_emit_confirm(m_rings, &m_cand, arc, sizeof(arc));
     if (rc == -4) {
+        m_cand.version = origVer;
         statusBar()->showMessage(
             QStringLiteral("confirm: la solucion no tiene modulo de localizador "
                            "(origin_id invalido)"),
@@ -2779,17 +2909,15 @@ void BpqMainWindow::confirmCandidate()
 
         m_lastPubPicks = 0;
         for (int i = 0; i < nmp; i++) {
-            const char *sta = nullptr, *net = nullptr, *chan = nullptr, *loc = nullptr;
-            int idx = -1;
+            const char *net = nullptr, *catChan = nullptr, *loc = nullptr;
 
-            for (int j = 0; j < m_staRows.size(); j++)
-                if (std::strcmp(m_staRows.at(j).sta, mp[i].sta) == 0) {
-                    idx = m_staRows.at(j).idx;
-                    break;
-                }
-            if (idx >= 0 && m_staCat)
-                (void)bpq_stations_scnl(m_staCat, idx, &sta, &net, &chan, &loc);
-            if (!chan || !chan[0]) chan = mp[i].chan;
+            if (m_staCat)
+                (void)bpq_stations_scnl_for_chan(m_staCat, mp[i].sta,
+                                                 mp[i].chan, &net, &catChan,
+                                                 &loc);
+            /* El canal picado en la traza (HHE/HHN/HNZ) manda sobre el default. */
+            const char *chan = mp[i].chan[0] ? mp[i].chan
+                                             : (catChan ? catChan : "");
             if (m_rings && bpq_emit_pick(m_rings, mp[i].sta, chan,
                                          net ? net : "", loc ? loc : "",
                                          mp[i].phase, mp[i].t, 'M') == 0)
@@ -2803,50 +2931,68 @@ void BpqMainWindow::confirmCandidate()
         std::memset(&conf, 0, sizeof(conf));
         /* En modo busqueda la tabla muestra solo el resultado: la confirmacion
          * se publica en ConfRing/BD pero no entra al store de la vista. */
-        if (csnhypodbp_parse_solution(arc, std::strlen(arc), 0, &conf) == 0 &&
+        if (csnhypodbp_parse_solution(arc, std::strlen(arc), m_cand.mod, &conf) == 0 &&
             m_events && !m_searchMode) {
             conf.confirmed = 1;      /* snapshot confirmado a mano */
+            conf.manual = 1;
             fed = (bpq_events_feed_arc(m_events, &conf) == 0) ? 1 : 0;
         }
     }
 
-    /* Magnitud de red elegida (radio ML/Mwp/Mb/Ms): entra al origin del store con
-     * el algorithm de csnmags ('CSNNet'), que es lo que muestra la maestra. */
+    /* Las cuatro magnitudes validas de la candidata (m_prefMag al final): se
+     * incorporan al origin confirmado del store y se emiten como TYPE_MAGNITUDE
+     * (CSNMan) a InRing para hypodb_ingest y csnrvQT. */
     {
         const char *cells[4] = { m_candMag.ml, m_candMag.mwp, m_candMag.mb,
                                  m_candMag.ms };
         const char *names[4] = { "ML", "Mwp", "Mb", "Ms" };
-        double val = 0.0;
-        int nst = 0;
+        int order[4] = { 0, 1, 2, 3 };
 
-        if (m_prefMag >= 0 && m_prefMag < 4 && m_events && !m_searchMode &&
-            csnhypodbp_mag_split(cells[m_prefMag], &val, &nst) == 1) {
+        if (m_prefMag >= 0 && m_prefMag < 4) {
+            int idx = 0;
+            for (int k = 0; k < 4; ++k)
+                if (k != m_prefMag) order[idx++] = k;
+            order[3] = m_prefMag;
+        }
+        for (int oi = 0; oi < 4; ++oi) {
+            const int k = order[oi];
+            double val = 0.0;
+            int nst = 0;
+            if (!cells[k] || !cells[k][0]) continue;
+            if (csnhypodbp_mag_split(cells[k], &val, &nst) != 1) continue;
+
             BpqMagMsg mm;
-
             std::memset(&mm, 0, sizeof(mm));
             mm.qid = m_cand.qid;
             mm.mod = m_cand.mod;
             mm.version = m_cand.version;
+            mm.has_version = 1;
             mm.value = val;
             mm.nsta = nst;
-            std::snprintf(mm.type, sizeof(mm.type), "%s", names[m_prefMag]);
-            std::snprintf(mm.algorithm, sizeof(mm.algorithm), "%s", "CSNNet");
-            (void)bpq_events_feed_mag(m_events, &mm);
-            magn = 1;
+            std::snprintf(mm.type, sizeof(mm.type), "%s", names[k]);
+            std::snprintf(mm.algorithm, sizeof(mm.algorithm), "%s", "CSNMan");
+            if (m_events && !m_searchMode)
+                (void)bpq_events_feed_mag(m_events, &mm);
+            if (m_rings)
+                (void)bpq_emit_mag(m_rings, &mm, cells[k]);
+            magn++;
         }
     }
 
-    /* 6.4: el Mww y el mecanismo focal de la fase W, si son de ESTA solucion.
-     * El `origin` puede existir ya (lo crea hypodb con el pipeline); si no,
-     * `bpq_mww_save` lo crea, igual que la GTK al guardar el Mww. */
+    /* 6.4: el Mww y el mecanismo focal de la fase W, si son de ESTA solucion. */
     {
         char msg[512] = "";
-        const QString key = QStringLiteral("%1/%2/%3/%4").arg(m_cand.qid)
-                                .arg(m_cand.mod)
-                                .arg(m_cand.version)
-                                .arg(m_cand.otime, 0, 'f', 3);
+        const QString keyOrig = QStringLiteral("%1/%2/%3/%4").arg(m_cand.qid)
+                                    .arg(m_cand.mod)
+                                    .arg(origVer)
+                                    .arg(m_cand.otime, 0, 'f', 3);
+        const QString keyNew  = QStringLiteral("%1/%2/%3/%4").arg(m_cand.qid)
+                                    .arg(m_cand.mod)
+                                    .arg(m_cand.version)
+                                    .arg(m_cand.otime, 0, 'f', 3);
 
-        if (m_mww && !m_mwwBusy && bpq_mww_tensor_ready(m_mww) && m_mwwFor == key) {
+        if (m_mww && !m_mwwBusy && bpq_mww_tensor_ready(m_mww) &&
+            (m_mwwFor == keyOrig || m_mwwFor == keyNew)) {
             const int mod = m_cand.mod;
             char algbuf[64];
             const char *alg = bpq_mod_label(mod, algbuf, sizeof(algbuf));
@@ -2890,33 +3036,42 @@ void BpqMainWindow::discardCandidate()
     if (!m_candValid) return;
     m_candValid = false;
     m_candKey.clear();
-    renderPreview();
     if (m_curEv) {
         int pi = pinnedSolutionIndex();
         if (pi < 0) pi = (m_mapCtx.selected >= 0) ? m_mapCtx.selected : m_pref;
+        const QString keep = (pi >= 0 && pi < m_npts && m_ptSol[pi] >= 0)
+                                 ? solKey(bpq_event_sol(m_curEv, m_ptSol[pi]))
+                                 : QString();
+        buildPoints(m_curEv, keep, /*resetView=*/false);
+        refreshPanels();
         const CsnhypodbpSolution *sol =
-            (pi >= 0 && pi < m_npts) ? bpq_event_sol(m_curEv, m_ptSol[pi]) : nullptr;
+            (pi >= 0 && pi < m_npts && m_ptSol[pi] >= 0)
+                ? bpq_event_sol(m_curEv, m_ptSol[pi]) : nullptr;
 
         if (sol) rebuildStaTable(sol);
     }
+    renderPreview();
     statusBar()->showMessage(
         QStringLiteral("discard: se vuelve a la solucion elegida"), 4000);
 }
 
 /* --- magnitudes (fase 6.1) ------------------------------------------------ */
 
-/* TYPE_MAGNITUDE con la tabla por estacion: se cachea por (qid, mod, slot).
- * El slot es la magnitud de red; `renderMagnitudes` toma la activa. */
+/* TYPE_MAGNITUDE en vivo: cachea valores por estacion (si trae) y refresca
+ * tablas Eventos/Origins, preview y panel de magnitudes sin resetear modelos. */
 void BpqMainWindow::onMagReceived(const BpqMagMsg &m)
 {
     int slot = -1;
 
-    if (!std::strcmp(m.type, "ML") || !std::strcmp(m.type, "Ml"))   slot = 0;
-    else if (!std::strcmp(m.type, "Mwp") || !std::strcmp(m.type, "MWP")) slot = 1;
-    else if (!std::strcmp(m.type, "Mb") || !std::strcmp(m.type, "MB"))   slot = 2;
-    else if (!std::strcmp(m.type, "Ms") || !std::strcmp(m.type, "MS"))   slot = 3;
-    if (slot < 0 || m.nvals <= 0) return;
-    csnhypodbp_magsta_put(&m_magSta, m.qid, m.mod, slot, m.vals, m.nvals);
+    if (!std::strcmp(m.type, "ML") || !std::strcmp(m.type, "Ml"))         slot = 0;
+    else if (!std::strcmp(m.type, "Mwp") || !std::strcmp(m.type, "MWP"))  slot = 1;
+    else if (!std::strcmp(m.type, "Mb") || !std::strcmp(m.type, "MB"))    slot = 2;
+    else if (!std::strcmp(m.type, "Ms") || !std::strcmp(m.type, "MS"))    slot = 3;
+    if (slot >= 0 && m.nvals > 0)
+        bpq_magsta_store(&m_magSta, m.qid, m.mod, slot, m.vals, m.nvals);
+    if (m_eventsModel)  m_eventsModel->notifyMagnitudesChanged();
+    if (m_originsModel) m_originsModel->notifyMagnitudesChanged();
+    renderPreview();
     renderMagnitudes();
 }
 
@@ -2949,9 +3104,9 @@ void BpqMainWindow::renderMagnitudes()
         if (m_curEv && pi >= 0 && pi < m_npts)
             sol = bpq_event_sol(m_curEv, m_ptSol[pi]);
         if (sol) {
-            nval = csnhypodbp_magsta_take(&m_magSta, sol->qid, sol->mod,
-                                          m_magKind, vals,
-                                          CSNHYPODBP_MAGSTA_MAX);
+            nval = bpq_magsta_get(&m_magSta, sol->qid, sol->mod,
+                                  m_magKind, vals,
+                                  CSNHYPODBP_MAGSTA_MAX);
             if (nval == 0 && m_db) {
                 const CsnhypodbpSolMeta *meta =
                     bpq_event_sol_meta(m_curEv, m_ptSol[pi]);
@@ -3148,7 +3303,7 @@ void BpqMainWindow::calculateMagnitudes(bool allKinds)
     CsnhypodbpSolution base;
 
     if (!m_magPanel || !m_locWorker || !m_cfg) return;
-    if (m_magBusy) {
+    if (m_magBusy || m_locBusy) {
         statusBar()->showMessage(
             QStringLiteral("magnitudes: ya hay un calculo en curso"), 3000);
         return;
@@ -3262,7 +3417,7 @@ void BpqMainWindow::calculateMagnitudes(bool allKinds)
 
             if (!stas.contains(s)) stas << s;
         }
-        std::printf("magreq n=%d stas=%s\n", req.size(),
+        std::printf("magreq n=%d stas=%s\n", (int)req.size(),
                     stas.join(QLatin1Char(',')).toUtf8().constData());
         std::fflush(stdout);
         return;
@@ -3271,14 +3426,19 @@ void BpqMainWindow::calculateMagnitudes(bool allKinds)
     m_magBusy = true;
     m_magMask = kindMask;
     const quint64 id = ++m_magJob;
+    if (m_locBtn) m_locBtn->setEnabled(false);
+    if (m_locCancel) m_locCancel->setEnabled(true);
     if (m_magCalc) m_magCalc->setEnabled(false);
     if (m_magCalcAll) m_magCalcAll->setEnabled(false);
     statusBar()->showMessage(QStringLiteral("magnitudes: calculando…"), 0);
 
     BpqLocateWorker *w = m_locWorker;
     const int km = (int)kindMask;
-    QMetaObject::invokeMethod(w, [w, id, base, req, ovr, km]() {
-        w->runMagJob(id, base, req, ovr, km);
+    std::array<BpqMagGate, BPQ_MAG_KINDS> gates{};
+    bpq_magpanel_gates(m_magPanel, gates.data());
+    w->resetCancel();
+    QMetaObject::invokeMethod(w, [w, id, base, req, ovr, km, gates]() {
+        w->runMagJob(id, base, req, ovr, km, gates);
     }, Qt::QueuedConnection);
 }
 
@@ -3290,18 +3450,31 @@ void BpqMainWindow::magFinished(quint64 job, bool ok, CsnhypodbpMagOut *out,
         return;
     }
     m_magBusy = false;
+    if (m_locBtn) m_locBtn->setEnabled(true);
+    if (m_locCancel) m_locCancel->setEnabled(false);
     if (m_magCalc) m_magCalc->setEnabled(true);
     if (m_magCalcAll) m_magCalcAll->setEnabled(true);
 
     if (ok && out && bpq_mag_result_ok_mask(out, m_magMask)) {
-        std::memcpy(&m_candMag, out, sizeof(m_candMag));
+        if (m_magMask == 0u) {
+            std::memcpy(&m_candMag, out, sizeof(m_candMag));
+        } else {
+            if (m_magMask & (1u << 0))
+                std::memcpy(m_candMag.ml, out->ml, sizeof(m_candMag.ml));
+            if (m_magMask & (1u << 1))
+                std::memcpy(m_candMag.mwp, out->mwp, sizeof(m_candMag.mwp));
+            if (m_magMask & (1u << 2))
+                std::memcpy(m_candMag.mb, out->mb, sizeof(m_candMag.mb));
+            if (m_magMask & (1u << 3))
+                std::memcpy(m_candMag.ms, out->ms, sizeof(m_candMag.ms));
+        }
         statusBar()->showMessage(
-            QStringLiteral("magnitudes (%.1f s): ML %1 | Mwp %2 | Mb %3 | Ms %4")
+            QStringLiteral("magnitudes (%5 s): ML %1 | Mwp %2 | Mb %3 | Ms %4")
                 .arg(QString::fromUtf8(m_candMag.ml))
                 .arg(QString::fromUtf8(m_candMag.mwp))
                 .arg(QString::fromUtf8(m_candMag.mb))
                 .arg(QString::fromUtf8(m_candMag.ms))
-                .arg(secs),
+                .arg(secs, 0, 'f', 1),
             0);
         renderPreview();
     } else {
@@ -3580,6 +3753,18 @@ void BpqMainWindow::mwwFinished(quint64 job, bool ok, const QString &err,
         m_mwwPanel->setBusy(false);
         m_mwwPanel->refresh();
         if (ok) {
+            double mw = 0.0;
+            int nu = 0;
+            if (bpq_mww_result_mag(m_mww, &mw, &nu)) {
+                m_candMww = QStringLiteral("%1-%2").arg(mw, 0, 'f', 1).arg(nu);
+                if (m_events && m_curEv) {
+                    int pi = pinnedSolutionIndex();
+                    if (pi < 0) pi = (m_mapCtx.selected >= 0) ? m_mapCtx.selected : m_pref;
+                    const int sidx = (pi >= 0 && pi < m_npts) ? m_ptSol[pi] : -1;
+                    bpq_events_set_mww(m_events, m_curEv, sidx, mw, nu);
+                }
+                renderPreview();
+            }
             const QString first = QString::fromUtf8(bpq_mww_summary(m_mww))
                                       .section(QLatin1Char('\n'), 0, 0);
 
@@ -4110,7 +4295,7 @@ bool BpqMainWindow::runMagDragForTest()
             int g = 0;
             double t = 0.0;
 
-            if (bpq_mag_hit(&m_magCtx, w, h, double(x), 8.0 * dpr, &g, &t)) {
+            if (bpq_mag_hit(&m_magCtx, w, h, double(x), 28.0 * dpr, &g, &t)) {
                 if (x0 < 0) x0 = x;
                 x1 = x;
             }
@@ -4151,7 +4336,7 @@ bool BpqMainWindow::runMagDragForTest()
                         tag, sta.toUtf8().constData(), t0, t1);
             return false;
         }
-        send_drag(x, 8.0, abort ? 0 : 40, !abort);
+        send_drag(x, 28.0, abort ? 0 : 40, !abort);
         QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
         win_of(sta, &a0, &a1);
         std::printf("magdrag %s sta=%s x=%.1f before=%.2f,%.2f after=%.2f,%.2f "
@@ -4974,6 +5159,21 @@ void BpqMainWindow::searchEvents()
     }
 
     const int maxe = params.limit;
+    if (m_dbWorker && qgetenv("BPQ_MODE").isEmpty()) {
+        m_searchMode = true;
+        m_searchFrom = params.t_min;
+        m_searchTo = params.t_max;
+        m_dbSearchMax = maxe;
+        if (m_worker) m_worker->setSearchMode(true);
+        const quint64 job = ++m_dbJob;
+        BpqDbWorker *w = m_dbWorker;
+        statusBar()->showMessage(QStringLiteral("buscando eventos…"), 0);
+        QMetaObject::invokeMethod(w, [w, job, params]() {
+            w->runSearch(job, params);
+        }, Qt::QueuedConnection);
+        return;
+    }
+
     const int nev = applySearchEx(params, &err);
     if (nev < 0) {
         statusBar()->showMessage(QStringLiteral("busqueda fallo: %1").arg(err),
@@ -5025,6 +5225,7 @@ int BpqMainWindow::applySearchEx(const BpqSearchParams &params, QString *err)
     m_searchTo = params.t_max;
     if (m_worker) m_worker->setSearchMode(true);
 
+    if (m_originsModel) m_originsModel->setEvent(nullptr);
     bpq_events_clear(m_events);          /* el resultado REEMPLAZA la vista */
     m_selKey.clear();
     m_selEventKey.clear();
@@ -5038,6 +5239,7 @@ int BpqMainWindow::applySearchEx(const BpqSearchParams &params, QString *err)
         m_searchMode = false;
         m_searchFrom = m_searchTo = 0.0;
         if (m_worker) m_worker->setSearchMode(false);
+        if (m_originsModel) m_originsModel->setEvent(nullptr);
         bpq_events_clear(m_events);
         if (m_db && bpq_db_available(m_db)) {
             const int hist = (m_cfg->db_history_hours > 0)
@@ -5070,9 +5272,22 @@ void BpqMainWindow::clearSearch()
     m_curEv = nullptr;
     bpq_pin_clear(&m_pin);
     m_pinEvent = nullptr;
+    if (m_originsModel) m_originsModel->setEvent(nullptr);
     bpq_events_clear(m_events);
 
-    /* Vuelve a vivo + historial. */
+    /* Vuelve a vivo + historial (asincrono en GUI interactiva). */
+    if (m_dbWorker && qgetenv("BPQ_MODE").isEmpty()) {
+        const int hist = (m_cfg->db_history_hours > 0) ? m_cfg->db_history_hours : 24;
+        const quint64 job = ++m_dbJob;
+        BpqDbWorker *w = m_dbWorker;
+        updateSearchBanner(0);
+        refreshFromStore();
+        statusBar()->showMessage(QStringLiteral("cargando historial…"), 0);
+        QMetaObject::invokeMethod(w, [w, job, hist]() {
+            w->runRecent(job, hist);
+        }, Qt::QueuedConnection);
+        return;
+    }
     if (m_db && bpq_db_available(m_db)) {
         char err[512] = "";
         const int hist = (m_cfg->db_history_hours > 0) ? m_cfg->db_history_hours : 24;
@@ -5081,6 +5296,64 @@ void BpqMainWindow::clearSearch()
     updateSearchBanner(0);
     refreshFromStore();
     statusBar()->showMessage(QStringLiteral("vista: vivo + historial"), 5000);
+}
+
+void BpqMainWindow::onDbSearchFinished(quint64 job, BpqEvents *store,
+                                       const QString &err)
+{
+    if (job != m_dbJob) {
+        bpq_events_free(store);
+        return;
+    }
+    if (!err.isEmpty() || !store) {
+        bpq_events_free(store);
+        statusBar()->showMessage(
+            QStringLiteral("busqueda fallo: %1").arg(err), 10000);
+        clearSearch();
+        return;
+    }
+    m_selKey.clear();
+    m_selEventKey.clear();
+    m_curEv = nullptr;
+    bpq_pin_clear(&m_pin);
+    m_pinEvent = nullptr;
+    if (m_originsModel) m_originsModel->setEvent(nullptr);
+    bpq_events_swap(m_events, store);
+    bpq_events_free(store);
+    const int nev = bpq_events_count(m_events);
+    updateSearchBanner(nev);
+    refreshFromStore(true);
+    const QString note = (m_dbSearchMax > BPQ_EVENTS_MAX_GROUPS)
+                             ? QStringLiteral(" (tope %1)")
+                                   .arg(BPQ_EVENTS_MAX_GROUPS)
+                             : QString();
+    statusBar()->showMessage(
+        QStringLiteral("busqueda: %1 eventos%2").arg(nev).arg(note), 8000);
+}
+
+void BpqMainWindow::onDbRecentFinished(quint64 job, BpqEvents *store,
+                                       const QString &err)
+{
+    if (job != m_dbJob || m_searchMode) {
+        bpq_events_free(store);
+        return;
+    }
+    if (store) {
+        m_selKey.clear();
+        m_selEventKey.clear();
+        m_curEv = nullptr;
+        bpq_pin_clear(&m_pin);
+        m_pinEvent = nullptr;
+        if (m_originsModel) m_originsModel->setEvent(nullptr);
+        bpq_events_swap(m_events, store);
+        bpq_events_free(store);
+        refreshFromStore();
+    }
+    if (!err.isEmpty()) {
+        statusBar()->showMessage(QStringLiteral("historial: %1").arg(err), 8000);
+    } else {
+        statusBar()->showMessage(QStringLiteral("vista: vivo + historial"), 5000);
+    }
 }
 
 void BpqMainWindow::updateSearchBanner(int count)
@@ -5101,14 +5374,31 @@ void BpqMainWindow::refreshFromStore(bool force)
     if (m_searchMode && !force) return;
 
     /* Identidad ESTABLE del evento, no la preferida: una confirmacion puede
-     * cambiarla y no queremos perder el evento (ni el pin) por eso. */
+     * cambiarla y no queremos perder el evento (ni el pin, ni zoom/candidata). */
     const QString keep = m_selEventKey;
+    m_refreshOrigKey.clear();
+    m_refreshKeepOrig = false;
+    if (m_originsView && m_originsModel && !bpq_pin_active(&m_pin)) {
+        const QModelIndex oCur = m_originsView->currentIndex();
+        if (oCur.isValid()) {
+            const int oSrc = sourceRowForView(m_originsProxy, oCur);
+            const int oPref = m_originsModel->rowForPreferred();
+            if (oSrc >= 0 && (m_candValid || oSrc != oPref)) {
+                m_refreshOrigKey = m_originsModel->keyAt(oSrc);
+                m_refreshKeepOrig = !m_refreshOrigKey.isEmpty();
+            }
+        }
+    }
     m_eventsModel->refresh();
     fitEventTables();
     if (m_eventsModel->rowCount() == 0) {
+        if (m_originsModel) m_originsModel->setEvent(nullptr);
         bpq_pin_clear(&m_pin);
         m_pinEvent = nullptr;
         m_selEventKey.clear();
+        m_curEv = nullptr;
+        m_refreshOrigKey.clear();
+        m_refreshKeepOrig = false;
         return;
     }
 
@@ -5118,13 +5408,19 @@ void BpqMainWindow::refreshFromStore(bool force)
     if (src < 0 && keep.isEmpty()) src = 0;
     if (src < 0) {
         /* El evento mostrado desaparecio (busqueda/limpieza): sin pin huerfano. */
+        if (m_originsModel) m_originsModel->setEvent(nullptr);
         bpq_pin_clear(&m_pin);
         m_pinEvent = nullptr;
+        m_curEv = nullptr;
+        m_refreshOrigKey.clear();
+        m_refreshKeepOrig = false;
         return;
     }
 
     const QModelIndex idx = m_eventsProxy->mapFromSource(m_eventsModel->index(src, 0));
     if (idx.isValid()) m_eventsView->selectRow(idx.row());
+    m_refreshOrigKey.clear();
+    m_refreshKeepOrig = false;
     fitEventTables();
 }
 

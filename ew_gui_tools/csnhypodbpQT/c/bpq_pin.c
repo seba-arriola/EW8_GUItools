@@ -55,10 +55,17 @@ int bpq_pin_reconcile(BpqPin *p, const char *const *keys, int n)
 
 int bpq_origin_key(int qid, int mod, unsigned version, char *out, size_t n)
 {
+    return bpq_origin_key_ex(qid, mod, version, 0, out, n);
+}
+
+int bpq_origin_key_ex(int qid, int mod, unsigned version, int confirmed,
+                      char *out, size_t n)
+{
     int rc;
 
     if (!out || n == 0) return -1;
-    rc = snprintf(out, n, "%d:%d:%u", qid, mod, version);
+    rc = snprintf(out, n, "%d:%d:%u%s", qid, mod, version,
+                  confirmed ? ":C" : "");
     if (rc < 0 || (size_t)rc >= n) {
         out[0] = '\0';
         return -1;

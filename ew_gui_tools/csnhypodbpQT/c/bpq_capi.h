@@ -206,6 +206,11 @@ typedef struct {
  * earthworm.d). Llamar DESPUES de bpq_rings_open; devuelve cuantos fallaron. */
 int        bpq_locators_resolve(BpqConfig *cfg);
 
+/* Log propio del modulo (`$EW_LOG/csnhypodbpQT_<YYYYMMDD>.log`). Si EW_LOG
+ * no existe o no es escribible, cae a flag=0 sin matar el proceso. */
+int        bpq_log_init(int log_file);
+void       bpq_logf(const char *fmt, ...);
+
 /* Etiqueta UNIFORME de un mod: GetModIdName normalizado (MOD_CSNLOC -> csnloc).
  * Escribe en `buf` y lo devuelve; "" si earthworm.d no conoce el id. */
 const char *bpq_mod_label(int mod, char *buf, int bufn);
@@ -556,6 +561,14 @@ int          bpq_stations_build_resid(const BpqStations *c,
                                       const CsnhypodbpManualPick *man, int nman,
                                       CsnhypodbpStaRow *out, int max);
 
+/* Variante con picadas capturadas del anillo (InRingPick / PickCaptureWindowSec). */
+int          bpq_stations_build_resid_caps(const BpqStations *c,
+                                           const CsnhypodbpSolution *sol,
+                                           const CsnhypodbpSolution *resid,
+                                           const CsnhypodbpManualPick *man, int nman,
+                                           const CsnhypodbpTracePick *caps, int ncap,
+                                           CsnhypodbpStaRow *out, int max);
+
 /* Recalcula distancia y orden de una COPIA de las filas contra otro hipocentro
  * (la candidata del locate). La tabla visible no se toca. */
 int          bpq_stations_rebase(const BpqStations *c,
@@ -604,6 +617,9 @@ int  bpq_manual_save(const char *path, const char *event_key);
  * -2 = argumentos invalidos. Nunca limpia por una clave que no coincide: el
  * llamador limpia al cambiar de evento. */
 int  bpq_manual_load(const char *path, const char *event_key);
+/* Variante estricta para el respaldo legado compartido: exige cabecera v2
+ * coincidente para que un archivo v1 sin clave no contamine otros eventos. */
+int  bpq_manual_load_legacy(const char *path, const char *event_key);
 
 /* --- ventana de las trazas con el raton ----------------------------------- *
  * `w` = ancho del canvas en pixeles de dispositivo. La ventana se acota a
@@ -667,6 +683,10 @@ int bpq_traces_per_screen_step(int current, int dir);
 /* SCNL del catalogo para el `idx` de una fila (el que devuelve statable). 1 OK. */
 int          bpq_stations_scnl(const BpqStations *c, int idx, const char **sta,
                                const char **net, const char **chan, const char **loc);
+/* Busca el net/loc de la banda que mejor coincide con (sta, chan). 1 OK. */
+int          bpq_stations_scnl_for_chan(const BpqStations *c, const char *sta,
+                                        const char *chan, const char **net,
+                                        const char **out_chan, const char **loc);
 
 /* --- locate (fase 4): picadas efectivas -> csnloc + refinador ------------- *
  *
@@ -688,6 +708,13 @@ int bpq_trace_copy(const BpqTrace *t, const char *sta, const char *net,
                    const char *chan, const char *loc,
                    CsnhypodbpTrace *out);
 
+/* Override de puerta de distancia por magnitud (grados) propagado a csnmags. */
+typedef struct {
+    int    on;
+    double min_deg;
+    double max_deg;
+} BpqMagGate;
+
 /* --- magnitudes (fase 6) -------------------------------------------------- *
  * La cadena es la del modulo: hypos.jsonl de magnitudes + trace + `csnmags --out`
  * (csnhypodbp_mag_run), con las ventanas y puertas de MagConfigFile. */
@@ -695,6 +722,12 @@ int bpq_mag_run(const BpqConfig *cfg, const CsnhypodbpSolution *base,
                 const CsnhypodbpTrace *trace, int ntr,
                 const CsnhypodbpMagOvrRow *ovr, int novr, unsigned kind_mask,
                 CsnhypodbpMagOut *out, char *err, size_t errn);
+
+int bpq_mag_run_gates(const BpqConfig *cfg, const CsnhypodbpSolution *base,
+                      const CsnhypodbpTrace *trace, int ntr,
+                      const CsnhypodbpMagOvrRow *ovr, int novr,
+                      unsigned kind_mask, const BpqMagGate *gates,
+                      CsnhypodbpMagOut *out, char *err, size_t errn);
 
 /* ¿Alguna de las 4 trae valor? (una corrida sin magnitudes no es resultado) */
 int bpq_mag_result_ok(const CsnhypodbpMagOut *mag);
@@ -819,6 +852,7 @@ void bpq_magpanel_gate_texts(const BpqMagPanel *p, int kind,
                              char *lo, size_t nlo, char *hi, size_t nhi);
 int  bpq_magpanel_gate_set(BpqMagPanel *p, const char *lo_txt, const char *hi_txt);
 void bpq_magpanel_gate_reset(BpqMagPanel *p);
+void bpq_magpanel_gates(const BpqMagPanel *p, BpqMagGate out[BPQ_MAG_KINDS]);
 
 /* Linea de estado de la barra ("N estaciones | K en uso | ..."). */
 void bpq_magpanel_status(const CsnhypodbpMagRow *rows, int n, char *out, size_t errn);
@@ -904,6 +938,8 @@ int     bpq_mww_field_limits(int field, double *lo, double *hi);
 BpqMwwResult *bpq_mww_run(BpqMww *m, int dry_run, char *err, size_t errn);
 const BpqMwwResult *bpq_mww_result(const BpqMww *m);
 int     bpq_mww_result_ok(const BpqMwwResult *r);
+/* Magnitud Mww y #estaciones usadas del resultado vigente (1 OK, 0 sin dato). */
+int     bpq_mww_result_mag(const BpqMww *m, double *mw, int *nused);
 
 /* Textos del panel: titular de UNA linea para la barra de estado y salida
  * COMPLETA del motor (vacio si no hay). `bpq_mww_log_source` dice de que
@@ -980,6 +1016,18 @@ int bpq_locate_run(const BpqConfig *cfg, const BpqStations *st,
                    BpqLocateOut *out, volatile int *cancel,
                    char *err, size_t errn);
 
+int bpq_locate_run_gates(const BpqConfig *cfg, const BpqStations *st,
+                         const CsnhypodbpSolution *base, const char *locator,
+                         const CsnhypodbpStaRow *rows, int nrows,
+                         const int (*pick_on)[2],
+                         int auto_on, int manual_on, int theo_on,
+                         double fix_depth_km,
+                         const CsnhypodbpTrace *trace, int ntr,
+                         const CsnhypodbpMagOvrRow *ovr, int novr,
+                         unsigned kind_mask, const BpqMagGate *gates,
+                         BpqLocateOut *out, volatile int *cancel,
+                         char *err, size_t errn);
+
 /* Pinta la escena en `bgra` (BGRA premultiplicado, como
  * QImage::Format_ARGB32_Premultiplied). `stride` <= 0 => 4*w. 0 = OK. */
 int         bpq_scene_paint (BpqScene s, const void *ctx, unsigned char *bgra,
@@ -1002,10 +1050,11 @@ const char *bpq_scene_name(BpqScene s);
 typedef struct {
     int  qid;
     int  mod;               /* MAG_INFO.origin_version: modulo origen del ARC */
-    unsigned version;       /* MAG_INFO.qdds_version (no usado aun) */
+    unsigned version;       /* MAG_INFO.qdds_version (version del origen) */
+    int  has_version;       /* 1 = restringir match a `version` */
     double value;           /* MAG_INFO.mag */
     int  nsta;              /* MAG_INFO.nstations */
-    char type[8];           /* "ML"/"Mwp"/"Mb"/"Ms" */
+    char type[8];           /* "ML"/"Mwp"/"Mb"/"Ms"/"Mww" */
     char algorithm[16];
     CsnhypodbpMagIn vals[CSNHYPODBP_MAGSTA_MAX];
     int  nvals;
@@ -1100,6 +1149,11 @@ int bpq_events_feed_arc_event(BpqEvents *e, const CsnhypodbpSolution *sol,
                               double created, const char *event_id);
 /* Olvida todos los grupos (busqueda: el resultado reemplaza la vista). */
 void bpq_events_clear(BpqEvents *e);
+/* Intercambia en O(1) el contenido de dos stores (worker de BD -> GUI). */
+void bpq_events_swap(BpqEvents *dst, BpqEvents *src);
+/* Carga diferida de picadas sobre una solucion existente del store. 0 OK. */
+int  bpq_events_set_sol_picks(BpqEvents *e, const BpqEvent *ev, int j,
+                              const CsnhypodbpPick *picks, int npicks);
 
 /* Historial / busqueda en la base hipocentral (PostgreSQL, comun). */
 
@@ -1132,6 +1186,9 @@ int    bpq_db_search_ex(BpqDb *db, const BpqConfig *cfg, BpqEvents *store,
 /* Magnitudes por estacion de un origen y una magnitud (ML/Mwp/Mb/Ms). */
 int    bpq_db_mag_stations(BpqDb *db, const char *origin_id, int kind,
                            CsnhypodbpMagIn *out, int max);
+/* Carga diferida de picadas de un origen secundario desde la BD (>=0 ok, -1 err). */
+int    bpq_db_ensure_origin_picks(BpqDb *db, BpqEvents *store,
+                                  const BpqEvent *ev, int sol_idx);
 
 /* "YYYY-MM-DD HH:MM:SS" o ISO con 'T' (UTC) -> epoch. 0 OK, -1 formato. */
 int    bpq_db_parse_utc(const char *txt, double *epoch);
@@ -1146,6 +1203,43 @@ int bpq_events_feed_mag(BpqEvents *e, const BpqMagMsg *m);
  * cualquier evento ajeno. `event_id` NULL o vacio == camino vivo. */
 int bpq_events_feed_mag_event(BpqEvents *e, const BpqMagMsg *m,
                               const char *event_id);
+/* Magnitud asociada a un `origin_id` exacto de la BD (evita pisar otras
+ * versiones del mismo mod en `event_id`). Prioriza "CSNMan" sobre automaticas. */
+int bpq_events_feed_origin_mag(BpqEvents *e, const char *event_id,
+                               const char *origin_id, const BpqMagMsg *m);
+
+/* Siguiente version libre para confirmar en `ev` (max existente + 1, 1..9999). */
+unsigned bpq_events_next_version(const BpqEvent *ev, int mod, unsigned min_ver);
+
+/* Mww del evento/solucion (slot 4, "" si no hay) y setter tras inversion. */
+void bpq_event_mww(const BpqEvent *ev, int j, char *out, size_t n);
+void bpq_events_set_mww(BpqEvents *e, const BpqEvent *ev, int j,
+                        double mww, int nsta);
+
+/* Etiqueta de modulo respetando ModuleLabel del .d -> GetModIdName -> "mod N". */
+const char *bpq_events_mod_label(const BpqEvents *e, int mod, char *buf, size_t n);
+
+/* Cache amplia (128 entradas LRU) de magnitudes por estacion (evita el desalojo
+ * de 4 entradas de CSNHYPODBP_MAGSTA_RING con trafico de anillo). */
+#define BPQ_MAGSTA_CACHE_CAP 128
+typedef struct {
+    int qid;
+    int mod;
+    int kind;
+    int n;
+    CsnhypodbpMagIn vals[CSNHYPODBP_MAGSTA_MAX];
+} BpqMagStaEntry;
+
+typedef struct {
+    BpqMagStaEntry entries[BPQ_MAGSTA_CACHE_CAP];
+    int n;
+} BpqMagStaCache;
+
+void bpq_magsta_init(BpqMagStaCache *c);
+void bpq_magsta_store(BpqMagStaCache *c, int qid, int mod, int kind,
+                      const CsnhypodbpMagIn *vals, int n);
+int  bpq_magsta_get(const BpqMagStaCache *c, int qid, int mod, int kind,
+                    CsnhypodbpMagIn *out, int max);
 
 int bpq_events_count(const BpqEvents *e);
 const BpqEvent *bpq_events_at(const BpqEvents *e, int i);

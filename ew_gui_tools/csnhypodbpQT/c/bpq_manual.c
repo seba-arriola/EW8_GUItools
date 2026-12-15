@@ -172,15 +172,17 @@ int bpq_manual_save(const char *path, const char *event_key)
     n = csnhypodbp_manual_list(all, BPQ_MANUAL_MAX);
     fprintf(f, "%s %s\n", kHeader, event_key);
     for (i = 0; i < n && i < BPQ_MANUAL_MAX; i++) {
-        /* `t` con 6 decimales: microsegundo, sobra para una picada. */
-        fprintf(f, "%s %s %c %.6f\n", all[i].sta, all[i].chan, all[i].phase,
-                all[i].t);
+        /* `t` con 6 decimales: microsegundo, sobra para una picada.
+         * Si chan esta vacio se escribe "-" para conservar los 4 tokens. */
+        fprintf(f, "%s %s %c %.6f\n", all[i].sta,
+                all[i].chan[0] ? all[i].chan : "-", all[i].phase, all[i].t);
     }
     fclose(f);
     return 0;
 }
 
-int bpq_manual_load(const char *path, const char *event_key)
+static int manual_load_impl(const char *path, const char *event_key,
+                            int allow_v1)
 {
     CsnhypodbpManualPick tmp[BPQ_MANUAL_MAX];
     char line[256];
@@ -193,10 +195,11 @@ int bpq_manual_load(const char *path, const char *event_key)
     if (!f) return 0;              /* sin archivo = overlay vacio, no es error */
 
     /* Primera linea: "# ... v2 <clave>"; un encabezado v1 no lleva clave y se
-     * acepta siempre. Un archivo del evento VACIO (0 bytes) es un overlay
-     * limpiado a proposito: limpia la lista y NO cae al archivo legado. */
+     * acepta solo cuando allow_v1 != 0 (archivo propio del evento, no el
+     * fallback legado compartido que contaminaria eventos ajenos). Un archivo
+     * del evento VACIO (0 bytes) es un overlay limpiado a proposito. */
     if (!fgets(line, sizeof(line), f)) {
-        match = 1;
+        match = allow_v1 ? 1 : 0;
     } else if (line[0] == '#') {
         const char *v2 = strstr(line, " v2 ");
 
@@ -210,11 +213,11 @@ int bpq_manual_load(const char *path, const char *event_key)
                 key[--k] = '\0';
             match = bpq_manual_key_matches(key, event_key);
         } else {
-            match = 1;             /* v1: sin clave */
+            match = allow_v1 ? 1 : 0;
         }
     } else {
         /* Formato v1 sin encabezado: la primera linea ya es una picada. */
-        match = 1;
+        match = allow_v1 ? 1 : 0;
         rewind(f);
     }
     if (!match) {
@@ -234,7 +237,8 @@ int bpq_manual_load(const char *path, const char *event_key)
         if (phase != 'P' && phase != 'S') continue;
         memset(&p, 0, sizeof(p));
         snprintf(p.sta, sizeof(p.sta), "%s", sta);
-        snprintf(p.chan, sizeof(p.chan), "%s", chan);
+        if (strcmp(chan, "-") != 0)
+            snprintf(p.chan, sizeof(p.chan), "%s", chan);
         p.phase = phase;
         p.t = t;
         tmp[ntmp++] = p;
@@ -246,4 +250,14 @@ int bpq_manual_load(const char *path, const char *event_key)
     csnhypodbp_manual_clear();
     for (int i = 0; i < ntmp; i++) csnhypodbp_manual_add(&tmp[i]);
     return 1;
+}
+
+int bpq_manual_load(const char *path, const char *event_key)
+{
+    return manual_load_impl(path, event_key, 1);
+}
+
+int bpq_manual_load_legacy(const char *path, const char *event_key)
+{
+    return manual_load_impl(path, event_key, 0);
 }

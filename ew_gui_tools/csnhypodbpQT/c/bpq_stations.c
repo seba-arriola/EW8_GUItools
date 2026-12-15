@@ -137,15 +137,71 @@ int bpq_stations_scnl(const BpqStations *c, int idx, const char **sta,
     return 1;
 }
 
+int bpq_stations_scnl_for_chan(const BpqStations *c, const char *sta,
+                               const char *chan, const char **net,
+                               const char **out_chan, const char **loc)
+{
+    int i, first = -1;
+
+    if (!c || !c->v || !sta || !sta[0]) return 0;
+    for (i = 0; i < c->n; i++) {
+        if (strcmp(c->v[i].sta, sta) != 0) continue;
+        if (first < 0) first = i;
+        if (chan && chan[0] && strncmp(c->v[i].chan, chan, 2) == 0) {
+            if (net) *net = c->v[i].net;
+            if (out_chan) *out_chan = c->v[i].chan;
+            if (loc) *loc = c->v[i].loc;
+            return 1;
+        }
+    }
+    if (first >= 0) {
+        if (net) *net = c->v[first].net;
+        if (out_chan) *out_chan = c->v[first].chan;
+        if (loc) *loc = c->v[first].loc;
+        return 1;
+    }
+    return 0;
+}
+
+static int sta_dist_gt(double a, double b)
+{
+    const int fa = isfinite(a), fb = isfinite(b);
+    if (fa && fb) return a > b;
+    if (!fa && fb) return 1;  /* desconocidas (NAN) al final */
+    return 0;
+}
+
+static int sta_band_rank(const char *chan)
+{
+    if (!chan || !chan[0]) return 9;
+    if (strncmp(chan, "HH", 2) == 0) return 0;
+    if (strncmp(chan, "BH", 2) == 0) return 1;
+    if (strncmp(chan, "EH", 2) == 0) return 2;
+    if (strncmp(chan, "SH", 2) == 0) return 3;
+    if (strncmp(chan, "HN", 2) == 0) return 4;
+    if (strncmp(chan, "HL", 2) == 0) return 5;
+    if (strncmp(chan, "LH", 2) == 0) return 6;
+    return 7;
+}
+
+static int sta_already_in(const CsnhypodbpStaRow *rows, int n, const char *sta)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        if (strcmp(rows[i].sta, sta) == 0) return 1;
+    return 0;
+}
+
 /* `sol` aporta las picadas (tiempos y origen); `resid` la fuente de residuales.
  * Normalmente son la misma; tras un `locate` la elegida manda las picadas y la
  * candidata los residuales (csnhypodbp_resid_source del nucleo). */
-int bpq_stations_build_resid(const BpqStations *c, const CsnhypodbpSolution *sol,
-                             const CsnhypodbpSolution *resid,
-                             const CsnhypodbpManualPick *man, int nman,
-                             CsnhypodbpStaRow *out, int max)
+int bpq_stations_build_resid_caps(const BpqStations *c, const CsnhypodbpSolution *sol,
+                                  const CsnhypodbpSolution *resid,
+                                  const CsnhypodbpManualPick *man, int nman,
+                                  const CsnhypodbpTracePick *caps, int ncap,
+                                  CsnhypodbpStaRow *out, int max)
 {
-    int i, n = 0;
+    int i, n = 0, extra = 0;
     BpqTtTheo theo;
 
     if (!c || !c->v || !out || max <= 0) return 0;
@@ -154,23 +210,33 @@ int bpq_stations_build_resid(const BpqStations *c, const CsnhypodbpSolution *sol
     memset(&theo, 0, sizeof(theo));
     if (sol) bpq_tt_theo_prepare(&theo, sol->lat, sol->lon, sol->depth);
 
+    /* Deduplicar por nombre de estacion (multibanda HHZ+HNZ en StaFile):
+     * para cada estacion elegimos el indice canonico de mejor banda. */
     for (i = 0; i < c->n && n < max; i++) {
         CsnhypodbpStaInput si;
         CsnhypodbpStaRow row;
+        int best = i, j;
+
+        if (sta_already_in(out, n, c->v[i].sta)) continue;
+        for (j = i + 1; j < c->n; j++) {
+            if (strcmp(c->v[j].sta, c->v[i].sta) != 0) continue;
+            if (sta_band_rank(c->v[j].chan) < sta_band_rank(c->v[best].chan))
+                best = j;
+        }
 
         memset(&si, 0, sizeof(si));
         memset(&row, 0, sizeof(row));
 
-        snprintf(si.sta, sizeof(si.sta), "%s", c->v[i].sta);
-        snprintf(si.chan, sizeof(si.chan), "%s", c->v[i].chan);
-        snprintf(si.net, sizeof(si.net), "%s", c->v[i].net);
-        snprintf(si.loc, sizeof(si.loc), "%s", c->v[i].loc);
-        si.idx = i;
+        snprintf(si.sta, sizeof(si.sta), "%s", c->v[best].sta);
+        snprintf(si.chan, sizeof(si.chan), "%s", c->v[best].chan);
+        snprintf(si.net, sizeof(si.net), "%s", c->v[best].net);
+        snprintf(si.loc, sizeof(si.loc), "%s", c->v[best].loc);
+        si.idx = best;
         si.has_data = 0;                    /* lo fija el fetch de ondas (fase 4) */
-        si.dist_deg = sol ? dist_deg(sol->lat, sol->lon, c->v[i].lat, c->v[i].lon)
+        si.dist_deg = sol ? dist_deg(sol->lat, sol->lon, c->v[best].lat, c->v[best].lon)
                           : 0.0;
-        si.caps = NULL;                     /* sin anillo: manda la solucion */
-        si.ncap = 0;
+        si.caps = caps;
+        si.ncap = ncap;
         si.sol = sol ? sol->picks : NULL;
         si.nsol = sol ? sol->npicks : 0;
         si.theo_p = 0.0;
@@ -189,17 +255,77 @@ int bpq_stations_build_resid(const BpqStations *c, const CsnhypodbpSolution *sol
         out[n++] = row;
     }
 
+    /* Estaciones picadas en `sol->picks` o `man` que no aparecen en StaFile:
+     * se agregan al final con idx unico >= c->n para no perder sus picadas. */
+    if (sol && sol->npicks > 0) {
+        for (i = 0; i < sol->npicks && n < max; i++) {
+            const CsnhypodbpPick *pk = &sol->picks[i];
+            CsnhypodbpStaInput si;
+            CsnhypodbpStaRow row;
+
+            if (!pk->sta[0] || sta_already_in(out, n, pk->sta)) continue;
+            memset(&si, 0, sizeof(si));
+            memset(&row, 0, sizeof(row));
+            snprintf(si.sta, sizeof(si.sta), "%s", pk->sta);
+            snprintf(si.chan, sizeof(si.chan), "%s", pk->chan);
+            snprintf(si.net, sizeof(si.net), "%s", pk->net);
+            snprintf(si.loc, sizeof(si.loc), "%s", pk->loc);
+            si.idx = c->n + extra++;
+            si.dist_deg = NAN;
+            si.caps = caps;
+            si.ncap = ncap;
+            si.sol = sol->picks;
+            si.nsol = sol->npicks;
+            if (csnhypodbp_statable_build(&row, 1, &si, 1, man, nman, resid) > 0) {
+                row.dist_km = NAN;
+                row.dist_deg = NAN;
+                out[n++] = row;
+            }
+        }
+    }
+    if (man && nman > 0) {
+        for (i = 0; i < nman && n < max; i++) {
+            CsnhypodbpStaInput si;
+            CsnhypodbpStaRow row;
+
+            if (!man[i].sta[0] || sta_already_in(out, n, man[i].sta)) continue;
+            memset(&si, 0, sizeof(si));
+            memset(&row, 0, sizeof(row));
+            snprintf(si.sta, sizeof(si.sta), "%s", man[i].sta);
+            snprintf(si.chan, sizeof(si.chan), "%s", man[i].chan);
+            si.idx = c->n + extra++;
+            si.dist_deg = NAN;
+            si.caps = caps;
+            si.ncap = ncap;
+            si.sol = sol ? sol->picks : NULL;
+            si.nsol = sol ? sol->npicks : 0;
+            if (csnhypodbp_statable_build(&row, 1, &si, 1, man, nman, resid) > 0) {
+                row.dist_km = NAN;
+                row.dist_deg = NAN;
+                out[n++] = row;
+            }
+        }
+    }
+
     /* Orden por distancia (insercion: el catalogo es de ~100 estaciones). */
     for (i = 1; i < n; i++) {
         const CsnhypodbpStaRow tmp = out[i];
         int j = i - 1;
-        while (j >= 0 && out[j].dist_km > tmp.dist_km) {
+        while (j >= 0 && sta_dist_gt(out[j].dist_km, tmp.dist_km)) {
             out[j + 1] = out[j];
             j--;
         }
         out[j + 1] = tmp;
     }
     return n;
+}
+
+int bpq_stations_build_resid(const BpqStations *c, const CsnhypodbpSolution *sol,
+                             const CsnhypodbpSolution *resid,
+                             const CsnhypodbpManualPick *man, int nman,
+                             CsnhypodbpStaRow *out, int max)
+{
+    return bpq_stations_build_resid_caps(c, sol, resid, man, nman, NULL, 0, out, max);
 }
 
 int bpq_stations_build(const BpqStations *c, const CsnhypodbpSolution *sol,
@@ -240,7 +366,7 @@ int bpq_stations_rebase(const BpqStations *c, CsnhypodbpStaRow *rows, int n,
         const CsnhypodbpStaRow tmp = rows[i];
         int j = i - 1;
 
-        while (j >= 0 && rows[j].dist_km > tmp.dist_km) {
+        while (j >= 0 && sta_dist_gt(rows[j].dist_km, tmp.dist_km)) {
             rows[j + 1] = rows[j];
             j--;
         }
@@ -278,20 +404,20 @@ int bpq_stations_chan_rows(const BpqStations *c, const char *sta,
 
     nc = csnhypodbp_channel_candidates(channels_order, components_order, cand, 64);
     for (k = 0; k < nc && n < max; k++) {
-        int band_ok = 0;
+        int match_idx = -1;
         int i;
 
         /* Banda = los dos primeros caracteres del candidato ("HHZ" -> "HH"). */
         for (i = 0; i < c->n; i++) {
             if (strcmp(c->v[i].sta, sta) != 0) continue;
             if (strncmp(c->v[i].chan, cand[k], 2) == 0) {
-                band_ok = 1;
+                match_idx = i;
                 break;
             }
         }
-        if (!band_ok) continue;
+        if (match_idx < 0) continue;
         out[n] = *base;
-        out[n].idx = base_idx;
+        out[n].idx = match_idx;
         snprintf(chans[n], 8, "%s", cand[k]);
         n++;
     }

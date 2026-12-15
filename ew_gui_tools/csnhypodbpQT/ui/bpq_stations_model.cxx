@@ -10,6 +10,7 @@
 #include "ewguiqt/theme.h"
 
 #include <cmath>
+#include <cstring>
 
 static QString origin_label(char origin)
 {
@@ -114,7 +115,9 @@ QVariant BpqStationsModel::data(const QModelIndex &ix, int role) const
     if (role == Qt::DisplayRole) {
         switch (ix.column()) {
         case ColStation: return QString::fromUtf8(r.sta);
-        case ColDist:    return QString::number(r.dist_km, 'f', 1);
+        case ColDist:    return std::isfinite(r.dist_km)
+                                    ? QString::number(r.dist_km, 'f', 1)
+                                    : QStringLiteral("?");
         case ColPick:    return phase == 0 ? QStringLiteral("P") : QStringLiteral("S");
         case ColStat:    return pk.present ? origin_label(pk.origin)
                                            : QStringLiteral("-");
@@ -256,10 +259,9 @@ void BpqStationsModel::setRows(const CsnhypodbpStaRow *rows, int n)
                 unsigned char on = 1;
 
                 /* El check sobrevive al rebuild de la tabla: se busca la misma
-                 * entrada del catalogo (`idx`, unico) y fase en las filas
-                 * anteriores. */
+                 * estacion por nombre (estable ante multibanda y fuera de StaFile). */
                 for (int j = 0; j < oldRows.size(); j++) {
-                    if (oldRows.at(j).idx != rows[i].idx)
+                    if (std::strcmp(oldRows.at(j).sta, rows[i].sta) != 0)
                         continue;
                     if (j * 2 + ph < oldOn.size())
                         on = oldOn.at(j * 2 + ph);

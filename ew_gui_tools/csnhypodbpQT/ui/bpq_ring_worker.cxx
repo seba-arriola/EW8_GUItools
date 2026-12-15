@@ -54,6 +54,7 @@ void BpqRingWorker::start()
     }
     m_drainTimer->start();
     m_tickTimer->start();
+    onTick();                                    /* primer latido inmediato */
     drainNow();                                  /* no esperar 500 ms al arrancar */
 }
 
@@ -93,8 +94,6 @@ void BpqRingWorker::onDrain()
 void BpqRingWorker::onTick()
 {
     if (!m_rings) return;
-    /* Latido: la version GTK publica TYPE_HEARTBEAT; el prototipo solo cuenta,
-     * porque escribir heartbeats exige el Status() de EarthWorm (fase 6). */
     (void)bpq_rings_heartbeat(m_rings, (double)std::time(nullptr));
     if (bpq_rings_should_quit(m_rings)) emit quitRequested();
 }
@@ -133,8 +132,25 @@ void BpqRingWorker::deliverMag(const BpqMagMsg *m)
 
 void BpqRingWorker::deliverPick(const CsnhypodbpTracePick *p)
 {
-    /* Fase 4: las picadas del anillo alimentan la ventana de picking. Aqui solo
-     * se cuentan (el store no las necesita: cada solucion trae las suyas). */
-    (void)p;
+    static const int kCapMax = 2048;
+    if (!p) return;
     m_npick++;
+    if (m_capPicks.size() < kCapMax) {
+        m_capPicks.append(*p);
+    } else {
+        m_capPicks[m_capHead] = *p;
+        m_capHead = (m_capHead + 1) % kCapMax;
+    }
+}
+
+void BpqRingWorker::capturedPicks(double t0, double t1,
+                                  QVector<CsnhypodbpTracePick> *out) const
+{
+    if (!out) return;
+    out->clear();
+    if (!(t1 > t0)) return;
+    for (const CsnhypodbpTracePick &pk : m_capPicks) {
+        if (pk.t >= t0 && pk.t <= t1)
+            out->append(pk);
+    }
 }

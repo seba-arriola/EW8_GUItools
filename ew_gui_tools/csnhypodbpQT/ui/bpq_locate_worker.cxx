@@ -19,7 +19,7 @@ namespace {
  * alineado. Devuelve cuantas entradas quedaron (las trazas se guardan en
  * `traces` para liberarlas despues). */
 int fetch_traces(BpqWave *wave, const BpqConfig *cfg, BpqWaveCache *cache,
-                 volatile int *cancel, const QVector<BpqFetchReq> &req,
+                 std::atomic<int> *cancel, const QVector<BpqFetchReq> &req,
                  BpqTrace **traces, CsnhypodbpTrace *trace, int max)
 {
     int n = 0;
@@ -33,7 +33,7 @@ int fetch_traces(BpqWave *wave, const BpqConfig *cfg, BpqWaveCache *cache,
         const QByteArray loc = req.at(i).loc.toUtf8();
         BpqTrace *tr = nullptr;
 
-        if (cancel && *cancel) break;
+        if (cancel && cancel->load()) break;
         if (!(req.at(i).seconds > 0.0)) continue;
         if (cache)
             (void)bpq_wavecache_key(key, sizeof(key), sta.constData(),
@@ -72,8 +72,7 @@ void release_traces(BpqTrace **traces, int n, int max)
 BpqLocateWorker::BpqLocateWorker(BpqWave *wave, const BpqConfig *cfg,
                                  const BpqStations *st, BpqWaveCache *cache,
                                  QObject *parent)
-    : QObject(parent), m_wave(wave), m_cfg(cfg), m_st(st), m_cache(cache),
-      m_cancel(0)
+    : QObject(parent), m_wave(wave), m_cfg(cfg), m_st(st), m_cache(cache)
 {
     qRegisterMetaType<BpqLocateOut *>("BpqLocateOut *");
     qRegisterMetaType<CsnhypodbpMagOut *>("CsnhypodbpMagOut *");
@@ -87,7 +86,8 @@ void BpqLocateWorker::runJob(quint64 jobId, const CsnhypodbpSolution &base,
                              double fixDepthKm, const QByteArray &locator,
                              const QVector<BpqFetchReq> &req,
                              const QVector<CsnhypodbpMagOvrRow> &ovr,
-                             unsigned kindMask)
+                             unsigned kindMask,
+                             const std::array<BpqMagGate, BPQ_MAG_KINDS> &gates)
 {
     QElapsedTimer t;
     BpqLocateOut *out = new BpqLocateOut;
@@ -99,22 +99,21 @@ void BpqLocateWorker::runJob(quint64 jobId, const CsnhypodbpSolution &base,
     bool ok;
 
     std::memset(out, 0, sizeof(*out));
-    m_cancel = 0;
     t.start();
 
     ntr = fetch_traces(m_wave, m_cfg, m_cache, &m_cancel, req, traces, trace,
                        BPQ_TRACE_MAX);
-    if (m_cancel) {
+    if (m_cancel.load()) {
         std::snprintf(err, sizeof(err), "cancelado");
         ok = false;
     } else {
-        ok = bpq_locate_run(m_cfg, m_st, &base, locator.constData(),
-                            rows.constData(), rows.size(),
-                            (const int (*)[2])on, autoOn, manualOn, theoOn,
-                            fixDepthKm, trace, ntr,
-                            ovr.isEmpty() ? nullptr : ovr.constData(), ovr.size(),
-                            kindMask, out, &m_cancel,
-                            err, sizeof(err)) == 1;
+        ok = bpq_locate_run_gates(m_cfg, m_st, &base, locator.constData(),
+                                  rows.constData(), rows.size(),
+                                  (const int (*)[2])on, autoOn, manualOn, theoOn,
+                                  fixDepthKm, trace, ntr,
+                                  ovr.isEmpty() ? nullptr : ovr.constData(), ovr.size(),
+                                  kindMask, gates.data(), out, &m_cCancel,
+                                  err, sizeof(err)) == 1;
     }
 
     release_traces(traces, ntr, BPQ_TRACE_MAX);
@@ -125,7 +124,8 @@ void BpqLocateWorker::runJob(quint64 jobId, const CsnhypodbpSolution &base,
 void BpqLocateWorker::runMagJob(quint64 jobId, const CsnhypodbpSolution &base,
                                 const QVector<BpqFetchReq> &req,
                                 const QVector<CsnhypodbpMagOvrRow> &ovr,
-                                int kindMask)
+                                int kindMask,
+                                const std::array<BpqMagGate, BPQ_MAG_KINDS> &gates)
 {
     QElapsedTimer t;
     CsnhypodbpMagOut *out = new CsnhypodbpMagOut;
@@ -136,7 +136,6 @@ void BpqLocateWorker::runMagJob(quint64 jobId, const CsnhypodbpSolution &base,
     bool ok;
 
     std::memset(out, 0, sizeof(*out));
-    m_cancel = 0;
     t.start();
 
     ntr = fetch_traces(m_wave, m_cfg, m_cache, &m_cancel, req, traces, trace,
@@ -147,17 +146,22 @@ void BpqLocateWorker::runMagJob(quint64 jobId, const CsnhypodbpSolution &base,
         if (l && (trace[i].chan[l - 1] == 'N' || trace[i].chan[l - 1] == 'E'))
             nh++;
     }
-    ok = bpq_mag_run(m_cfg, &base, trace, ntr,
-                     ovr.isEmpty() ? nullptr : ovr.constData(), ovr.size(),
-                     kindMask < 0 ? 0u : (unsigned)kindMask,
-                     out, err, sizeof(err)) == 1;
-    if (!ok) {
-        const size_t l = std::strlen(err);
+    if (m_cancel.load()) {
+        std::snprintf(err, sizeof(err), "cancelado");
+        ok = false;
+    } else {
+        ok = bpq_mag_run_gates(m_cfg, &base, trace, ntr,
+                               ovr.isEmpty() ? nullptr : ovr.constData(), ovr.size(),
+                               kindMask < 0 ? 0u : (unsigned)kindMask,
+                               gates.data(), out, err, sizeof(err)) == 1;
+        if (!ok) {
+            const size_t l = std::strlen(err);
 
-        if (l + 48 < sizeof(err))
-            std::snprintf(err + l, sizeof(err) - l,
-                          " [picks=%d trazas=%d H=%d]",
-                          base.npicks, ntr, nh);
+            if (l + 48 < sizeof(err))
+                std::snprintf(err + l, sizeof(err) - l,
+                              " [picks=%d trazas=%d H=%d]",
+                              base.npicks, ntr, nh);
+        }
     }
     release_traces(traces, ntr, BPQ_TRACE_MAX);
 

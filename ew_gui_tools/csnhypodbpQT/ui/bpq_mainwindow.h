@@ -19,6 +19,7 @@
 #include <QImage>
 #include <QElapsedTimer>
 #include <QPointF>
+#include <QSet>
 
 #include <atomic>
 
@@ -29,6 +30,7 @@ class BpqEventsModel;
 class BpqOriginsModel;
 class BpqStationsModel;
 class BpqWaveWorker;
+class BpqDbWorker;
 class BpqLocateWorker;
 class QThread;
 class QCheckBox;
@@ -85,8 +87,9 @@ private:
                                                  * la seleccion; en modo busqueda
                                                  * no hace nada salvo force */
     void loadTestArc();       /* BPQ_TEST_ARC=<archivo ARC> (tests/demos) */
-    void buildPoints(const BpqEvent *ev, const QString &keepKey = QString());
-                                            /* soluciones -> CsnhypodbpMapPt[] */    void refreshPanels();                   /* mapa/perfil: contexto + auto-encuadre */
+    void buildPoints(const BpqEvent *ev, const QString &keepKey = QString(),
+                     bool resetView = true);
+    void refreshPanels();                   /* mapa/perfil: contexto + auto-encuadre */
     void refreshStations(const BpqEvent *ev, bool forceFetch = false); /* tabla + ondas */
     void fetchTraces(const CsnhypodbpSolution *sol); /* ondas de las picadas */
     void buildTraceRows(const CsnhypodbpStaRow *base); /* canales de UNA estacion */
@@ -121,6 +124,8 @@ private:
     int  applySearch(double t0, double t1, int maxEvents, QString *err);
     int  applySearchEx(const BpqSearchParams &params, QString *err);
     void clearSearch();                      /* vuelve a vivo + historial */
+    void onDbSearchFinished(quint64 job, BpqEvents *store, const QString &err);
+    void onDbRecentFinished(quint64 job, BpqEvents *store, const QString &err);
     void updateSearchBanner(int count);
     void openOverlayLayers();
     void pickColour(const QString &title, int isS, int origin);
@@ -211,6 +216,8 @@ private:
     ewguiqt::SortProxy *m_magProxy = nullptr;
     QString          m_selKey;
     QString          m_selEventKey;   /* identidad estable del evento mostrado */
+    QString          m_refreshOrigKey;/* origen elegido antes de refreshFromStore */
+    bool             m_refreshKeepOrig = false;
     /* Origen fijado (fase 7): solo cambia fijando otro; manda en Procesar. */
     BpqPin           m_pin{};
     const BpqEvent  *m_pinEvent = nullptr;
@@ -221,8 +228,8 @@ private:
     BpqMap          *m_map = nullptr;
     BpqMapCtx        m_mapCtx{};
     BpqProfileCtx    m_profCtx{};
-    CsnhypodbpMapPt  m_pts[64];
-    int              m_ptSol[64];      /* solucion del store de cada punto */
+    QVector<CsnhypodbpMapPt> m_pts;
+    QVector<int>             m_ptSol;  /* solucion del store de cada punto (-1 = candidata) */
     int              m_npts = 0;
     int              m_pref = -1;
     /* Una vez que el usuario hace zoom/paneo se respeta su vista hasta que
@@ -235,6 +242,11 @@ private:
     BpqWave         *m_wave = nullptr;   /* store/SDS (fase 3) */
     BpqStations     *m_staCat = nullptr; /* catalogo de estaciones (StaFile) */
     BpqDb           *m_db = nullptr;     /* base hipocentral (historial/busqueda) */
+    QThread         *m_dbThread = nullptr;
+    BpqDbWorker     *m_dbWorker = nullptr;
+    quint64          m_dbJob = 0;
+    int              m_dbSearchMax = 0;
+    QSet<QString>    m_noDataStas;       /* estaciones confirmadas sin muestras */
     double           m_searchFrom = 0.0;
     double           m_searchTo = 0.0;
     bool             m_searchMode = false;
@@ -353,7 +365,8 @@ private:
     QByteArray                m_magStaLabel; /* `sta` estable para el canvas */
     BpqMagCtx                 m_magCtx{};
     int                       m_magKind = 0;
-    CsnhypodbpMagStaStore     m_magSta;        /* TYPE_MAGNITUDE por estacion */
+    BpqMagStaCache            m_magSta;        /* TYPE_MAGNITUDE por estacion (128 LRU) */
+    QString                   m_candMww;       /* Mww calculada para el evento actual */
     int                       m_magDragGrab = 0;
     double                    m_magDragX = 0.0;      /* px de dispositivo */
     double                    m_magDragPressT = 0.0;

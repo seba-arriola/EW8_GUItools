@@ -226,8 +226,20 @@ int bpq_rings_drain(BpqRings *r, BpqArcFn arc, BpqMagFn mag, BpqPickFn pick,
 
 int bpq_rings_heartbeat(BpqRings *r, double now_epoch)
 {
+    char     msg[64];
+    MSG_LOGO logo;
+    int      n;
+
     if (!r) return 0;
-    return ewgui_heartbeat_due(&r->hb, now_epoch, r->cfg.heartbeat_s);
+    if (!ewgui_heartbeat_due(&r->hb, now_epoch, r->cfg.heartbeat_s))
+        return 0;
+    n = snprintf(msg, sizeof(msg), "%ld %d\n", (long)now_epoch, r->pid);
+    if (n <= 0 || (size_t)n >= sizeof(msg)) return -1;
+    logo.instid = r->instid;
+    logo.mod    = r->modid;
+    logo.type   = r->type_hb;
+    if (!r->in.attached) return -1;
+    return (ewgui_ring_put(&r->in, &logo, (long)n, msg) == PUT_OK) ? 1 : -1;
 }
 
 int bpq_rings_should_quit(BpqRings *r)

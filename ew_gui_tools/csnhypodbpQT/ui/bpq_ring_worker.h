@@ -15,6 +15,7 @@
 
 #include <QObject>
 #include <QString>
+#include <QVector>
 
 #include "bpq_capi.h"
 
@@ -47,6 +48,10 @@ public:
     void deliverMag(const BpqMagMsg *m);
     void deliverPick(const CsnhypodbpTracePick *p);
 
+    /* Picadas capturadas de InRingPick dentro de [t0, t1] (PickCaptureWindowSec). */
+    void capturedPicks(double t0, double t1,
+                       QVector<CsnhypodbpTracePick> *out) const;
+
 signals:
     void eventsChanged();
     void magReceived(const BpqMagMsg &m);
@@ -69,6 +74,8 @@ private:
     bool       m_warned_capacity = false;
     bool       m_warned_error = false;
     bool       m_searchMode = false;   /* vista bloqueada por una busqueda */
+    QVector<CsnhypodbpTracePick> m_capPicks;
+    int        m_capHead = 0;
 };
 
 #endif /* BPQ_RING_WORKER_H */

@@ -18,6 +18,9 @@
 #include <QString>
 #include <QVector>
 
+#include <array>
+#include <atomic>
+
 #include "bpq_capi.h"
 #include "bpq_wave_worker.h"     /* BpqFetchReq */
 
@@ -42,18 +45,21 @@ public:
                 int autoOn, int manualOn, int theoOn,
                 double fixDepthKm, const QByteArray &locator,
                 const QVector<BpqFetchReq> &req,
-                const QVector<CsnhypodbpMagOvrRow> &ovr, unsigned kindMask);
+                const QVector<CsnhypodbpMagOvrRow> &ovr, unsigned kindMask,
+                const std::array<BpqMagGate, BPQ_MAG_KINDS> &gates);
 
     /* SOLO magnitudes (boton `calculate` de la sub-pestana): baja el mismo trace
      * y corre csnmags con las ventanas ajustadas (`ovr`), sin tocar la solucion.
      * `kindMask` elige que magnitudes llevan ventana ajustada (0 = las cuatro). */
     void runMagJob(quint64 jobId, const CsnhypodbpSolution &base,
                    const QVector<BpqFetchReq> &req,
-                   const QVector<CsnhypodbpMagOvrRow> &ovr, int kindMask);
+                   const QVector<CsnhypodbpMagOvrRow> &ovr, int kindMask,
+                   const std::array<BpqMagGate, BPQ_MAG_KINDS> &gates);
 
     /* Se llama DIRECTO desde el hilo GUI: mientras runJob bloquea el bucle de
      * eventos del worker, una conexion en cola no se atenderia nunca. */
-    void requestCancel() { m_cancel = 1; }
+    void resetCancel()   { m_cancel.store(0); m_cCancel = 0; }
+    void requestCancel() { m_cancel.store(1); m_cCancel = 1; }
 
 signals:
     /* `out` es del receptor (delete). `ok` = 0 si no hubo solucion y `err` trae
@@ -70,7 +76,8 @@ private:
     const BpqConfig   *m_cfg;
     const BpqStations *m_st;
     BpqWaveCache      *m_cache;
-    volatile int       m_cancel;
+    std::atomic<int>   m_cancel{0};
+    volatile int       m_cCancel = 0;
 };
 
 #endif /* BPQ_LOCATE_WORKER_H */

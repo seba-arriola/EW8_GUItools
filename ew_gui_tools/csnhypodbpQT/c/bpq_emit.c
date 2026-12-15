@@ -25,29 +25,27 @@ int bpq_pick_msg_format(char *out, size_t n, unsigned char type,
                         const char *sta, const char *chan, const char *net,
                         const char *loc, char phase, double t, char pref)
 {
-    char ts[32];
+    char ts[48];
     time_t sec = (time_t)t;
     double frac = t - (double)sec;
-    struct tm *tm;
+    struct tm tmbuf;
     int ms;
 
     if (!out || n == 0 || !sta || !chan) return -1;
     out[0] = '\0';
 
-    tm = gmtime(&sec);
-    if (!tm) return -1;
+    if (!gmtime_r(&sec, &tmbuf)) return -1;
     if (frac < 0.0) frac = 0.0;
     ms = (int)(frac * 1000.0 + 0.5);
     if (ms >= 1000) {
         ms -= 1000;
         sec += 1;
-        tm = gmtime(&sec);
+        if (!gmtime_r(&sec, &tmbuf)) return -1;
     }
-    if (!tm) return -1;
 
     snprintf(ts, sizeof(ts), "%04d%02d%02d%02d%02d%02d.%03d",
-             tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday,
-             tm->tm_hour, tm->tm_min, tm->tm_sec, ms);
+             tmbuf.tm_year + 1900, tmbuf.tm_mon + 1, tmbuf.tm_mday,
+             tmbuf.tm_hour, tmbuf.tm_min, tmbuf.tm_sec, ms);
 
     snprintf(out, n, "%d %d %d %d %s.%s.%s.%s ?0 %s 0 0 0 %c M %c\n",
              (int)type, (int)mod, (int)inst, seq, sta, chan,

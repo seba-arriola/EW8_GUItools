@@ -252,6 +252,56 @@ int main(void)
         CK(bpq_tt_theo_prepare(&tt, sol.lat, sol.lon, sol.depth) == 0);
     }
 
+    /* --- B8: multibanda en StaFile (dedup + idx real por banda) + fuera de StaFile --- */
+    {
+        const char *mb_path = "/tmp/bpq_test_mb_sta.txt";
+        FILE *f = fopen(mb_path, "w");
+        BpqConfig mb_cfg;
+        BpqStations *mb_cat;
+        CsnhypodbpStaRow mb_rows[16], ch_rows[16];
+        char ch_names[16][8];
+        CsnhypodbpSolution mb_sol;
+        int nm, nc;
+
+        CK(f != NULL);
+        if (f) {
+            fprintf(f, "MT01 C HHZ -- -30.00000 -70.00000 1000.0 1.0e+09\n");
+            fprintf(f, "MT01 C HNZ 10 -30.00000 -70.00000 1000.0 1.0e+09\n");
+            fclose(f);
+        }
+        memset(&mb_cfg, 0, sizeof(mb_cfg));
+        snprintf(mb_cfg.sta_file, sizeof(mb_cfg.sta_file), "%s", mb_path);
+        mb_cat = bpq_stations_open(&mb_cfg, err, sizeof(err));
+        CK(mb_cat != NULL && bpq_stations_count(mb_cat) == 2);
+
+        memset(&mb_sol, 0, sizeof(mb_sol));
+        mb_sol.lat = -30.0; mb_sol.lon = -70.0; mb_sol.depth = 30.0; mb_sol.otime = 1000000.0;
+        mb_sol.npicks = 2;
+        set_pick(&mb_sol.picks[0], "MT01", 'P', 0, 1000005.0, 0.1);
+        set_pick(&mb_sol.picks[1], "XNEW", 'P', 1, 1000008.0, -0.2);
+
+        nm = bpq_stations_build(mb_cat, &mb_sol, mb_rows, 16);
+        CK(nm == 2); /* MT01 deduplicada + XNEW fuera de StaFile */
+        CK(strcmp(mb_rows[0].sta, "MT01") == 0);
+        CK(strcmp(mb_rows[1].sta, "XNEW") == 0);
+        CK(!isfinite(mb_rows[1].dist_km));
+        CK(mb_rows[1].idx >= bpq_stations_count(mb_cat));
+        CK(mb_rows[1].p.present == 1 && mb_rows[1].p.origin == 'M');
+
+        nc = bpq_stations_chan_rows(mb_cat, "MT01", "HH HN", "Z N E",
+                                    &mb_rows[0], ch_rows, ch_names, 16);
+        CK(nc == 6);
+        {
+            const char *net = NULL, *ch = NULL, *loc = NULL;
+            CK(bpq_stations_scnl(mb_cat, ch_rows[0].idx, NULL, &net, &ch, &loc) == 1);
+            CK(strcmp(loc, "--") == 0);
+            CK(bpq_stations_scnl(mb_cat, ch_rows[3].idx, NULL, &net, &ch, &loc) == 1);
+            CK(strcmp(loc, "10") == 0);
+        }
+        bpq_stations_close(mb_cat);
+        remove(mb_path);
+    }
+
     bpq_stations_close(cat);
     remove(path);
     printf("== stations checks=%d fallas=%d ==\n", g_checks, g_fail);

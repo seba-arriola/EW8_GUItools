@@ -86,6 +86,8 @@ static int run_gui(QApplication &app, const QStringList &args)
         std::fprintf(stderr, "csnhypodbpQT: %s\n", err);
         return 1;
     }
+    if (!mode || !mode[0])
+        bpq_log_init(cfg->logfile);
     /* P teorica: sin el modelo cargado no hay ancla para las estaciones sin
      * picada M/A y la tabla de magnitudes se queda sin ventanas. Se avisa y
      * se sigue (la GUI no muere por un recurso opcional). */

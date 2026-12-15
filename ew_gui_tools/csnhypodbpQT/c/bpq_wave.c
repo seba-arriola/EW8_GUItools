@@ -58,10 +58,12 @@ long bpq_trace2_decode(const char *buf, long len, double t0,
     while (ptr + (long)sizeof(TRACE2_HEADER) <= end) {
         const TRACE2_HEADER *trh = (const TRACE2_HEADER *)ptr;
         const char *dptr;
+        double pkt_rate;
         int dsize, s;
 
         if (trh->nsamp < 0 || trh->nsamp > 500000 || trh->samprate <= 0.0) break;
-        if (rate <= 0.0) rate = trh->samprate;
+        pkt_rate = trh->samprate;
+        if (rate <= 0.0) rate = pkt_rate;
         dsize = (trh->datatype[1] == '2') ? 2 : 4;
         dptr = ptr + sizeof(TRACE2_HEADER);
         if (dptr + (long)trh->nsamp * dsize > end) break;
@@ -70,8 +72,8 @@ long bpq_trace2_decode(const char *buf, long len, double t0,
             double x = (dsize == 4)
                            ? (double)*(const int32_t *)(dptr + (long)s * 4)
                            : (double)*(const int16_t *)(dptr + (long)s * 2);
-            double ts = trh->starttime + ((rate > 0.0) ? (double)s / rate : 0.0);
-            long k = (long)((ts - t0) * rate + 0.5);
+            double ts = trh->starttime + (double)s / pkt_rate;
+            long k = (long)floor((ts - t0) * rate + 0.5);
 
             if (k >= 0 && k < cap) {
                 out[k] = (int32_t)x;
@@ -83,6 +85,29 @@ long bpq_trace2_decode(const char *buf, long len, double t0,
 
     if (rate_inout) *rate_inout = rate;
     return used;
+}
+
+/* Escaneo rapido de cabeceras TRACE2 para conocer la tasa real antes de alojar
+ * el buffer (evita truncar canales de 250/500 Hz en la ruta SDS). */
+static double trace2_max_rate(const char *buf, long len)
+{
+    const char *ptr = buf, *end = buf + len;
+    double best = 0.0;
+
+    if (!buf || len < (long)sizeof(TRACE2_HEADER)) return 200.0;
+    while (ptr + (long)sizeof(TRACE2_HEADER) <= end) {
+        const TRACE2_HEADER *trh = (const TRACE2_HEADER *)ptr;
+        int dsize;
+
+        if (trh->nsamp < 0 || trh->nsamp > 500000 || trh->samprate <= 0.0) break;
+        if (trh->samprate > best && trh->samprate <= 5000.0)
+            best = trh->samprate;
+        dsize = (trh->datatype[1] == '2') ? 2 : 4;
+        if (ptr + (long)sizeof(TRACE2_HEADER) + (long)trh->nsamp * dsize > end)
+            break;
+        ptr += sizeof(TRACE2_HEADER) + (long)trh->nsamp * dsize;
+    }
+    return (best > 0.0) ? best : 200.0;
 }
 
 /* --- ciclo de vida -------------------------------------------------------- */
@@ -173,8 +198,8 @@ BpqTrace *bpq_wave_fetch(BpqWave *w, const BpqConfig *cfg,
         sds_rc = csnhypodbp_sds_fetch(sta, net, chan, loc, t0, t1, &raw, &len);
         pthread_mutex_unlock(&g_sds_fetch_mu);
         if (sds_rc > 0 && raw && len > 0) {
-            /* Techo de 200 Hz: el decode recorta solo contra la capacidad. */
-            const long cap = (long)((seconds + 2.0) * 200.0) + 64;
+            const double max_rate = trace2_max_rate(raw, len);
+            const long cap = (long)((seconds + 2.0) * max_rate) + 64;
             double rate = 0.0;
             long n;
 

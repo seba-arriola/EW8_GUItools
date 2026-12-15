@@ -31,25 +31,30 @@ struct BpqDb {
 
 /* --- utilidades ---------------------------------------------------------- */
 
-/* "YYYY-MM-DD HH:MM:SS" o ISO con 'T' (UTC) -> epoch. */
+/* "YYYY-MM-DD HH:MM:SS[.ffffff]" o ISO con 'T' (UTC) -> epoch con fraccion. */
 static double iso_epoch(const char *iso)
 {
-    int Y = 0, M = 0, D = 0, h = 0, m = 0, s = 0;
+    int Y = 0, M = 0, D = 0, h = 0, m = 0;
+    double sec = 0.0;
+    int n, isec;
     struct tm tmv;
 
     if (!iso || !iso[0]) return 0.0;
-    if (sscanf(iso, "%d-%d-%d%*[T ]%d:%d:%d", &Y, &M, &D, &h, &m, &s) < 3)
-        return 0.0;
+    n = sscanf(iso, "%d-%d-%d%*[T ]%d:%d:%lf", &Y, &M, &D, &h, &m, &sec);
+    if (n < 3) return 0.0;
     if (M < 1 || M > 12 || D < 1 || D > 31) return 0.0;
+    if (h < 0 || h > 23 || m < 0 || m > 59 || sec < 0.0 || sec >= 61.0)
+        return 0.0;
 
+    isec = (int)floor(sec);
     memset(&tmv, 0, sizeof(tmv));
     tmv.tm_year = Y - 1900;
     tmv.tm_mon = M - 1;
     tmv.tm_mday = D;
     tmv.tm_hour = h;
     tmv.tm_min = m;
-    tmv.tm_sec = s;
-    return (double)timegm(&tmv);
+    tmv.tm_sec = isec;
+    return (double)timegm(&tmv) + (sec - (double)isec);
 }
 
 int bpq_db_parse_utc(const char *txt, double *epoch)
@@ -73,22 +78,46 @@ int bpq_db_fmt_utc(double epoch, char *out, size_t n)
     return (out[0] != '\0') ? 0 : -1;
 }
 
-/* Canal "NET.STA.LOC.CHAN" -> STA (2.o campo), que es lo que empareja statable. */
-static void nslco_sta(const char *nslco, char *out, size_t n)
+/* Canal "NET.STA.LOC.CHAN" -> p->net, p->sta, p->loc ("--" -> ""), p->chan. */
+static void nslco_parse(const char *nslco, CsnhypodbpPick *p)
 {
-    const char *a, *b;
+    const char *d1, *d2, *d3, *d4;
+    size_t len;
 
-    if (!out || n == 0) return;
-    out[0] = '\0';
-    if (!nslco) return;
-    a = strchr(nslco, '.');
-    if (!a) return;
-    a++;
-    b = strchr(a, '.');
-    if (!b) b = a + strlen(a);
-    if ((size_t)(b - a) >= n) b = a + n - 1;
-    memcpy(out, a, (size_t)(b - a));
-    out[b - a] = '\0';
+    if (!nslco || !p) return;
+    d1 = strchr(nslco, '.');
+    if (!d1) {
+        snprintf(p->sta, sizeof(p->sta), "%.*s", (int)sizeof(p->sta) - 1, nslco);
+        return;
+    }
+    len = (size_t)(d1 - nslco);
+    if (len >= sizeof(p->net)) len = sizeof(p->net) - 1;
+    memcpy(p->net, nslco, len);
+    p->net[len] = '\0';
+
+    d2 = strchr(d1 + 1, '.');
+    if (!d2) {
+        snprintf(p->sta, sizeof(p->sta), "%.*s", (int)sizeof(p->sta) - 1, d1 + 1);
+        return;
+    }
+    len = (size_t)(d2 - (d1 + 1));
+    if (len >= sizeof(p->sta)) len = sizeof(p->sta) - 1;
+    memcpy(p->sta, d1 + 1, len);
+    p->sta[len] = '\0';
+
+    d3 = strchr(d2 + 1, '.');
+    if (!d3) return;
+    len = (size_t)(d3 - (d2 + 1));
+    if (len >= sizeof(p->loc)) len = sizeof(p->loc) - 1;
+    memcpy(p->loc, d2 + 1, len);
+    p->loc[len] = '\0';
+    if (strcmp(p->loc, "--") == 0) p->loc[0] = '\0';
+
+    d4 = strchr(d3 + 1, '.');
+    len = d4 ? (size_t)(d4 - (d3 + 1)) : strlen(d3 + 1);
+    if (len >= sizeof(p->chan)) len = sizeof(p->chan) - 1;
+    memcpy(p->chan, d3 + 1, len);
+    p->chan[len] = '\0';
 }
 
 /* --- ciclo de vida ------------------------------------------------------- */
@@ -140,9 +169,37 @@ int bpq_db_available(const BpqDb *db)
 
 /* --- origenes -> soluciones ---------------------------------------------- */
 
-/* Rellena `sol` con una fila de `origin` y le cuelga sus picadas. */
+/* Convierte filas SQL de picadas a CsnhypodbpPick. */
+static int query_origin_picks(EwGuiDb *db, const char *origin_id,
+                              CsnhypodbpPick *out, int max)
+{
+    EwGuiPickRow *pk = NULL;
+    int npk = 0, k, count = 0;
+
+    if (!db || !origin_id || !origin_id[0] || !out || max <= 0) return 0;
+    if (ewguidb_query_picks(db, origin_id, &pk, &npk) >= 0 && pk) {
+        for (k = 0; k < npk && count < max; k++) {
+            CsnhypodbpPick *p = &out[count];
+
+            memset(p, 0, sizeof(*p));
+            nslco_parse(pk[k].channel, p);
+            if (!p->sta[0]) continue;
+            p->phase = (pk[k].phase[0] == 'S' || pk[k].phase[0] == 's') ? 'S' : 'P';
+            p->t_pick = iso_epoch(pk[k].pick_time);
+            p->residual = pk[k].residual;   /* columna uncertainty */
+            p->manual = (strncmp(pk[k].pick_status, "manual", 6) == 0) ? 1 : 0;
+            count++;
+        }
+    }
+    ewguidb_rows_free(pk);
+    return count;
+}
+
+/* Rellena `sol` con una fila de `origin`; si `load_picks` es 0 se difiere la
+ * consulta de picadas hasta que el analista seleccione ese origen secundario. */
 static void sol_from_origin(BpqDb *d, const char *event_id,
-                            const EwGuiOriginRow *o, CsnhypodbpSolution *sol)
+                            const EwGuiOriginRow *o, int load_picks,
+                            CsnhypodbpSolution *sol)
 {
     char ev[64] = "";
     int mod = 0, confirmed = 0;
@@ -167,29 +224,13 @@ static void sol_from_origin(BpqDb *d, const char *event_id,
     sol->gap = (int)(o->azimuthal_gap + 0.5);
     snprintf(sol->origin_id, sizeof(sol->origin_id), "%s", o->origin_id);
 
-    if (d->db) {
-        EwGuiPickRow *pk = NULL;
-        int npk = 0, k;
-
-        if (ewguidb_query_picks(d->db, o->origin_id, &pk, &npk) >= 0 && pk) {
-            for (k = 0; k < npk && sol->npicks < CSNHYPODBP_MAX_PICKS; k++) {
-                CsnhypodbpPick *p = &sol->picks[sol->npicks];
-
-                memset(p, 0, sizeof(*p));
-                nslco_sta(pk[k].channel, p->sta, sizeof(p->sta));
-                if (!p->sta[0]) continue;
-                p->phase = (pk[k].phase[0] == 'S' || pk[k].phase[0] == 's') ? 'S' : 'P';
-                p->t_pick = iso_epoch(pk[k].pick_time);
-                p->residual = pk[k].residual;   /* columna uncertainty */
-                p->manual = (strncmp(pk[k].pick_status, "manual", 6) == 0) ? 1 : 0;
-                sol->npicks++;
-            }
-        }
-        ewguidb_rows_free(pk);
-    }
+    if (load_picks && d->db)
+        sol->npicks = query_origin_picks(d->db, o->origin_id, sol->picks,
+                                         CSNHYPODBP_MAX_PICKS);
 }
 
-static int load_event_ids(BpqDb *d, const char *const *ids, int nids,
+static int load_event_ids(BpqDb *d, const char *const *ids,
+                          const char *const *pref_oids, int nids,
                           BpqEvents *store)
 {
     int i, added = 0;
@@ -198,19 +239,33 @@ static int load_event_ids(BpqDb *d, const char *const *ids, int nids,
 
     for (i = 0; i < nids; i++) {
         EwGuiOriginRow *ors = NULL;
-        int no = 0, j;
+        int no = 0, j, pref_j = -1;
+        const char *poid = (pref_oids && pref_oids[i]) ? pref_oids[i] : "";
 
         if (ewguidb_query_origins(d->db, ids[i], &ors, &no) < 0 || !ors) {
             ewguidb_rows_free(ors);
             continue;
         }
+        /* Solo el origen preferido (o el primero si no viene preferred_origin_id)
+         * descarga sus picadas en la carga masiva; el resto se carga bajo
+         * demanda al seleccionarlo (bpq_db_ensure_origin_picks). */
+        if (poid[0]) {
+            for (j = 0; j < no; j++) {
+                if (strcmp(ors[j].origin_id, poid) == 0) {
+                    pref_j = j;
+                    break;
+                }
+            }
+        }
+        if (pref_j < 0 && no > 0) pref_j = 0;
+
         for (j = 0; j < no; j++) {
             CsnhypodbpSolution sol;
             EwGuiMagRow *mg = NULL;
             int nm = 0, k;
             double created;
 
-            sol_from_origin(d, ids[i], &ors[j], &sol);
+            sol_from_origin(d, ids[i], &ors[j], (j == pref_j) ? 1 : 0, &sol);
             /* La hora de creacion vive en `origin`, no en el ARC: sin esto la
              * GUI sellaba time(NULL) y todas las filas de una carga coincidian. */
             created = iso_epoch(ors[j].creation_time);
@@ -235,12 +290,16 @@ static int load_event_ids(BpqDb *d, const char *const *ids, int nids,
                     m.qid = sol.qid;
                     m.mod = sol.mod;
                     m.version = sol.version;
+                    m.has_version = 1;
                     m.value = mg[k].magnitude_value;
                     m.nsta = mg[k].station_count;
-                    snprintf(m.type, sizeof(m.type), "%s", mg[k].magnitude_type);
-                    snprintf(m.algorithm, sizeof(m.algorithm), "%s",
+                    snprintf(m.type, sizeof(m.type), "%.*s",
+                             (int)sizeof(m.type) - 1, mg[k].magnitude_type);
+                    snprintf(m.algorithm, sizeof(m.algorithm), "%.*s",
+                             (int)sizeof(m.algorithm) - 1,
                              mg[k].calculation_method);
-                    (void)bpq_events_feed_mag_event(store, &m, ids[i]);
+                    (void)bpq_events_feed_origin_mag(store, ids[i],
+                                                     ors[j].origin_id, &m);
                 }
             }
             ewguidb_rows_free(mg);
@@ -250,6 +309,24 @@ static int load_event_ids(BpqDb *d, const char *const *ids, int nids,
     return added;
 }
 
+int bpq_db_ensure_origin_picks(BpqDb *db, BpqEvents *store,
+                               const BpqEvent *ev, int sol_idx)
+{
+    const CsnhypodbpSolution *sol;
+    CsnhypodbpPick tmp[CSNHYPODBP_MAX_PICKS];
+    int n;
+
+    if (!db || !db->db || !store || !ev || sol_idx < 0) return 0;
+    sol = bpq_event_sol(ev, sol_idx);
+    if (!sol || sol->npicks > 0 || !sol->origin_id[0]) return 0;
+    n = query_origin_picks(db->db, sol->origin_id, tmp, CSNHYPODBP_MAX_PICKS);
+    if (n > 0) {
+        if (bpq_events_set_sol_picks(store, ev, sol_idx, tmp, n) != 0)
+            return -1;
+    }
+    return n;
+}
+
 /* --- historial y busqueda ------------------------------------------------ */
 
 int bpq_db_load_recent(BpqDb *db, const BpqConfig *cfg, BpqEvents *store,
@@ -257,6 +334,7 @@ int bpq_db_load_recent(BpqDb *db, const BpqConfig *cfg, BpqEvents *store,
 {
     EwGuiEventRow *ev = NULL;
     const char **ids = NULL;
+    const char **prefs = NULL;
     int n = 0, i, added = 0;
 
     (void)cfg;
@@ -273,13 +351,20 @@ int bpq_db_load_recent(BpqDb *db, const BpqConfig *cfg, BpqEvents *store,
     if (n > 60) n = 60;   /* tope de arranque: 2 consultas por evento */
 
     ids = (const char **)calloc((size_t)n, sizeof(*ids));
-    if (!ids) {
+    prefs = (const char **)calloc((size_t)n, sizeof(*prefs));
+    if (!ids || !prefs) {
+        free(ids);
+        free(prefs);
         ewguidb_rows_free(ev);
         return 0;
     }
-    for (i = 0; i < n; i++) ids[i] = ev[i].event_id;
-    added = load_event_ids(db, ids, n, store);
+    for (i = 0; i < n; i++) {
+        ids[i] = ev[i].event_id;
+        prefs[i] = ev[i].preferred_origin_id;
+    }
+    added = load_event_ids(db, ids, prefs, n, store);
     free(ids);
+    free(prefs);
     ewguidb_rows_free(ev);
     return added;
 }
@@ -290,6 +375,7 @@ int bpq_db_search_ex(BpqDb *db, const BpqConfig *cfg, BpqEvents *store,
     EwGuiSearchFilter f;
     EwGuiMapEvent *ev = NULL;
     const char **ids = NULL;
+    const char **prefs = NULL;
     char iso_min[40], iso_max[40];
     int n = 0, i, added = 0;
 
@@ -341,13 +427,20 @@ int bpq_db_search_ex(BpqDb *db, const BpqConfig *cfg, BpqEvents *store,
     }
 
     ids = (const char **)calloc((size_t)n, sizeof(*ids));
-    if (!ids) {
+    prefs = (const char **)calloc((size_t)n, sizeof(*prefs));
+    if (!ids || !prefs) {
+        free(ids);
+        free(prefs);
         ewguidb_rows_free(ev);
         return 0;
     }
-    for (i = 0; i < n; i++) ids[i] = ev[i].event_id;
-    added = load_event_ids(db, ids, n, store);
+    for (i = 0; i < n; i++) {
+        ids[i] = ev[i].event_id;
+        prefs[i] = ev[i].origin_id;
+    }
+    added = load_event_ids(db, ids, prefs, n, store);
     free(ids);
+    free(prefs);
     ewguidb_rows_free(ev);
     return added;
 }

@@ -27,6 +27,101 @@
 #define MAG_BOTTOM  8.0
 #define MAG_HANDLE 16.0   /* = CSNHYPODBP_MAG_HANDLE_H */
 
+/* Cache ligera de CsnhypodbpMagView procesados para que el arrastre de t0..t1
+ * (que conserva view_t0/view_span, traza y tipo) haga 0 ms de DSP por frame. */
+#define MAGVIEW_CACHE_SLOTS 8
+
+typedef struct {
+    int                     valid;
+    unsigned                stamp;
+    const BpqTrace         *tr;
+    long                    tr_n;
+    double                  tr_t0;
+    double                  tr_rate;
+    int32_t                 s_first, s_mid, s_last;
+    int                     kind;
+    const CsnhypodbpMagCfg *cfg;
+    double                  a, span;
+    CsnhypodbpMagView       view;
+} MagViewCacheSlot;
+
+static MagViewCacheSlot g_mv_cache[MAGVIEW_CACHE_SLOTS];
+static unsigned         g_mv_stamp = 0;
+
+static const CsnhypodbpMagView *magview_cached(const BpqTrace *btr, int kind,
+                                               const CsnhypodbpMagCfg *cfg,
+                                               double a, double span)
+{
+    EwGuiTrace *ew;
+    const int32_t *raw = NULL;
+    long n = 0;
+    double t0, rate;
+    int32_t s0 = 0, sm = 0, sl = 0;
+    int i, victim = 0;
+    unsigned oldest = 0xffffffffu;
+
+    if (!btr || !cfg) return NULL;
+    ew = (EwGuiTrace *)bpq_trace_ew(btr);
+    if (!ew) return NULL;
+    n = 0;
+    t0 = 0.0;
+    rate = 0.0;
+    if (bpq_trace_data(btr, &raw, &n, &t0, &rate) && raw && n > 0) {
+        s0 = raw[0];
+        sm = raw[n / 2];
+        sl = raw[n - 1];
+    } else {
+        n = bpq_trace_n(btr);
+        t0 = bpq_trace_t0(btr);
+        rate = bpq_trace_rate(btr);
+    }
+
+    for (i = 0; i < MAGVIEW_CACHE_SLOTS; i++) {
+        MagViewCacheSlot *s = &g_mv_cache[i];
+        if (!s->valid) continue;
+        if (s->tr == btr && s->tr_n == n &&
+            fabs(s->tr_t0 - t0) <= 1e-6 && fabs(s->tr_rate - rate) <= 1e-6 &&
+            s->s_first == s0 && s->s_mid == sm && s->s_last == sl &&
+            s->kind == kind && s->cfg == cfg &&
+            fabs(s->a - a) <= 1e-6 && fabs(s->span - span) <= 1e-6) {
+            s->stamp = ++g_mv_stamp;
+            return &s->view;
+        }
+    }
+
+    for (i = 0; i < MAGVIEW_CACHE_SLOTS; i++) {
+        if (!g_mv_cache[i].valid) { victim = i; break; }
+        if (g_mv_cache[i].stamp < oldest) {
+            oldest = g_mv_cache[i].stamp;
+            victim = i;
+        }
+    }
+    if (g_mv_cache[victim].valid) {
+        csnhypodbp_magview_free(&g_mv_cache[victim].view);
+        g_mv_cache[victim].valid = 0;
+    }
+    csnhypodbp_magview_init(&g_mv_cache[victim].view);
+    if (csnhypodbp_magview_build(&g_mv_cache[victim].view, ew, kind, cfg,
+                                 a, a + span) != 0) {
+        csnhypodbp_magview_free(&g_mv_cache[victim].view);
+        return NULL;
+    }
+    g_mv_cache[victim].valid = 1;
+    g_mv_cache[victim].stamp = ++g_mv_stamp;
+    g_mv_cache[victim].tr = btr;
+    g_mv_cache[victim].tr_n = n;
+    g_mv_cache[victim].tr_t0 = t0;
+    g_mv_cache[victim].tr_rate = rate;
+    g_mv_cache[victim].s_first = s0;
+    g_mv_cache[victim].s_mid = sm;
+    g_mv_cache[victim].s_last = sl;
+    g_mv_cache[victim].kind = kind;
+    g_mv_cache[victim].cfg = cfg;
+    g_mv_cache[victim].a = a;
+    g_mv_cache[victim].span = span;
+    return &g_mv_cache[victim].view;
+}
+
 struct mag_geo {
     double l, r, t, b;    /* area de dibujo (px de dispositivo) */
     double a, span;       /* ventana dibujada: epoch y segundos */
@@ -111,9 +206,11 @@ static void plot_trace(cairo_t *cr, const struct mag_geo *g,
     const double dpr = (c->dpr > 0.0) ? c->dpr : 1.0;
     const double mid = (top + bot) * 0.5, half = (bot - top) * 0.5;
     long i, n = v->n;
-    double maxv = 0.0, gain = (c->y_gain > 0.0) ? c->y_gain : 1.0;
+    double maxv = 0.0, gain = (c->y_gain > 0.0) ? c->y_gain : 1.0, sc;
     long first, last;
-    int started = 0;
+    int ncol = (int)(g->r - g->l);
+
+    if (ncol < 1) ncol = 1;
 
     /* Escala: maximo |muestra| de la ventana visible (los NaN son gaps). */
     first = (long)floor((g->a - v->oldest) * v->rate);
@@ -126,28 +223,70 @@ static void plot_trace(cairo_t *cr, const struct mag_geo *g,
         if (isfinite(val) && fabs(val) > maxv) maxv = fabs(val);
     }
     if (!(maxv > 0.0)) maxv = 1.0;
+    sc = (gain / maxv) * half * 0.85;
 
     cairo_set_source_rgb(cr, 0.05, 0.05, 0.15);
-    cairo_set_line_width(cr, 1.0 * dpr);
-    cairo_new_path(cr);
-    for (i = first; i <= last; i++) {
-        const double val = csnhypodbp_magview_at(v, i);
-        double x, y;
+    if (csnhypodbp_view_use_polyline(g->span, ncol, v->rate)) {
+        int started = 0;
 
-        if (!isfinite(val)) {
-            started = 0;
-            continue;
+        cairo_set_line_width(cr, 1.0 * dpr);
+        cairo_new_path(cr);
+        for (i = first; i <= last; i++) {
+            const double val = csnhypodbp_magview_at(v, i);
+            double x, y;
+
+            if (!isfinite(val)) {
+                started = 0;
+                continue;
+            }
+            x = x_at(g, v->oldest + (double)i / v->rate);
+            y = mid - val * sc;
+            if (!started) {
+                cairo_move_to(cr, x, y);
+                started = 1;
+            } else {
+                cairo_line_to(cr, x, y);
+            }
         }
-        x = x_at(g, v->oldest + (double)i / v->rate);
-        y = mid - (val * gain / maxv) * half * 0.85;
-        if (!started) {
-            cairo_move_to(cr, x, y);
-            started = 1;
-        } else {
-            cairo_line_to(cr, x, y);
+        cairo_stroke(cr);
+    } else {
+        /* Envolvente vertical min/max por columna de pixel (spp >= 2): evita
+         * dibujar >70k segmentos en Ms/Mb sin perder ningun pico. */
+        const double min_half = csnhypodbp_view_min_half(sc, 0.8 * dpr);
+        int col;
+
+        cairo_new_path(cr);
+        for (col = 0; col < ncol; col++) {
+            const double ta = g->a + ((double)col / (double)ncol) * g->span;
+            const double tb = g->a + ((double)(col + 1) / (double)ncol) * g->span;
+            long ka = (long)floor((ta - v->oldest) * v->rate);
+            long kb = (long)ceil((tb - v->oldest) * v->rate);
+            double vmin = 0.0, vmax = 0.0, ytop, ybot;
+            int any = 0;
+
+            if (kb < 0 || ka >= n) continue;
+            if (ka < 0) ka = 0;
+            if (kb >= n) kb = n - 1;
+            if (kb < ka) kb = ka;
+            for (i = ka; i <= kb; i++) {
+                const double val = csnhypodbp_magview_at(v, i);
+                if (!isfinite(val)) continue;
+                if (!any) {
+                    vmin = vmax = val;
+                    any = 1;
+                } else {
+                    if (val < vmin) vmin = val;
+                    if (val > vmax) vmax = val;
+                }
+            }
+            if (!any) continue;
+            ytop = mid - (vmax + min_half) * sc;
+            ybot = mid - (vmin - min_half) * sc;
+            if (ybot <= ytop) continue;
+            cairo_rectangle(cr, g->l + (double)col, ytop, 1.0, ybot - ytop);
         }
+        cairo_fill(cr);
     }
-    cairo_stroke(cr);
 
     /* Linea de cero. */
     cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.25);
@@ -161,6 +300,7 @@ static void draw_strip(cairo_t *cr, const struct mag_geo *g,
                        const BpqMagCtx *c)
 {
     const double dpr = (c->dpr > 0.0) ? c->dpr : 1.0;
+    const double hy = MAG_TITLE * dpr;
     const double hh = MAG_HANDLE * dpr;
     double x0 = g->xa, x1 = g->xb;
     char txt[64];
@@ -176,25 +316,26 @@ static void draw_strip(cairo_t *cr, const struct mag_geo *g,
         cairo_fill(cr);
     }
 
-    /* Handle relleno: ambar si la ventana es la del .d, naranja si es a mano. */
+    /* Handle relleno debajo del titulo: ambar (.d) o naranja (manual). */
     cairo_set_source_rgb(cr, c->touched ? 0.93 : 0.87,
                          c->touched ? 0.62 : 0.80,
                          c->touched ? 0.20 : 0.35);
-    cairo_rectangle(cr, x0, 0.0, x1 - x0 > 0.0 ? x1 - x0 : 1.0, hh);
+    cairo_rectangle(cr, x0, hy, x1 - x0 > 0.0 ? x1 - x0 : 1.0, hh);
     cairo_fill(cr);
     cairo_set_source_rgba(cr, 0.25, 0.18, 0.05, 0.85);
     cairo_set_line_width(cr, 1.0 * dpr);
-    cairo_rectangle(cr, x0 + 0.5, 0.5, (x1 - x0 > 1.0 ? x1 - x0 : 1.0) - 1.0,
+    cairo_rectangle(cr, x0 + 0.5, hy + 0.5,
+                    (x1 - x0 > 1.0 ? x1 - x0 : 1.0) - 1.0,
                     hh - 1.0);
     cairo_stroke(cr);
 
-    /* Bordes de la ventana: lineas verticales de arriba a abajo. */
+    /* Bordes de la ventana: lineas verticales debajo del handle. */
     cairo_set_source_rgba(cr, c->touched ? 0.85 : 0.62,
                           c->touched ? 0.35 : 0.55, 0.05, 0.9);
     cairo_set_line_width(cr, 1.5 * dpr);
-    cairo_move_to(cr, x0, hh);
+    cairo_move_to(cr, x0, hy + hh);
     cairo_line_to(cr, x0, g->b);
-    cairo_move_to(cr, x1, hh);
+    cairo_move_to(cr, x1, hy + hh);
     cairo_line_to(cr, x1, g->b);
     cairo_stroke(cr);
 
@@ -210,9 +351,9 @@ static void draw_strip(cairo_t *cr, const struct mag_geo *g,
     /* Rotulos de los bordes sobre el handle. */
     cairo_set_source_rgb(cr, 0.15, 0.10, 0.02);
     snprintf(txt, sizeof(txt), "%+.0f", c->t0);
-    label(cr, x0 + 2.0 * dpr, hh - 4.0 * dpr, txt, 9.0 * dpr);
+    label(cr, x0 + 2.0 * dpr, hy + hh - 4.0 * dpr, txt, 9.0 * dpr);
     snprintf(txt, sizeof(txt), "%+.0f", c->t1);
-    label(cr, x1 - 22.0 * dpr, hh - 4.0 * dpr, txt, 9.0 * dpr);
+    label(cr, x1 - 22.0 * dpr, hy + hh - 4.0 * dpr, txt, 9.0 * dpr);
 }
 
 void bpq_mag_draw(cairo_t *cr, int w, int h, const BpqMagCtx *c)
@@ -283,8 +424,7 @@ void bpq_mag_draw(cairo_t *cr, int w, int h, const BpqMagCtx *c)
             const double top = g.t + i * row_h;
             const double bot = top + row_h;
             const double yc = (top + bot) * 0.5;
-            CsnhypodbpMagView v;
-            EwGuiTrace *tr;
+            const CsnhypodbpMagView *v;
 
             if (i > 0) {
                 cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.12);
@@ -312,21 +452,18 @@ void bpq_mag_draw(cairo_t *cr, int w, int h, const BpqMagCtx *c)
                 }
             }
 
-            tr = (EwGuiTrace *)bpq_trace_ew(mt ? mt->tr : NULL);
-            csnhypodbp_magview_init(&v);
-            if (!tr || csnhypodbp_magview_build(&v, tr, c->kind, c->magcfg,
-                                                g.a, g.a + g.span) != 0) {
+            v = magview_cached(mt ? mt->tr : NULL, c->kind, c->magcfg, g.a,
+                               g.span);
+            if (!v) {
                 cairo_set_source_rgb(cr, 0.45, 0.45, 0.45);
                 label(cr, g.l + 8.0 * dpr, yc, "sin traza", 10.0 * dpr);
-                csnhypodbp_magview_free(&v);
                 continue;
             }
             cairo_save(cr);
             cairo_rectangle(cr, g.l, top, g.r - g.l, row_h);
             cairo_clip(cr);
-            plot_trace(cr, &g, c, &v, top, bot);
+            plot_trace(cr, &g, c, v, top, bot);
             cairo_restore(cr);
-            csnhypodbp_magview_free(&v);
         }
     }
 
@@ -361,7 +498,9 @@ void bpq_mag_draw_axis(cairo_t *cr, int w, int h, const BpqMagCtx *c)
 
 int bpq_mag_hit(const BpqMagCtx *c, int w, int h, double mx, double my,
                 int *grab, double *t_at)
-{    const double dpr = (c && c->dpr > 0.0) ? c->dpr : 1.0;
+{
+    const double dpr = (c && c->dpr > 0.0) ? c->dpr : 1.0;
+    const double my_log = my / dpr;
     struct mag_geo g;
     CsnhypodbpMagGrab gr;
 
@@ -373,9 +512,10 @@ int bpq_mag_hit(const BpqMagCtx *c, int w, int h, double mx, double my,
     gr = csnhypodbp_magmarks_grab(mx, g.xa, g.xb, 5.0 * dpr);
     if (gr == CSNHYPODBP_MAGG_NONE) return 0;
     /* Los bordes verticales se agarran en TODA la altura (es lo que anuncia
-     * `bpq_mag_hover` con SizeHor). El interior solo desde el handle: por
-     * debajo de el no hay accion para no mover la franja sin querer. */
-    if (gr == CSNHYPODBP_MAGG_BOTH && !csnhypodbp_magmarks_handle_hit(my, 0.0))
+     * `bpq_mag_hover` con SizeHor). El interior solo desde el handle (debajo
+     * del titulo): por fuera de el no hay accion para no mover sin querer. */
+    if (gr == CSNHYPODBP_MAGG_BOTH &&
+        !csnhypodbp_magmarks_handle_hit(my_log, MAG_TITLE))
         return 0;
     if (grab) *grab = (int)gr;
     if (t_at) *t_at = time_at(&g, mx);
@@ -385,6 +525,7 @@ int bpq_mag_hit(const BpqMagCtx *c, int w, int h, double mx, double my,
 int bpq_mag_hover(const BpqMagCtx *c, int w, int h, double mx, double my)
 {
     const double dpr = (c && c->dpr > 0.0) ? c->dpr : 1.0;
+    const double my_log = my / dpr;
     struct mag_geo g;
     CsnhypodbpMagGrab gr;
 
@@ -393,11 +534,12 @@ int bpq_mag_hover(const BpqMagCtx *c, int w, int h, double mx, double my)
     if (!g.ok) return BPQ_MAG_HOVER_NONE;
     gr = csnhypodbp_magmarks_grab(mx, g.xa, g.xb, 5.0 * dpr);
     if (gr == CSNHYPODBP_MAGG_NONE) return BPQ_MAG_HOVER_NONE;
-    /* El handle de arriba mueve la franja; los bordes verticales la redimensionan.
-     * Dentro de la franja y fuera del handle no hay accion: sin cursor especial. */
-    if (csnhypodbp_magmarks_handle_hit(my, 0.0)) return BPQ_MAG_HOVER_HANDLE;
+    /* Prioridad igual a bpq_mag_hit: bordes verticales redimensionan (EDGE),
+     * interior del handle mueve la franja (HANDLE). */
     if (gr == CSNHYPODBP_MAGG_T0 || gr == CSNHYPODBP_MAGG_T1)
         return BPQ_MAG_HOVER_EDGE;
+    if (csnhypodbp_magmarks_handle_hit(my_log, MAG_TITLE))
+        return BPQ_MAG_HOVER_HANDLE;
     return BPQ_MAG_HOVER_NONE;
 }
 

@@ -59,6 +59,13 @@ int main(void)
         CK(fabs(t - utc(2026, 10, 22, 13, 0, 0)) < 1e-6);
         CK(bpq_db_parse_utc("2026-01-01 00:00:00", &t) == 0);
         CK(fabs(t - utc(2026, 1, 1, 0, 0, 0)) < 1e-6);
+        /* C1: conservar sub-segundos en timestamps PostgreSQL ISO-8601. */
+        CK(bpq_db_parse_utc("2026-10-22 13:00:05.432100+00", &t) == 0);
+        CK(fabs(t - (utc(2026, 10, 22, 13, 0, 5) + 0.4321)) < 1e-5);
+        CK(bpq_db_parse_utc("2026-10-22T13:00:05.999", &t) == 0);
+        CK(fabs(t - (utc(2026, 10, 22, 13, 0, 5) + 0.999)) < 1e-5);
+        CK(bpq_db_parse_utc("2026-10-22", &t) == 0);
+        CK(fabs(t - utc(2026, 10, 22, 0, 0, 0)) < 1e-6);
 
         CK(bpq_db_parse_utc("", &t) == -1);
         CK(bpq_db_parse_utc("basura", &t) == -1);
@@ -85,6 +92,60 @@ int main(void)
         bpq_db_close(db);
         bpq_db_close(NULL);
         CK(bpq_db_available(NULL) == 0);
+        CK(bpq_db_ensure_origin_picks(NULL, NULL, NULL, 0) == 0);
+    }
+
+    /* --- 2b. F1: swap de stores y carga diferida de picadas (sin BD) --- */
+    {
+        BpqConfig cfg;
+        BpqEvents *a, *b;
+        CsnhypodbpSolution s;
+        CsnhypodbpPick pks[2];
+
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.group_pick_tol_s = 2.0;
+        cfg.group_min_match_picks = 2;
+        cfg.group_max_solutions = 16;
+        a = bpq_events_new(&cfg);
+        b = bpq_events_new(&cfg);
+        CK(a != NULL && b != NULL);
+
+        memset(&s, 0, sizeof(s));
+        s.qid = 55;
+        s.mod = 163;
+        s.version = 1;
+        s.otime = 1700000100.0;
+        s.lat = -33.5;
+        s.lon = -70.6;
+        s.depth = 30.0;
+        s.nph = 2;
+        snprintf(s.origin_id, sizeof(s.origin_id), "E55:163:1:I");
+        CK(bpq_events_feed_arc_event(b, &s, 1700000105.0, "E55") == 0);
+        CK(bpq_events_count(a) == 0 && bpq_events_count(b) == 1);
+
+        bpq_events_swap(a, b);
+        CK(bpq_events_count(a) == 1 && bpq_events_count(b) == 0);
+
+        memset(pks, 0, sizeof(pks));
+        snprintf(pks[0].sta, sizeof(pks[0].sta), "PB01");
+        snprintf(pks[0].chan, sizeof(pks[0].chan), "HHZ");
+        pks[0].phase = 'P';
+        pks[0].t_pick = 1700000110.25;
+        snprintf(pks[1].sta, sizeof(pks[1].sta), "PB01");
+        snprintf(pks[1].chan, sizeof(pks[1].chan), "HHN");
+        pks[1].phase = 'S';
+        pks[1].t_pick = 1700000120.75;
+        {
+            const BpqEvent *ev = bpq_events_at(a, 0);
+            CK(ev != NULL);
+            CK(bpq_event_sol(ev, 0)->npicks == 0);
+            CK(bpq_events_set_sol_picks(a, ev, 0, pks, 2) == 0);
+            CK(bpq_event_sol(ev, 0)->npicks == 2);
+            CK(strcmp(bpq_event_sol(ev, 0)->picks[0].sta, "PB01") == 0);
+            CK(fabs(bpq_event_sol(ev, 0)->picks[1].t_pick - 1700000120.75) < 1e-6);
+        }
+        bpq_events_free(a);
+        bpq_events_free(b);
     }
 
     /* --- 3. DbEnvFile inexistente --- */

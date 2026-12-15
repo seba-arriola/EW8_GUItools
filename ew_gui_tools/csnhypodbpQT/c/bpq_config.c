@@ -289,6 +289,16 @@ BpqConfig *bpq_config_load(const char *path, const char *state_dir_or_null,
             c->fetch_threads = k_int();
             if (c->fetch_threads < 1) c->fetch_threads = 1;
         }
+        else if (k_its("ModuleLabel")) {
+            int id = k_int();
+            char *lbl = k_str();
+            if (lbl && lbl[0] && c->n_modlabels < BPQ_MAX_MODLABELS) {
+                c->modlabels[c->n_modlabels].id = id;
+                set_str(c->modlabels[c->n_modlabels].label,
+                        sizeof(c->modlabels[0].label), lbl);
+                c->n_modlabels++;
+            }
+        }
         else if (k_its("channelsOrder")) {
             char buf[128];
             k_rest_join(buf, sizeof(buf));

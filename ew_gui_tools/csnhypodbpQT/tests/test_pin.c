@@ -29,6 +29,10 @@ int main(void)
     /* --- formato de clave ------------------------------------------------ */
     bpq_origin_key(100, 163, 2, key, sizeof(key));
     CK(strcmp(key, "100:163:2") == 0);
+    bpq_origin_key_ex(100, 163, 2, 0, key, sizeof(key));
+    CK(strcmp(key, "100:163:2") == 0);
+    bpq_origin_key_ex(100, 163, 2, 1, key, sizeof(key));
+    CK(strcmp(key, "100:163:2:C") == 0);
     CK(bpq_origin_key(100, 163, 2, NULL, sizeof(key)) == -1);
     CK(bpq_origin_key(100, 163, 2, key, 3) == -1);
     CK(key[0] == '\0');

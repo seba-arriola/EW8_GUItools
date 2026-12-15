@@ -14,6 +14,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <cairo.h>
@@ -120,8 +121,8 @@ static EwOverlay *load_overlays(const BpqConfig *cfg)
     for (i = 0; i < cfg->n_overlay_files; i++)
         (void)ewgui_overlay_append(ov, cfg->overlay_files[i]);
     for (i = 0; i < cfg->n_overlay_colors; i++) {
-        double rgb[3];
-        if (csnhypodbp_view_parse_color(cfg->overlay_color_hex[i], rgb))
+        double rgb[3] = {0.0, 0.0, 0.0};
+        if (csnhypodbp_view_parse_color(cfg->overlay_color_hex[i], rgb) == 0)
             (void)ewgui_overlay_set_color(ov, cfg->overlay_color_layer[i], rgb);
     }
     if (cfg->overlay_width > 0.0)
@@ -457,7 +458,7 @@ void bpq_map_draw(cairo_t *cr, int w, int h, const BpqMapCtx *c, const BpqMap *m
     }
 
     /* Rectas de los perfiles: la activa resaltada (paridad gui.c:3213-3235). */
-    for (i = 0; i < m->prof.n; i++) {
+    for (i = 0; m && i < m->prof.n; i++) {
         const CsnhypodbpProfile *pr = &m->prof.p[i];
         double lo0 = pr->lon1, lo1 = pr->lon2, x1, y1, x2, y2;
         if (pr->lon1 == pr->lon2) continue;      /* vertical: no se dibuja */
@@ -476,7 +477,7 @@ void bpq_map_draw(cairo_t *cr, int w, int h, const BpqMapCtx *c, const BpqMap *m
     }
 
     /* Capas .lines (placas, subduccion, fallas...). */
-    if (m->ov && m->ov->nlayers > 0) {
+    if (m && m->ov && m->ov->nlayers > 0) {
         double canvas[2];
         canvas[0] = iw;
         canvas[1] = ih;

@@ -9,7 +9,6 @@
  */
 #include "bpq_capi.h"
 
-#include <locale.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -37,8 +36,8 @@ int bpq_magmsg_parse(const char *raw, size_t len, BpqMagMsg *out)
     memset(out, 0, sizeof(*out));
     if (!raw || len == 0) return -1;
 
-    /* rd_mag usa sscanf: con locale no-C "3.4" no parsea. */
-    setlocale(LC_NUMERIC, "C");
+    /* Nota: LC_NUMERIC="C" se fija una sola vez al arrancar (ewguiqt::boot);
+     * llamar setlocale() aqui provoca data-race con hilos worker. */
 
     copy = (char *)calloc(len + 64, 1);   /* holgura a cero: corta la lectura extra */
     if (!copy) return -1;
@@ -51,11 +50,12 @@ int bpq_magmsg_parse(const char *raw, size_t len, BpqMagMsg *out)
     }
     free(copy);
 
-    out->qid     = atoi(mag.qid);
-    out->mod     = (int)mag.origin_version;
-    out->version = mag.qdds_version;
-    out->value   = mag.mag;
-    out->nsta    = mag.nstations;
+    out->qid         = atoi(mag.qid);
+    out->mod         = (int)mag.origin_version;
+    out->version     = mag.qdds_version;
+    out->has_version = (mag.qdds_version > 0) ? 1 : 0;
+    out->value       = mag.mag;
+    out->nsta        = mag.nstations;
     snprintf(out->type, sizeof(out->type), "%s", mag.szmagtype);
     snprintf(out->algorithm, sizeof(out->algorithm), "%s", mag.algorithm);
 
@@ -107,6 +107,7 @@ int bpq_mag_msg_format(char *out, size_t n, const BpqMagMsg *m, const char *text
     mi.nstations      = (nst > 0) ? nst : 1;
     mi.nchannels      = 0;
     mi.origin_version = (unsigned)m->mod;
+    mi.qdds_version   = m->version;
 
     if (wr_mag_scnl(&mi, out, (int)n) < 0) return -1;
     return 0;

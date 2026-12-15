@@ -91,6 +91,35 @@ int main(void)
     CK(out[2] == -1);       /* 1000.4, segundo paquete */
     CK(out[5] == -4);
 
+    /* --- 2b. F4: muestra exactamente 1 paso ANTES de t0 no debe caer en k=0 --- */
+    {
+        /* Si el paquete tiene SOLO muestras anteriores a t0 (incluyendo t0 - 1/rate,
+         * donde (ts - t0)*rate + 0.5 == -0.5 -> (long)-0.5 == 0 vs floor == -1),
+         * n debe ser 0 y out[0] no debe tocarse. */
+        double pre_vals[4] = { 111, 222, 333, 444 };
+        char pre_buf[256];
+        long pre_len = pack(pre_buf, "ANTO", "HHZ", 999.6, 10.0, 4, pre_vals, 0);
+        int32_t pre_out[8];
+        memset(pre_out, 0, sizeof(pre_out));
+        rate = 0.0;
+        /* Ultima muestra en 999.9 = t0 - 0.1 (exactamente -1 muestra antes de 1000.0). */
+        CK(bpq_trace2_decode(pre_buf, pre_len, 1000.0, &rate, pre_out, 8) == 0);
+        CK(pre_out[0] == 0);
+    }
+
+    /* --- 2c. F4: canal de alta frecuencia (500 Hz) --- */
+    {
+        double hv[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+        char hbuf[256];
+        long hlen = pack(hbuf, "ANTO", "HNZ", 1000.0, 500.0, 8, hv, 0);
+        int32_t hout[16];
+        memset(hout, 0, sizeof(hout));
+        rate = 0.0;
+        CK(bpq_trace2_decode(hbuf, hlen, 1000.0, &rate, hout, 16) == 8);
+        CK(fabs(rate - 500.0) < 1e-9);
+        CK(hout[0] == 1 && hout[7] == 8);
+    }
+
     /* --- 3. capacidad menor que los datos: recorta sin salirse --- */
     rate = 0.0;
     n = bpq_trace2_decode(buf, len, 1000.0, &rate, out, 5);

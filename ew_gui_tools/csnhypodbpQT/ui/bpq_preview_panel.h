@@ -19,6 +19,7 @@
 
 #include "bpq_capi.h"
 
+class QButtonGroup;
 class QGridLayout;
 class QLabel;
 class QPushButton;
@@ -54,6 +55,7 @@ private:
     QGridLayout  *m_grid = nullptr;                    /* 2 filas x 10 columnas */
     QLabel       *m_val[CSNHYPODBP_PREVIEW_NVALS]{};   /* 5 params; mags = radio */
     QRadioButton *m_radio[CSNHYPODBP_PREVIEW_MAGS]{};
+    QButtonGroup *m_grp = nullptr;
     QPushButton  *m_confirm = nullptr;
     QPushButton  *m_discard = nullptr;
     bool          m_updating = false;   /* evita re-emitir al sincronizar radios */

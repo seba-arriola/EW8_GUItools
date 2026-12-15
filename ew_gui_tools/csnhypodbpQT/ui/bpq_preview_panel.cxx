@@ -70,8 +70,8 @@ BpqPreviewPanel::BpqPreviewPanel(QWidget *parent) : QWidget(parent)
     m_grid->setHorizontalSpacing(12);
     m_grid->setVerticalSpacing(2);
     {
-        QButtonGroup *grp = new QButtonGroup(this);
-        grp->setExclusive(true);
+        m_grp = new QButtonGroup(this);
+        m_grp->setExclusive(true);
 
         for (int i = 0; i < CSNHYPODBP_PREVIEW_NVALS; i++) {
             QLabel *cap = new QLabel(
@@ -98,16 +98,16 @@ BpqPreviewPanel::BpqPreviewPanel(QWidget *parent) : QWidget(parent)
                 m_radio[k] = new QRadioButton(QStringLiteral("-"), this);
                 m_radio[k]->setObjectName(
                     QStringLiteral("preview_radio_%1").arg(k));
-                m_radio[k]->setAutoExclusive(true);
+                m_radio[k]->setAutoExclusive(false);
                 m_radio[k]->setSizePolicy(QSizePolicy::Preferred,
                                           QSizePolicy::Fixed);
                 m_radio[k]->setMinimumWidth(0);
-                grp->addButton(m_radio[k], k);
+                m_grp->addButton(m_radio[k], k);
                 m_grid->addWidget(m_radio[k], 1, i, Qt::AlignLeft);
             }
             m_grid->setColumnStretch(i, 1);
         }
-        connect(grp, &QButtonGroup::idClicked, this, [this](int id) {
+        connect(m_grp, &QButtonGroup::idClicked, this, [this](int id) {
             if (!m_updating) emit prefMagChanged(id);
         });
     }
@@ -175,9 +175,11 @@ void BpqPreviewPanel::render(const CsnhypodbpPreviewVals &v, int prefMag)
         m_val[i]->setText(QString::fromUtf8(v.val[i]));
 
     /* Magnitudes: el valor va DENTRO del radio (una sola fila); sin valor el
-     * radio queda apagado y con guion. */
+     * radio queda apagado y con guion. Se desactiva temporalmente exclusive
+     * para poder desmarcar todos cuando prefMag == -1 (hallazgo B6). */
     {
         m_updating = true;
+        if (m_grp) m_grp->setExclusive(false);
         for (int k = 0; k < CSNHYPODBP_PREVIEW_MAGS; k++) {
             const QString txt =
                 QString::fromUtf8(v.val[CSNHYPODBP_PREVIEW_NPARAMS + k]);
@@ -187,6 +189,7 @@ void BpqPreviewPanel::render(const CsnhypodbpPreviewVals &v, int prefMag)
             m_radio[k]->setEnabled(has);
             m_radio[k]->setChecked(prefMag == k && has);
         }
+        if (m_grp) m_grp->setExclusive(true);
         m_updating = false;
     }
 
@@ -229,7 +232,16 @@ int BpqPreviewPanel::prefMag() const
 
 void BpqPreviewPanel::setPrefMag(int kind)
 {
-    if (kind < 0 || kind >= CSNHYPODBP_PREVIEW_MAGS || !m_radio[kind]) return;
+    if (kind < 0) {
+        m_updating = true;
+        if (m_grp) m_grp->setExclusive(false);
+        for (int k = 0; k < CSNHYPODBP_PREVIEW_MAGS; k++)
+            if (m_radio[k]) m_radio[k]->setChecked(false);
+        if (m_grp) m_grp->setExclusive(true);
+        m_updating = false;
+        return;
+    }
+    if (kind >= CSNHYPODBP_PREVIEW_MAGS || !m_radio[kind]) return;
     if (!m_radio[kind]->isEnabled()) return;   /* sin valor: no se marca */
     m_updating = true;
     m_radio[kind]->setChecked(true);

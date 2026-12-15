@@ -37,9 +37,13 @@ int         bpq_pin_matches(const BpqPin *p, const char *sol_key);
 int         bpq_pin_reconcile(BpqPin *p, const char *const *keys, int n);
 
 /* Unica definicion del formato de identidad de una solucion:
- * "<qid>:<mod>:<version>". 0 OK; -1 buffer invalido o truncado. */
+ * "<qid>:<mod>:<version>" (y ":C" en la variante _ex cuando confirmed != 0
+ * para distinguir iteracion :I de snapshot confirmado de la misma version).
+ * 0 OK; -1 buffer invalido o truncado. */
 int         bpq_origin_key(int qid, int mod, unsigned version, char *out,
                            size_t n);
+int         bpq_origin_key_ex(int qid, int mod, unsigned version, int confirmed,
+                              char *out, size_t n);
 
 #ifdef __cplusplus
 }

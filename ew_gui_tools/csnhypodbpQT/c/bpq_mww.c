@@ -609,6 +609,15 @@ int bpq_mww_result_ok(const BpqMwwResult *r)
     return (r && r->out.ok) ? 1 : 0;
 }
 
+int bpq_mww_result_mag(const BpqMww *m, double *mw, int *nused)
+{
+    if (!m || !m->have_out || !m->res.out.ok || !isfinite(m->res.out.mw))
+        return 0;
+    if (mw) *mw = m->res.out.mw;
+    if (nused) *nused = m->res.out.n_used;
+    return 1;
+}
+
 const char *bpq_mww_summary(const BpqMww *m)
 {
     return m ? m->summary : "";

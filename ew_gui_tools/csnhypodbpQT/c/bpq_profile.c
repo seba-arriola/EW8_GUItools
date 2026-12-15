@@ -13,6 +13,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "csnhypodbp_mapview.h"
@@ -184,8 +185,6 @@ void bpq_profile_draw(cairo_t *cr, int w, int h, const BpqProfileCtx *c)
     const double mx = 40.0 * dpr, mt = 10.0 * dpr, mb = 20.0 * dpr;
     const double pw = w - mx - 8.0 * dpr, ph = h - mt - mb;
     CsnhypodbpFrame f;
-    CsnhypodbpProfileLine empty;
-    const CsnhypodbpProfileLine *slab, *topo;
     int i, k;
 
     if (!cr || !c || w <= 0 || h <= 0) return;
@@ -193,10 +192,6 @@ void bpq_profile_draw(cairo_t *cr, int w, int h, const BpqProfileCtx *c)
     cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
     cairo_paint(cr);
     if (pw < 20.0 || ph < 20.0) return;
-
-    memset(&empty, 0, sizeof(empty));
-    slab = (c->prof && c->prof->have_slab) ? &c->prof->slab : &empty;
-    topo = (c->prof && c->prof->have_topo) ? &c->prof->topo : &empty;
 
     /* Marco: SOLO los datos del perfil, y encima el zoom/paneo del usuario. */
     if (profile_view_frame(c, w, h, &f) != 0) return;

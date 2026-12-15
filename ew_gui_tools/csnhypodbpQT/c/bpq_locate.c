@@ -149,21 +149,28 @@ int bpq_locate_count_origins(const CsnhypodbpStaRow *rows, int nrows,
     return total;
 }
 
-int bpq_locate_run(const BpqConfig *cfg, const BpqStations *st,
-                   const CsnhypodbpSolution *base, const char *locator,
-                   const CsnhypodbpStaRow *rows, int nrows,
-                   const int (*pick_on)[2],
-                   int auto_on, int manual_on, int theo_on,
-                   double fix_depth_km,
-                   const CsnhypodbpTrace *trace, int ntr,
-                   const CsnhypodbpMagOvrRow *ovr, int novr, unsigned kind_mask,
-                   BpqLocateOut *out, volatile int *cancel,
-                   char *err, size_t errn)
+extern int  bpq_mag_prepare_params(const BpqConfig *cfg,
+                                   const BpqMagGate *gates, const char *ewp,
+                                   char *ov_dir, size_t ov_dir_n);
+extern void bpq_mag_cleanup_params(const char *ov_dir);
+
+int bpq_locate_run_gates(const BpqConfig *cfg, const BpqStations *st,
+                         const CsnhypodbpSolution *base, const char *locator,
+                         const CsnhypodbpStaRow *rows, int nrows,
+                         const int (*pick_on)[2],
+                         int auto_on, int manual_on, int theo_on,
+                         double fix_depth_km,
+                         const CsnhypodbpTrace *trace, int ntr,
+                         const CsnhypodbpMagOvrRow *ovr, int novr,
+                         unsigned kind_mask, const BpqMagGate *gates,
+                         BpqLocateOut *out, volatile int *cancel,
+                         char *err, size_t errn)
 {
     CsnhypodbpSolution sol;
-    const char *ewp, *ewh, *ewv, *sel;
+    const char *ewp, *ewh, *ewv, *sel, *use_ewp;
+    char ov_dir[256] = "";
     double fix;
-    int rc, np;
+    int rc, np, made_ov = 0;
 
     if (!out) return 0;
     memset(out, 0, sizeof(*out));
@@ -230,12 +237,15 @@ int bpq_locate_run(const BpqConfig *cfg, const BpqStations *st,
     fix = (fix_depth_km >= 0.0)
               ? fix_depth_km
               : (cfg->fix_depth_on ? cfg->fix_depth_km : -1.0);
+    made_ov = bpq_mag_prepare_params(cfg, gates, ewp, ov_dir, sizeof(ov_dir));
+    use_ewp = made_ov ? ov_dir : ewp;
     rc = csnhypodbp_locate_run(cfg->locators, cfg->n_locators, sel,
-                               ewp, ewh, ewv, NULL,
+                               use_ewp, ewh, ewv, NULL,
                                &sol, NULL, 0, trace, ntr, ovr, novr, kind_mask,
                                fix,
                                cfg->locator_timeout_s, NULL, NULL, cancel,
                                &out->sol, &out->mag, err, errn);
+    if (made_ov) bpq_mag_cleanup_params(ov_dir);
     if (rc != 0) {
         /* `err` ya trae el motivo real del nucleo (timeout / ref.err / ARC). */
         if (err && errn && !err[0])
@@ -243,4 +253,21 @@ int bpq_locate_run(const BpqConfig *cfg, const BpqStations *st,
         return 0;
     }
     return 1;
+}
+
+int bpq_locate_run(const BpqConfig *cfg, const BpqStations *st,
+                   const CsnhypodbpSolution *base, const char *locator,
+                   const CsnhypodbpStaRow *rows, int nrows,
+                   const int (*pick_on)[2],
+                   int auto_on, int manual_on, int theo_on,
+                   double fix_depth_km,
+                   const CsnhypodbpTrace *trace, int ntr,
+                   const CsnhypodbpMagOvrRow *ovr, int novr, unsigned kind_mask,
+                   BpqLocateOut *out, volatile int *cancel,
+                   char *err, size_t errn)
+{
+    return bpq_locate_run_gates(cfg, st, base, locator, rows, nrows, pick_on,
+                                auto_on, manual_on, theo_on, fix_depth_km,
+                                trace, ntr, ovr, novr, kind_mask, NULL,
+                                out, cancel, err, errn);
 }

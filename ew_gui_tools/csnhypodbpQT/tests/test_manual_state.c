@@ -165,6 +165,35 @@ int main(void)
         CK(bpq_manual_count() == 0);
     }
 
+    /* --- 10. C5: chan vacio sobrevive save/load y legacy rechaza v1 sin clave --- */
+    {
+        CsnhypodbpManualPick got[4];
+        int ng;
+
+        bpq_manual_clear();
+        CK(bpq_manual_set("PB05", "", 'P', 1700000001.25) == 0);
+        CK(bpq_manual_save(path, ev) == 0);
+        bpq_manual_clear();
+        CK(bpq_manual_load(path, ev) == 1);
+        ng = bpq_manual_list(got, 4);
+        CK(ng == 1);
+        CK(strcmp(got[0].sta, "PB05") == 0);
+        CK(got[0].chan[0] == '\0');
+        CK(got[0].phase == 'P');
+
+        /* Archivo legado sin cabecera v2: bpq_manual_load_legacy lo rechaza. */
+        {
+            FILE *f = fopen(legacy, "w");
+            CK(f != NULL);
+            if (f) {
+                fprintf(f, "PB01 HHZ P 100.000000\n");
+                fclose(f);
+            }
+            CK(bpq_manual_load_legacy(legacy, ev2) == -1);
+            CK(bpq_manual_count() == 1); /* lista intacta */
+        }
+    }
+
     printf("== manual_state checks=%d fallas=%d ==\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -412,7 +412,128 @@ int main(void)
         }
     }
 
-    /* --- 11. argumentos invalidos --- */
+    /* --- 11. Fase 2: crecimiento vivo > 128, puntero estable, sol_cap > 16,
+     *         eviccion, proyeccion de evento, origin_id exacto y Mww -------- */
+    {
+        BpqConfig c2 = make_cfg();
+        c2.modlabels[2].id = 165;
+        snprintf(c2.modlabels[2].label, sizeof(c2.modlabels[2].label), "MyCustom");
+        c2.n_modlabels = 3;
+        BpqEvents *h = bpq_events_new(&c2);
+        CK(h != NULL);
+        if (h) {
+            int i;
+            const BpqEvent *first_ptr;
+            /* 1) Crecimiento automatico en vivo mas alla de 128 + puntero estable */
+            make_sol(&s, 1000, 162, 1, 4, 0.4, 0, 'A');
+            CK(bpq_events_feed_arc(h, &s) == 0);
+            first_ptr = bpq_events_at(h, 0);
+            for (i = 1; i < 200; i++) {
+                int p;
+                make_sol(&s, 1000 + i, 162, 1, 4, 0.4, 0, (char)('A' + (i % 26)));
+                for (p = 0; p < s.npicks; p++)
+                    s.picks[p].t_pick += (double)i * 1000.0;
+                CK(bpq_events_feed_arc(h, &s) == 0);
+            }
+            CK(bpq_events_count(h) == 200);
+            CK(bpq_events_at(h, 0) == first_ptr);  /* puntero estable */
+            CK(bpq_event_sol(first_ptr, 0)->qid == 1000);
+
+            /* 2) GroupMaxSolutions=100 permite >16 iteraciones de hyp2000_ring */
+            for (i = 1; i <= 25; i++) {
+                make_sol(&s, 1000, 163, (unsigned)i, 8, 0.2, 0, 'A');
+                CK(bpq_events_feed_arc(h, &s) == 0);
+            }
+            CK(bpq_event_nsols(first_ptr) == 26);  /* 1 csnloc + 25 hyp2000 */
+            CK(bpq_events_next_version(first_ptr, 163, 1) == 26);
+
+            /* 3) ModuleLabel custom (165 -> MyCustom) */
+            {
+                char mbuf[32];
+                ck_str(bpq_events_mod_label(h, 165, mbuf, sizeof(mbuf)), "MyCustom", __LINE__);
+            }
+            bpq_events_free(h);
+        }
+
+        /* 4) Eviccion cuando el grupo se llena y llega una confirmada */
+        c2.group_max_solutions = 4;
+        h = bpq_events_new(&c2);
+        CK(h != NULL);
+        if (h) {
+            int i;
+            for (i = 1; i <= 4; i++) {
+                make_sol(&s, 2000, 163, (unsigned)i, 5 + i, 0.3, 0, 'B');
+                CK(bpq_events_feed_arc_at(h, &s, 1700000000.0 + i) == 0);
+            }
+            CK(bpq_event_nsols(bpq_events_at(h, 0)) == 4);
+            make_sol(&s, 2000, 163, 5, 10, 0.1, 1, 'B');
+            s.confirmed = 1;
+            CK(bpq_events_feed_arc_at(h, &s, 1700000100.0) == 0);
+            CK(bpq_event_nsols(bpq_events_at(h, 0)) == 4);
+            ck_cell(bpq_events_at(h, 0), 14, "C", __LINE__);
+            bpq_events_free(h);
+        }
+
+        /* 5) Match exacto por origin_id en BD + prioridad CSNMan + Mww + proyeccion */
+        c2.group_max_solutions = 100;
+        h = bpq_events_new(&c2);
+        CK(h != NULL);
+        if (h) {
+            const BpqEvent *ev;
+            char buf[64];
+            BpqMagMsg m;
+
+            make_sol(&s, 3000, 163, 1, 6, 0.3, 0, 'C');
+            snprintf(s.origin_id, sizeof(s.origin_id), "E3000:163:1:I");
+            CK(bpq_events_feed_arc_event(h, &s, 1700000001.0, "E3000") == 0);
+
+            make_sol(&s, 3000, 163, 2, 8, 0.2, 1, 'C');
+            s.confirmed = 1;
+            snprintf(s.origin_id, sizeof(s.origin_id), "E3000:163:2");
+            CK(bpq_events_feed_arc_event(h, &s, 1700000002.0, "E3000") == 0);
+
+            memset(&m, 0, sizeof(m));
+            m.qid = 3000; m.mod = 163; m.version = 1; m.has_version = 1;
+            m.value = 4.0; m.nsta = 5;
+            snprintf(m.type, sizeof(m.type), "ML");
+            snprintf(m.algorithm, sizeof(m.algorithm), "CSNNet");
+            CK(bpq_events_feed_origin_mag(h, "E3000", "E3000:163:1:I", &m) == 0);
+
+            m.version = 2; m.value = 4.4; m.nsta = 7;
+            snprintf(m.algorithm, sizeof(m.algorithm), "CSNMan");
+            CK(bpq_events_feed_origin_mag(h, "E3000", "E3000:163:2", &m) == 0);
+            /* Una automatica posterior NO debe pisar CSNMan en el mismo origen */
+            m.value = 3.9; m.nsta = 3;
+            snprintf(m.algorithm, sizeof(m.algorithm), "CSNNet");
+            CK(bpq_events_feed_origin_mag(h, "E3000", "E3000:163:2", &m) == 0);
+
+            /* Mww en slot 4 */
+            m.value = 4.6; m.nsta = 6;
+            snprintf(m.type, sizeof(m.type), "Mww");
+            snprintf(m.algorithm, sizeof(m.algorithm), "WPhase");
+            CK(bpq_events_feed_origin_mag(h, "E3000", "E3000:163:2", &m) == 0);
+
+            ev = bpq_events_at(h, 0);
+            bpq_origin_cell(ev, 0, 11, buf, sizeof(buf));
+            ck_str(buf, "4.0-5", __LINE__);
+            bpq_origin_cell(ev, 1, 11, buf, sizeof(buf));
+            ck_str(buf, "4.4-7", __LINE__);
+            bpq_event_mww(ev, 1, buf, sizeof(buf));
+            ck_str(buf, "4.6-6", __LINE__);
+
+            /* Nueva solucion preferida sin magnitud propia: maestra proyecta ev_mag */
+            make_sol(&s, 3000, 163, 3, 9, 0.1, 1, 'C');
+            s.confirmed = 1;
+            snprintf(s.origin_id, sizeof(s.origin_id), "E3000:163:3");
+            CK(bpq_events_feed_arc_event(h, &s, 1700000003.0, "E3000") == 0);
+            ck_cell(ev, 8, "4.4-7", __LINE__);
+            bpq_origin_cell(ev, 2, 11, buf, sizeof(buf));
+            ck_str(buf, "-", __LINE__);
+            bpq_events_free(h);
+        }
+    }
+
+    /* --- 12. argumentos invalidos --- */
     CK(bpq_events_feed_arc(NULL, &s) == -1);
     CK(bpq_events_feed_arc(e, NULL) == -1);
     CK(bpq_events_feed_arc_at(NULL, &s, 1.0) == -1);

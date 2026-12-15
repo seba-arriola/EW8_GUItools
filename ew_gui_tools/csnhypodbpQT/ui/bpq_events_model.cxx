@@ -31,6 +31,14 @@ void BpqEventsModel::refresh()
     endResetModel();
 }
 
+void BpqEventsModel::notifyMagnitudesChanged()
+{
+    const int rc = rowCount();
+    if (rc <= 0) return;
+    emit dataChanged(index(0, 8), index(rc - 1, 11),
+                     {Qt::DisplayRole, Qt::ToolTipRole});
+}
+
 int BpqEventsModel::rowCount(const QModelIndex &parent) const
 {
     if (parent.isValid()) return 0;
@@ -59,7 +67,8 @@ QString BpqEventsModel::keyAt(int row) const
     p = bpq_event_preferred(ev);
     s = bpq_event_sol(ev, p);
     if (!s) return QString();
-    if (bpq_origin_key(s->qid, s->mod, s->version, buf, sizeof(buf)) != 0)
+    if (bpq_origin_key_ex(s->qid, s->mod, s->version, s->confirmed,
+                          buf, sizeof(buf)) != 0)
         return QString();
     return QString::fromLatin1(buf);
 }
@@ -201,7 +210,8 @@ QString BpqOriginsModel::keyAt(int row) const
     if (row < 0 || row >= m_order.size()) return QString();
     s = bpq_event_sol(m_ev, m_order[row]);
     if (!s) return QString();
-    if (bpq_origin_key(s->qid, s->mod, s->version, buf, sizeof(buf)) != 0)
+    if (bpq_origin_key_ex(s->qid, s->mod, s->version, s->confirmed,
+                          buf, sizeof(buf)) != 0)
         return QString();
     return QString::fromLatin1(buf);
 }
@@ -210,7 +220,20 @@ int BpqOriginsModel::rowForKey(const QString &key) const
 {
     for (int i = 0; i < rowCount(); i++)
         if (keyAt(i) == key) return i;
+    if (!key.endsWith(QStringLiteral(":C"))) {
+        const QString ckey = key + QStringLiteral(":C");
+        for (int i = 0; i < rowCount(); i++)
+            if (keyAt(i) == ckey) return i;
+    }
     return -1;
+}
+
+void BpqOriginsModel::notifyMagnitudesChanged()
+{
+    const int rc = rowCount();
+    if (rc <= 0) return;
+    emit dataChanged(index(0, 11), index(rc - 1, 14),
+                     {Qt::DisplayRole, Qt::ToolTipRole});
 }
 
 int BpqOriginsModel::rowForPreferred() const

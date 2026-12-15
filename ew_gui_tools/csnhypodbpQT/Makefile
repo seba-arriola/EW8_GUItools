@@ -47,7 +47,7 @@ QT_HAVE := $(shell test -n "$(QT_INC)" && test -d "$(QT_INC)/QtWidgets" && test 
 # Fuentes
 # ---------------------------------------------------------------------------
 # Capa C propia (fontaneria: config, anillos, BD, ondas, emision, lienzos).
-C_SRC := bpq_config.c bpq_tt.c bpq_tt1d.c bpq_canvas.c bpq_rings.c bpq_emit.c bpq_magmsg.c bpq_events.c \
+C_SRC := bpq_config.c bpq_logit.c bpq_tt.c bpq_tt1d.c bpq_canvas.c bpq_rings.c bpq_emit.c bpq_magmsg.c bpq_events.c \
          bpq_map.c bpq_profile.c bpq_wave.c bpq_wavecache.c bpq_sds_globals.c bpq_stations.c \
          bpq_traces.c bpq_db.c bpq_locate.c bpq_manual.c bpq_mag.c \
          bpq_magpanel.c bpq_draw_mag.c bpq_axis.c bpq_mww.c bpq_draw_ball.c bpq_pin.c
@@ -67,10 +67,10 @@ CW_PURE := ewgui_wave ewgui_dsp ewgui_geo ewgui_sds ewgui_sta ewgui_config \
 # Capa C++/Qt (solo <Qt...> y bpq_capi.h). El lienzo vive en commonqt/ y aqui
 # queda solo su adaptador (bpq_canvas_widget.h, sin .cxx).
 UI_SRC  := main bpq_mainwindow bpq_events_model bpq_ring_worker \
-           bpq_stations_model bpq_wave_worker bpq_search_dialog bpq_locate_worker \
+           bpq_stations_model bpq_wave_worker bpq_db_worker bpq_search_dialog bpq_locate_worker \
            bpq_preview_panel bpq_filters_dialog bpq_mag_model bpq_mww_panel
 UI_HDR  := bpq_mainwindow bpq_canvas_widget bpq_events_model bpq_ring_worker \
-           bpq_stations_model bpq_wave_worker bpq_search_dialog bpq_locate_worker \
+           bpq_stations_model bpq_wave_worker bpq_db_worker bpq_search_dialog bpq_locate_worker \
            bpq_preview_panel bpq_filters_dialog bpq_mag_model bpq_mww_panel
 
 OBJ_C   := $(addprefix $(BUILDDIR)/c_,$(C_SRC:.c=.o))
@@ -209,9 +209,15 @@ $(BUILDDIR)/test_capi_config: tests/test_capi_config.c $(BUILDDIR)/c_bpq_config.
 	    $(EWLIBDIR)/libew_mt.a -lm -lpthread
 	@chmod +x $@
 
+# Historial/busqueda: nucleo de BD de common (libpq) + el store de eventos.
+DB_DEPS := $(BUILDDIR)/c_bpq_db.o $(BUILDDIR)/c_bpq_events.o \
+           $(BUILDDIR)/bp_group.o $(BUILDDIR)/bp_search.o $(BUILDDIR)/bp_locator.o \
+           $(BUILDDIR)/bp_magrow.o $(BUILDDIR)/bp_magcfg.o \
+           $(BUILDDIR)/cw_ewgui_db.o $(BUILDDIR)/cw_ewgui_db_ids.o
+
 # El lienzo despacha a mapa/perfil/trazas reales cuando hay contexto; las trazas
 # arrastran la capa de ondas (EwGuiTrace) y los colores de picada (bp_trace).
-CANVAS_DEPS = $(BUILDDIR)/c_bpq_canvas.o $(BUILDDIR)/c_bpq_map.o \
+CANVAS_DEPS := $(BUILDDIR)/c_bpq_canvas.o $(BUILDDIR)/c_bpq_map.o \
                $(BUILDDIR)/c_bpq_profile.o $(BUILDDIR)/c_bpq_traces.o \
                $(BUILDDIR)/c_bpq_draw_mag.o $(BUILDDIR)/c_bpq_axis.o \
                $(BUILDDIR)/c_bpq_wave.o \
@@ -259,12 +265,6 @@ $(BUILDDIR)/test_events: tests/test_events.c $(BUILDDIR)/c_bpq_events.o \
 	    $(BUILDDIR)/c_bpq_events.o $(BUILDDIR)/bp_group.o $(BUILDDIR)/bp_search.o \
 	    $(BUILDDIR)/bp_locator.o -lm
 	@chmod +x $@
-
-# Historial/busqueda: nucleo de BD de common (libpq) + el store de eventos.
-DB_DEPS := $(BUILDDIR)/c_bpq_db.o $(BUILDDIR)/c_bpq_events.o \
-           $(BUILDDIR)/bp_group.o $(BUILDDIR)/bp_search.o $(BUILDDIR)/bp_locator.o \
-           $(BUILDDIR)/bp_magrow.o $(BUILDDIR)/bp_magcfg.o \
-           $(BUILDDIR)/cw_ewgui_db.o $(BUILDDIR)/cw_ewgui_db_ids.o
 
 $(BUILDDIR)/test_db: tests/test_db.c $(DB_DEPS) | $(BUILDDIR)
 	rm -f $@
@@ -379,6 +379,7 @@ $(BUILDDIR)/test_traces: tests/test_traces.c $(CANVAS_DEPS) $(EWLIBS) | $(BUILDD
 MAG_DEPS := $(BUILDDIR)/c_bpq_magpanel.o $(BUILDDIR)/c_bpq_draw_mag.o \
             $(BUILDDIR)/c_bpq_axis.o \
             $(BUILDDIR)/c_bpq_wave.o $(BUILDDIR)/c_bpq_sds_globals.o \
+            $(BUILDDIR)/bp_view.o $(BUILDDIR)/cw_ewgui_config.o \
             $(BUILDDIR)/bp_magmarks.o $(BUILDDIR)/bp_magcfg.o \
             $(BUILDDIR)/bp_statable.o \
             $(BUILDDIR)/bp_magrow.o $(BUILDDIR)/bp_magview.o $(BUILDDIR)/bp_sds.o \

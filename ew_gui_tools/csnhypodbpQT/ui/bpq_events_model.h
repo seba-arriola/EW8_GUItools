@@ -47,6 +47,7 @@ public:
 
 public slots:
     void refresh();                           /* reset del modelo (los datos ya cambiaron) */
+    void notifyMagnitudesChanged();           /* dataChanged sin reset (TYPE_MAGNITUDE) */
 
 private:
     BpqEvents *m_store = nullptr;
@@ -89,6 +90,7 @@ public:
     int     solIndexAt(int row) const;
     /* Valor numerico para el proxy de ordenacion (NaN = texto/ausente). */
     double  sortValue(int row, int col) const;
+    void    notifyMagnitudesChanged();        /* dataChanged en cols Ml..Ms */
 
 private:
     const BpqEvent *m_ev = nullptr;

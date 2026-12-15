@@ -489,7 +489,7 @@ int main(void)
         for (x = 0; x < 400; x++) {
             int g2 = 0;
 
-            if (bpq_mag_hit(&mc, 400, 220, (double)x, 8.0, &g2, &t_at)) {
+            if (bpq_mag_hit(&mc, 400, 220, (double)x, 28.0, &g2, &t_at)) {
                 hits++;
                 grab = g2;
             }
@@ -521,10 +521,95 @@ int main(void)
                BPQ_MAG_HOVER_EDGE);
             CK(bpq_mag_hover(&mc, 400, 220, (double)x1, 110.0) ==
                BPQ_MAG_HOVER_EDGE);
-            CK(bpq_mag_hover(&mc, 400, 220, (double)x0, 8.0) ==
+            /* F3: handle debajo del titulo (y=20..36, centro y=28) y prioridad
+             * EDGE sobre HANDLE en las esquinas de la franja (coincide con hit). */
+            CK(bpq_mag_hover(&mc, 400, 220, (double)x0, 28.0) ==
+               BPQ_MAG_HOVER_EDGE);
+            CK(bpq_mag_hover(&mc, 400, 220, (double)((x0 + x1) / 2), 28.0) ==
                BPQ_MAG_HOVER_HANDLE);
+            /* Zona del titulo (y=8): no agarra el interior del handle. */
+            CK(bpq_mag_hover(&mc, 400, 220, (double)((x0 + x1) / 2), 8.0) ==
+               BPQ_MAG_HOVER_NONE);
             CK(bpq_mag_hover(&mc, 400, 220, (double)((x0 + x1) / 2), 110.0) ==
                BPQ_MAG_HOVER_NONE);
+            /* HiDPI dpr=2.0: el handle vive en y_phys = 40..72 (centro 56). */
+            {
+                BpqMagCtx mh = mc;
+                int hx0 = -1, hx1 = -1, gx = 0;
+                double tx = 0.0;
+
+                mh.dpr = 2.0;
+                for (x = 0; x < 800; x++) {
+                    if (bpq_mag_hover(&mh, 800, 440, (double)x, 220.0) ==
+                        BPQ_MAG_HOVER_EDGE) {
+                        if (hx0 < 0) hx0 = x;
+                        hx1 = x;
+                    }
+                }
+                CK(hx0 >= 0 && hx1 > hx0);
+                CK(bpq_mag_hover(&mh, 800, 440, (double)hx0, 56.0) ==
+                   BPQ_MAG_HOVER_EDGE);
+                CK(bpq_mag_hover(&mh, 800, 440, (double)((hx0 + hx1) / 2), 56.0) ==
+                   BPQ_MAG_HOVER_HANDLE);
+                CK(bpq_mag_hit(&mh, 800, 440, (double)((hx0 + hx1) / 2), 56.0,
+                               &gx, &tx) == 1);
+                CK(gx == (int)CSNHYPODBP_MAGG_BOTH);
+                /* En y_phys=16 (zona del titulo a dpr=2): interior no agarra. */
+                CK(bpq_mag_hit(&mh, 800, 440, (double)((hx0 + hx1) / 2), 16.0,
+                               &gx, &tx) == 0);
+            }
+            /* F2: traza larga (700 s @ 100 Hz = 70000 muestras) con envolvente
+             * min/max y cache de MagView al variar t0..t1 sin mover view_*. */
+            {
+                const long nlong = 70000;
+                int32_t *sl = (int32_t *)calloc((size_t)nlong, sizeof(*sl));
+                BpqTrace *trl;
+                BpqMagTrace mtl[1];
+                BpqMagCtx ml = mc;
+                int k;
+
+                CK(sl != NULL);
+                if (sl) {
+                    sl[35000] = 50000;
+                    trl = bpq_trace_new(1000.0, 100.0, sl, nlong);
+                    CK(trl != NULL);
+                    if (trl) {
+                        mtl[0].tr = trl;
+                        mtl[0].chan = "HHZ";
+                        mtl[0].dist_km = 50.0;
+                        ml.trs = mtl;
+                        ml.ntr = 1;
+                        ml.kind = 3; /* Ms */
+                        ml.anchor = 1050.0;
+                        ml.view_t0 = 1000.0;
+                        ml.view_span = 700.0;
+                        for (k = 0; k < 20; k++) {
+                            ml.t0 = 10.0 + (double)k;
+                            ml.t1 = 120.0 + (double)k;
+                            memset(buf, 0, 400 * 220 * 4);
+                            sf = cairo_image_surface_create_for_data(
+                                buf, CAIRO_FORMAT_ARGB32, 400, 220, 400 * 4);
+                            cr = cairo_create(sf);
+                            bpq_mag_draw(cr, 400, 220, &ml);
+                            cairo_destroy(cr);
+                            cairo_surface_destroy(sf);
+                        }
+                        {
+                            int env_dark = 0;
+                            for (y = 36; y < 212; y++)
+                                for (x = 72; x < 390; x++) {
+                                    const unsigned char *q =
+                                        buf + ((size_t)y * 400 + x) * 4;
+                                    if (q[0] < 70 && q[1] < 70 && q[2] < 70)
+                                        env_dark++;
+                                }
+                            CK(env_dark > 50);
+                        }
+                        bpq_trace_free(trl);
+                    }
+                    free(sl);
+                }
+            }
             /* El cursor promete borde arrastrable: el hit-test debe aceptarlo
              * tambien por debajo del handle. El interior de abajo, no. */
             {
@@ -584,6 +669,45 @@ int main(void)
 
             csnhypodbp_magrow_mag_text(&rows[0], txt, sizeof(txt));
             CK(strcmp(txt, "3.25") == 0);
+        }
+    }
+
+    /* --- 7. C4: puertas independientes por magnitud y bpq_magpanel_gates --- */
+    {
+        BpqMagPanel *gp = bpq_magpanel_new(NULL);
+        BpqMagGate gates[BPQ_MAG_KINDS];
+        char lo[32] = "", hi[32] = "";
+        CsnhypodbpStaRow reg[1];
+        int rb[4];
+
+        CK(gp != NULL);
+        if (gp) {
+            /* Override en Ms (kind=3): 1..20 deg NO debe pisar ML/Mwp/Mb. */
+            bpq_magpanel_set_kind(gp, 3);
+            CK(bpq_magpanel_gate_set(gp, "1.0", "20.0") == 1);
+
+            bpq_magpanel_gate_texts(gp, 3, lo, sizeof(lo), hi, sizeof(hi));
+            CK(strcmp(lo, "1.0") == 0 && strcmp(hi, "20.0") == 0);
+            /* Mwp (kind=1) conserva sus defaults (3.0..90.0), no 1.0..20.0. */
+            bpq_magpanel_gate_texts(gp, 1, lo, sizeof(lo), hi, sizeof(hi));
+            CK(strcmp(lo, "3.0") == 0 && strcmp(hi, "90.0") == 0);
+
+            bpq_magpanel_gates(gp, gates);
+            CK(gates[0].on == 0 && gates[1].on == 0 && gates[2].on == 0);
+            CK(gates[3].on == 1 && fabs(gates[3].min_deg - 1.0) < 1e-6 &&
+               fabs(gates[3].max_deg - 20.0) < 1e-6);
+
+            /* Profundidad propia de Ms (max_depth=60 km) se respeta con gate.on=1:
+             * un evento a 120 km debe seguir vetado para Ms aunque dist=5 deg pase. */
+            sta_set(&reg[0], "PB01", 1700000010.0, 5.0, 555.0);
+            CK(bpq_magpanel_fetch_rows(gp, reg, 1, 1u << 3, 20.0, 1, 1, 1, rb, 4) == 1);
+            CK(bpq_magpanel_fetch_rows(gp, reg, 1, 1u << 3, 120.0, 1, 1, 1, rb, 4) == 0);
+
+            /* Reset en kind=3 vuelve a defaults de Ms sin tocar otros. */
+            bpq_magpanel_gate_reset(gp);
+            bpq_magpanel_gates(gp, gates);
+            CK(gates[3].on == 0);
+            bpq_magpanel_free(gp);
         }
     }
 

@@ -290,6 +290,42 @@ int main(void)
 
     bpq_map_free(map);
 
+    /* --- 7b. C6: OverlayColor valido aplica color y c.map == NULL no peta --- */
+    {
+        const char *ov_path = "/tmp/bpq_test_ov_c6.lines";
+        FILE *f = fopen(ov_path, "w");
+        CK(f != NULL);
+        if (f) {
+            fprintf(f, "#layer name=test_red color=#0000FF\n-72.0 -20.0\n-68.0 -20.0\n");
+            fclose(f);
+        }
+        BpqConfig ocfg;
+        memset(&ocfg, 0, sizeof(ocfg));
+        ocfg.map_min_span_deg = 5.0;
+        ocfg.map_zoom_factor = 1.0;
+        snprintf(ocfg.overlay_files[0], sizeof(ocfg.overlay_files[0]), "%s", ov_path);
+        ocfg.n_overlay_files = 1;
+        snprintf(ocfg.overlay_color_layer[0], sizeof(ocfg.overlay_color_layer[0]), "test_red");
+        snprintf(ocfg.overlay_color_hex[0], sizeof(ocfg.overlay_color_hex[0]), "#FF0000");
+        ocfg.n_overlay_colors = 1;
+
+        BpqMap *omap = bpq_map_new(&ocfg);
+        CK(omap != NULL);
+        CK(bpq_map_nlayers(omap) == 1);
+        {
+            BpqLayerInfo li;
+            CK(bpq_map_layer_info(omap, 0, &li) == 0);
+            CK(li.rgb == 0xFF0000u);
+        }
+        bpq_map_free(omap);
+        remove(ov_path);
+
+        /* c.map == NULL no debe desreferenciar puntero nulo. */
+        c.map = NULL;
+        c.pts = pts; c.npts = 1; c.preferred = 0; c.selected = -1;
+        CK(bpq_scene_paint(BPQ_SCENE_MAP_PLAN, &c, buf, W, H, stride) == 0);
+    }
+
     /* --- 7. perfil: slab + topo + soluciones --- */
     {
         const char *slab_path = "/tmp/bpq_test_slab.tmp";
