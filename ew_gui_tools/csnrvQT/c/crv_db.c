@@ -6,9 +6,11 @@
  * tampoco pinta el seed; aqui se pinta el resto, que es la intencion del
  * comentario "pobla el resumen hasta que llegue un evento vivo").
  */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "crv_internal.h"
 
@@ -51,6 +53,7 @@ int crv_db_seed(CrvDb *d, int hours, CrvSnapshot *snap)
     EwGuiMapEvent *evs = NULL;
     EwGuiMagRow *mgs = NULL;
     int n = 0, nm = 0, i, qid;
+    double ot, lon;
 
     if (!d || !d->db || !snap)
         return 0;
@@ -60,11 +63,26 @@ int crv_db_seed(CrvDb *d, int hours, CrvSnapshot *snap)
         return 0;
     }
 
+    ot = crv_iso_epoch(evs[0].origin_time);
+    if (!(ot > 0.0)) {
+        ewguidb_rows_free(evs);
+        return 0;
+    }
+
+    lon = evs[0].longitude;
+    while (lon > 180.0)
+        lon -= 360.0;
+
     snap->lat = evs[0].latitude;
-    snap->lon = evs[0].longitude;
-    snap->depth_km = 0.0;
-    snap->has_depth = 0;
-    snap->origin_time = crv_iso_epoch(evs[0].origin_time);
+    snap->lon = lon;
+    if (isfinite(evs[0].depth)) {
+        snap->depth_km = evs[0].depth;
+        snap->has_depth = 1;
+    } else {
+        snap->depth_km = 0.0;
+        snap->has_depth = 0;
+    }
+    snap->origin_time = ot;
     qid = atoi(evs[0].event_id[0] == 'E' ? evs[0].event_id + 1
                                         : evs[0].event_id);
     crv_mag_reset(&snap->mag, qid);
@@ -73,16 +91,16 @@ int crv_db_seed(CrvDb *d, int hours, CrvSnapshot *snap)
         for (i = 0; i < nm; i++) {
             double v = mgs[i].magnitude_value;
             int st = mgs[i].station_count;
-            if (strcmp(mgs[i].magnitude_type, "ML") == 0) {
+            if (strcasecmp(mgs[i].magnitude_type, "ML") == 0) {
                 snap->mag.ml = v;
                 snap->mag.n_ml = st;
-            } else if (strcmp(mgs[i].magnitude_type, "Mwp") == 0) {
+            } else if (strcasecmp(mgs[i].magnitude_type, "Mwp") == 0) {
                 snap->mag.mwp = v;
                 snap->mag.n_mwp = st;
-            } else if (strcmp(mgs[i].magnitude_type, "Mb") == 0) {
+            } else if (strcasecmp(mgs[i].magnitude_type, "Mb") == 0) {
                 snap->mag.mb = v;
                 snap->mag.n_mb = st;
-            } else if (strcmp(mgs[i].magnitude_type, "Ms") == 0) {
+            } else if (strcasecmp(mgs[i].magnitude_type, "Ms") == 0) {
                 snap->mag.ms = v;
                 snap->mag.n_ms = st;
             }
@@ -90,7 +108,7 @@ int crv_db_seed(CrvDb *d, int hours, CrvSnapshot *snap)
     }
     ewguidb_rows_free(mgs);
 
-    snap->has_data = (snap->origin_time > 0.0);
+    snap->has_data = 1;
     snap->qid = qid;
     snap->version = 0;
     ewguidb_rows_free(evs);

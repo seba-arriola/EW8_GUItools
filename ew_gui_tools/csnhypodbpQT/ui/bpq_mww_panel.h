@@ -51,6 +51,7 @@ public:
     void setBusy(bool on);
     bool busy() const { return m_busy; }
     void setStatus(const QString &txt, bool error);
+    void applyTheme();
 
     /* Resumen para `--dump` (formulario, filas del resultado y salida). */
     QString dumpState() const;
@@ -69,6 +70,7 @@ private:
     BpqMww         *m_mww = nullptr;
     BpqMwwBallCtx   m_ballCtx{};
     bool            m_busy = false;
+    bool            m_statusError = false;
     QVector<BpqMwwParamRow> m_rows;
 
     QLabel          *m_status = nullptr;

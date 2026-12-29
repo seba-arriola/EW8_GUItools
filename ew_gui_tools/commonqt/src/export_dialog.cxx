@@ -1,27 +1,24 @@
 #include "ewguiqt/export_dialog.h"
 
 #include <QFileDialog>
+#include <QFileInfo>
 
 namespace ewguiqt {
 
-ExportChoice pickExportPath(QWidget *parent, const QString &defaultName,
-                            bool vectorFormats)
+ExportChoice resolveExportChoice(const QString &rawPath,
+                                 const QString &selectedFilter,
+                                 bool vectorFormats)
 {
     ExportChoice out;
-    const QString filters = vectorFormats
-        ? QStringLiteral("PNG (*.png);;SVG (*.svg);;PDF (*.pdf)")
-        : QStringLiteral("Images (*.png)");
-
-    QString selectedFilter;
-    QString path = QFileDialog::getSaveFileName(
-        parent, QStringLiteral("Export view"), defaultName,
-        filters, &selectedFilter);
+    QString path = rawPath;
     if (path.isEmpty())
         return out;
 
-    if (path.endsWith(QStringLiteral(".svg"), Qt::CaseInsensitive)) {
+    const QString fileName = QFileInfo(path).fileName();
+
+    if (vectorFormats && path.endsWith(QStringLiteral(".svg"), Qt::CaseInsensitive)) {
         out.format = ExportFormat::Svg;
-    } else if (path.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive)) {
+    } else if (vectorFormats && path.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive)) {
         out.format = ExportFormat::Pdf;
     } else if (path.endsWith(QStringLiteral(".png"), Qt::CaseInsensitive)) {
         out.format = ExportFormat::Png;
@@ -33,12 +30,37 @@ ExportChoice pickExportPath(QWidget *parent, const QString &defaultName,
         path += QStringLiteral(".pdf");
     } else {
         out.format = ExportFormat::Png;
-        if (!path.contains(QLatin1Char('.')))
+        if (!vectorFormats || !fileName.contains(QLatin1Char('.')))
             path += QStringLiteral(".png");
     }
 
     out.path = path;
     return out;
+}
+
+ExportChoice pickExportPath(QWidget *parent, const QString &defaultName,
+                            bool vectorFormats)
+{
+    const QString filters = vectorFormats
+        ? QStringLiteral("PNG (*.png);;SVG (*.svg);;PDF (*.pdf)")
+        : QStringLiteral("Images (*.png)");
+
+    QString selectedFilter;
+    if (vectorFormats) {
+        if (defaultName.endsWith(QStringLiteral(".svg"), Qt::CaseInsensitive))
+            selectedFilter = QStringLiteral("SVG (*.svg)");
+        else if (defaultName.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive))
+            selectedFilter = QStringLiteral("PDF (*.pdf)");
+        else
+            selectedFilter = QStringLiteral("PNG (*.png)");
+    } else {
+        selectedFilter = QStringLiteral("Images (*.png)");
+    }
+
+    const QString path = QFileDialog::getSaveFileName(
+        parent, QStringLiteral("Export view"), defaultName,
+        filters, &selectedFilter);
+    return resolveExportChoice(path, selectedFilter, vectorFormats);
 }
 
 } /* namespace ewguiqt */

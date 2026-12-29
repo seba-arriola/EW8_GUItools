@@ -17,39 +17,33 @@ nok=0
 ok()  { echo "ok   $*"; nok=$((nok + 1)); }
 bad() { echo "FALLA $*"; fail=$((fail + 1)); }
 
-# --- 1. modid propio, sin pisar MOD_CONTROL --------------------------------
+# --- 1. modid en earthworm.d.base -----------------------------------------
 base=$params/earthworm.d.base
 if [ ! -f "$base" ]; then
     bad "falta $base"
 else
-    if grep -qE '^[[:space:]]*Module[[:space:]]+MOD_EW_CONTROLLERQT[[:space:]]+173([[:space:]]|$)' "$base"; then
-        ok "earthworm.d.base declara MOD_EW_CONTROLLERQT 173"
-    else
-        bad "earthworm.d.base no declara MOD_EW_CONTROLLERQT 173"
-    fi
-    # El id 173 no puede estar repetido (GetModId por nombre y por numero).
-    n=$(grep -cE '^[[:space:]]*Module[[:space:]]+[A-Za-z_]+[[:space:]]+173([[:space:]]|$)' "$base")
-    [ "$n" -eq 1 ] && ok "el id 173 es unico" || bad "el id 173 aparece $n veces"
     grep -qE '^[[:space:]]*Module[[:space:]]+MOD_CONTROL[[:space:]]+160([[:space:]]|$)' "$base" \
-        && ok "MOD_CONTROL 160 sigue siendo el del modulo GTK" \
-        || bad "MOD_CONTROL 160 desaparecio"
+        && ok "earthworm.d.base declara MOD_CONTROL 160" \
+        || bad "earthworm.d.base no declara MOD_CONTROL 160"
+    n=$(grep -cE '^[[:space:]]*Module[[:space:]]+[A-Za-z_]+[[:space:]]+160([[:space:]]|$)' "$base")
+    [ "$n" -eq 1 ] && ok "el id 160 es unico" || bad "el id 160 aparece $n veces"
 fi
 
-# --- 2. .d propio ----------------------------------------------------------
-d=$params/ew_controllerqt.d
+# --- 2. .d compartido (ew_controller.d) ------------------------------------
+d=$params/ew_controller.d
 if [ ! -f "$d" ]; then
     bad "falta $d"
 else
-    ok "existe ew_controllerqt.d"
-    grep -qE '^[[:space:]]*MyModuleId[[:space:]]+MOD_EW_CONTROLLERQT([[:space:]]|$)' "$d" \
-        && ok "MyModuleId = MOD_EW_CONTROLLERQT" || bad "MyModuleId incorrecto"
+    ok "existe ew_controller.d"
+    grep -qE '^[[:space:]]*MyModuleId[[:space:]]+MOD_CONTROL([[:space:]]|$)' "$d" \
+        && ok "MyModuleId = MOD_CONTROL" || bad "MyModuleId incorrecto"
     grep -qE '^[[:space:]]*Ring[[:space:]]+CONTROL_RING([[:space:]]|$)' "$d" \
-        && ok "usa CONTROL_RING (mismo anillo, modid distinto)" || bad "Ring incorrecto"
+        && ok "usa CONTROL_RING" || bad "Ring incorrecto"
     grep -qE '^[[:space:]]*PollInt[[:space:]]+[0-9]+' "$d" \
         && ok "declara PollInt" || bad "falta PollInt"
     # No debe declarar rutas de escritura en params (AGENTS §7).
     if grep -qE '^[[:space:]]*(WorkDir|OutDir|StateDir)' "$d"; then
-        bad "ew_controllerqt.d declara rutas de escritura"
+        bad "ew_controller.d declara rutas de escritura"
     else
         ok "sin rutas de escritura en el .d"
     fi
@@ -103,11 +97,11 @@ grep -qxF '/ew_8.0/bin/ew_controllerQT' "$root/.gitignore" \
 # --- 5. --print-config sin DISPLAY -----------------------------------------
 if [ -x "$bin" ] && [ -f "$d" ]; then
     out=$(cd "$params" && env -u DISPLAY -u WAYLAND_DISPLAY \
-          EW_PARAMS="$params" "$bin" --print-config ew_controllerqt.d 2>/dev/null)
+          EW_PARAMS="$params" "$bin" --print-config ew_controller.d 2>/dev/null)
     rc=$?
     if [ "$rc" -eq 0 ]; then
         ok "--print-config sin DISPLAY (rc=0)"
-        printf '%s\n' "$out" | grep -qE '^MyModuleId[[:space:]]+MOD_EW_CONTROLLERQT$' \
+        printf '%s\n' "$out" | grep -qE '^MyModuleId[[:space:]]+MOD_CONTROL$' \
             && ok "print-config saca MyModuleId" || bad "print-config no saca MyModuleId"
         printf '%s\n' "$out" | grep -qE '^Ring[[:space:]]+CONTROL_RING$' \
             && ok "print-config saca Ring" || bad "print-config no saca Ring"

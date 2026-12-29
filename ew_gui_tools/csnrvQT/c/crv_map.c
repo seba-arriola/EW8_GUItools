@@ -239,7 +239,7 @@ static double effective_zoom(const CrvMap *m, const CrvMapView *v,
                              const CrvSnapshot *s, int w, int h)
 {
     if (s && s->has_data)
-        return v->zoom;
+        return (v && v->zoom > 0.0) ? v->zoom : 1.0;
     return fmin((double)w / (double)m->bg_w, (double)h / (double)m->bg_h);
 }
 
@@ -274,6 +274,9 @@ void crv_map_draw(cairo_t *cr, int width, int height,
                   const CrvMap *m, const CrvMapView *v, const CrvSnapshot *s,
                   double dpr)
 {
+    const double pan_x = v ? v->pan_x : 0.0;
+    const double pan_y = v ? v->pan_y : 0.0;
+
     if (!cr || width <= 0 || height <= 0)
         return;
     if (!isfinite(dpr) || dpr <= 0.0)
@@ -294,7 +297,7 @@ void crv_map_draw(cairo_t *cr, int width, int height,
         zoom = effective_zoom(m, v, s, width, height);
 
         cairo_save(cr);
-        cairo_translate(cr, width / 2.0 + v->pan_x, height / 2.0 + v->pan_y);
+        cairo_translate(cr, width / 2.0 + pan_x, height / 2.0 + pan_y);
         cairo_scale(cr, zoom, zoom);
         cairo_translate(cr, -epi_x, -epi_y);
         cairo_set_source_surface(cr, m->bg_surface, 0, 0);
@@ -321,8 +324,8 @@ void crv_map_draw(cairo_t *cr, int width, int height,
         cairo_set_font_size(cr, (12.0 * dpr) / zoom);
 
         {
-            double world_top_y = epi_y - (height / 2.0 + v->pan_y) / zoom;
-            double world_left_x = epi_x - (width / 2.0 + v->pan_x) / zoom;
+            double world_top_y = epi_y - (height / 2.0 + pan_y) / zoom;
+            double world_left_x = epi_x - (width / 2.0 + pan_x) / zoom;
             if (world_top_y < 0)
                 world_top_y = 0;
             if (world_left_x < 0)
@@ -349,8 +352,8 @@ void crv_map_draw(cairo_t *cr, int width, int height,
 
         if (m->ov) {
             CsMapCtx octx = { img_w, img_h, zoom, epi_x, epi_y,
-                              width / 2.0 + v->pan_x,
-                              height / 2.0 + v->pan_y };
+                              width / 2.0 + pan_x,
+                              height / 2.0 + pan_y };
             ewgui_overlay_draw(cr, m->ov, overlay_map, &octx, dpr);
         }
     } else {
@@ -366,8 +369,8 @@ void crv_map_draw(cairo_t *cr, int width, int height,
     }
 
     if (s && s->has_data) {
-        double ex = width / 2.0 + v->pan_x;
-        double ey = height / 2.0 + v->pan_y;
+        double ex = width / 2.0 + pan_x;
+        double ey = height / 2.0 + pan_y;
 
         cairo_new_path(cr);
         cairo_set_source_rgb(cr, 1.0, 0.0, 0.0);

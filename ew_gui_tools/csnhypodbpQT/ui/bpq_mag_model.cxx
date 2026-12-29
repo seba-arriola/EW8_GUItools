@@ -78,6 +78,15 @@ void BpqMagModel::setStationOn(const QString &sta, bool on)
     }
 }
 
+void BpqMagModel::clearExcluded()
+{
+    if (m_off.isEmpty()) return;
+    m_off.clear();
+    if (!m_rows.isEmpty())
+        emit dataChanged(index(0, ColSta), index(m_rows.size() - 1, ColSta),
+                         {Qt::CheckStateRole});
+}
+
 bool BpqMagModel::isChecked(int r) const
 {
     const CsnhypodbpMagRow *mr = row(r);

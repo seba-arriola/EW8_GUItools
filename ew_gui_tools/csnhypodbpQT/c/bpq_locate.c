@@ -14,7 +14,7 @@
  *   - el refinador corre con cwd = su WorkDir, asi que la copia del `.d` la hace
  *     el nucleo (csnhypodbp_cfg_with_refiner_opts), no este archivo.
  */
-#include "bpq_capi.h"
+#include "bpq_internal.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -148,11 +148,6 @@ int bpq_locate_count_origins(const CsnhypodbpStaRow *rows, int nrows,
     }
     return total;
 }
-
-extern int  bpq_mag_prepare_params(const BpqConfig *cfg,
-                                   const BpqMagGate *gates, const char *ewp,
-                                   char *ov_dir, size_t ov_dir_n);
-extern void bpq_mag_cleanup_params(const char *ov_dir);
 
 int bpq_locate_run_gates(const BpqConfig *cfg, const BpqStations *st,
                          const CsnhypodbpSolution *base, const char *locator,

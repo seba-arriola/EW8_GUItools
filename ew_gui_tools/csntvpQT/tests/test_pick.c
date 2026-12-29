@@ -106,8 +106,43 @@ int main(void)
             "pica con la fase armada");
     T_CHECK(tvq_core_pick_phase(c) == 'S', "P7: picar no desarma el modo");
 
+    /* --- 8. borde de minuto: 59.9996 acarrea a :00.000 (nunca :60.000) -- */
+    rc = tvq_pick_msg_format(msg, sizeof msg, 50, 175, 0, 8, "AAA", "HHZ", "XX",
+                             "--", 'P', 1700000039.9996);
+    T_CHECK(rc == 0, "formatea borde de minuto");
+    T_CHECK(strstr(msg, "20231114221400.000") != NULL,
+            "59.9996 acarrea al minuto siguiente");
+    T_CHECK(strstr(msg, "60.000") == NULL, "nunca emite :60.000");
+
     tvq_core_free(c);
     tvq_config_free(cfg);
+
+    /* --- 9. estacion multi-canal: eco en fila 1 no se duplica en fila 0 - */
+    {
+        TvqConfig *cfg2 = tvq_t_cfg("two.sta",
+                                    "AAA HHZ XX -- 1.0\n"
+                                    "AAA HHN XX -- 1.0\n");
+        TvqCore *c2;
+        TvqStationInfo si0, si1;
+        char echo[TVQ_PICK_MSG_MAX];
+
+        cfg2->module_id = 175;
+        c2 = tvq_core_new(cfg2, err, sizeof err);
+        T_CHECK(c2 && tvq_core_load_stations(c2, err, sizeof err) == 0,
+                "core con 2 canales de AAA");
+        tvq_core_set_hold(c2, 1);
+        T_CHECK(tvq_core_place_pick(c2, 1, 2000.0, 'S') == 1,
+                "picada en fila 1 (HHN)");
+        tvq_core_last_pick(c2, echo, sizeof echo);
+        T_CHECK(tvq_core_ingest_pick(c2, echo, (int)strlen(echo)) == 1,
+                "eco propio aceptado en estacion multi-canal");
+        T_CHECK(tvq_core_station_info(c2, 0, &si0) == 1 && si0.n_picks == 0,
+                "fila 0 no recibe duplicado del eco de fila 1");
+        T_CHECK(tvq_core_station_info(c2, 1, &si1) == 1 && si1.n_picks == 1,
+                "fila 1 mantiene su unica picada");
+        tvq_core_free(c2);
+        tvq_config_free(cfg2);
+    }
 
     printf(tvq_t_fail ? "FALLAS: test_pick\n" : "OK: test_pick\n");
     return tvq_t_fail ? 1 : 0;

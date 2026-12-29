@@ -119,6 +119,28 @@ else
         && ok "boton derecho no panea" || bad "el boton derecho paneo ($PRX,$PRY)"
 fi
 
+# --- matriz HiDPI offscreen (1.5x y 2x) -------------------------------------
+for scale in 1.5 2; do
+    H_INT="$(cd "$PARAMS" && QT_QPA_PLATFORM=offscreen QT_SCALE_FACTOR="$scale" \
+             CSNRVQT_MODE=--interact "$BIN" "$TMP/ui.d" 2>/dev/null)"
+    RC=$?
+    H_DPR=$(printf '%s\n' "$H_INT" | sed -n 's/^dpr=//p' | head -n 1)
+    H_AX=$(printf '%s\n' "$H_INT" | sed -n 's/^anchor_before_x=//p' | head -n 1)
+    H_AY=$(printf '%s\n' "$H_INT" | sed -n 's/^anchor_before_y=//p' | head -n 1)
+    H_BX=$(printf '%s\n' "$H_INT" | sed -n 's/^anchor_after_x=//p' | head -n 1)
+    H_BY=$(printf '%s\n' "$H_INT" | sed -n 's/^anchor_after_y=//p' | head -n 1)
+    if [ "$RC" -eq 0 ] && [ -n "$H_DPR" ] && \
+       LC_ALL=C awk -v d="$H_DPR" -v s="$scale" -v ax="$H_AX" -v ay="$H_AY" \
+                    -v bx="$H_BX" -v by="$H_BY" \
+           'BEGIN { dx=bx-ax; dy=by-ay; if(dx<0)dx=-dx; if(dy<0)dy=-dy;
+                    dd=d-s; if(dd<0)dd=-dd;
+                    exit !(dd < 0.05 && dx <= 1.0 && dy <= 1.0) }'; then
+        ok "HiDPI ${scale}x: dpr=${H_DPR}, ancla estable"
+    else
+        bad "HiDPI ${scale}x fallo (rc=$RC dpr=${H_DPR:-?})"
+    fi
+done
+
 if [ "$fail" -eq 0 ]; then
     echo "OK: UI offscreen (dump/layout/shot/interact)"
 else

@@ -40,7 +40,7 @@ typedef struct {
     double                  tr_rate;
     int32_t                 s_first, s_mid, s_last;
     int                     kind;
-    const CsnhypodbpMagCfg *cfg;
+    CsnhypodbpMagCfg        cfg_val;
     double                  a, span;
     CsnhypodbpMagView       view;
 } MagViewCacheSlot;
@@ -82,7 +82,7 @@ static const CsnhypodbpMagView *magview_cached(const BpqTrace *btr, int kind,
         if (s->tr == btr && s->tr_n == n &&
             fabs(s->tr_t0 - t0) <= 1e-6 && fabs(s->tr_rate - rate) <= 1e-6 &&
             s->s_first == s0 && s->s_mid == sm && s->s_last == sl &&
-            s->kind == kind && s->cfg == cfg &&
+            s->kind == kind && memcmp(&s->cfg_val, cfg, sizeof(*cfg)) == 0 &&
             fabs(s->a - a) <= 1e-6 && fabs(s->span - span) <= 1e-6) {
             s->stamp = ++g_mv_stamp;
             return &s->view;
@@ -116,7 +116,7 @@ static const CsnhypodbpMagView *magview_cached(const BpqTrace *btr, int kind,
     g_mv_cache[victim].s_mid = sm;
     g_mv_cache[victim].s_last = sl;
     g_mv_cache[victim].kind = kind;
-    g_mv_cache[victim].cfg = cfg;
+    g_mv_cache[victim].cfg_val = *cfg;
     g_mv_cache[victim].a = a;
     g_mv_cache[victim].span = span;
     return &g_mv_cache[victim].view;
@@ -316,6 +316,12 @@ static void draw_strip(cairo_t *cr, const struct mag_geo *g,
         cairo_fill(cr);
     }
 
+    /* Recortar handle, bordes, ancla y etiquetas al area de trazas [g->l, g->r]
+     * para que nunca invadan el margen izquierdo de canales al hacer zoom. */
+    cairo_save(cr);
+    cairo_rectangle(cr, g->l, hy, g->r - g->l, g->b - hy);
+    cairo_clip(cr);
+
     /* Handle relleno debajo del titulo: ambar (.d) o naranja (manual). */
     cairo_set_source_rgb(cr, c->touched ? 0.93 : 0.87,
                          c->touched ? 0.62 : 0.80,
@@ -354,6 +360,7 @@ static void draw_strip(cairo_t *cr, const struct mag_geo *g,
     label(cr, x0 + 2.0 * dpr, hy + hh - 4.0 * dpr, txt, 9.0 * dpr);
     snprintf(txt, sizeof(txt), "%+.0f", c->t1);
     label(cr, x1 - 22.0 * dpr, hy + hh - 4.0 * dpr, txt, 9.0 * dpr);
+    cairo_restore(cr);
 }
 
 void bpq_mag_draw(cairo_t *cr, int w, int h, const BpqMagCtx *c)

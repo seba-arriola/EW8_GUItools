@@ -1,10 +1,16 @@
 /* C4: `boot()` resuelve los flags headless SIN crear QApplication (funcionan
  * sin DISPLAY) y deja LC_NUMERIC en "C" tambien despues de crear la app. */
 #include <clocale>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <unistd.h>
 
 #include <QApplication>
+#include <QDialog>
+#include <QImageReader>
+#include <QStyle>
+#include <QTimer>
 
 #include "ewguiqt/boot.h"
 
@@ -81,6 +87,24 @@ int main()
                   "LC_NUMERIC no quedo en C tras crear QApplication");
             CHECK(app.applicationName() == QStringLiteral("probeqt"),
                   "applicationName no se aplico");
+            CHECK(app.style() &&
+                      app.style()->objectName().compare(QStringLiteral("fusion"),
+                                                        Qt::CaseInsensitive) == 0,
+                  "boot() debe fijar el estilo Fusion");
+            CHECK(QImageReader::allocationLimit() == 1024,
+                  "boot() debe subir QImageReader::allocationLimit a 1024 MB");
+
+            /* Cierre limpio por SIGTERM incluso con un QDialog modal abierto. */
+            QDialog modal;
+            QTimer::singleShot(10, [&]() { ::kill(::getpid(), SIGTERM); });
+            QTimer::singleShot(2000, &app, [&]() {
+                CHECK(false, "SIGTERM no cerro el dialogo modal en 2 s");
+                modal.reject();
+                app.quit();
+            });
+            modal.exec();
+            CHECK(app.property("ewguiqt_signal_quit").toBool(),
+                  "SIGTERM debe marcar ewguiqt_signal_quit en la app");
             return 0;
         });
     CHECK(rc_gui == 0, "el callback GUI devolvio un rc distinto");

@@ -18,44 +18,67 @@ if [ ! -x "$bin" ]; then
     exit 1
 fi
 
-out=$(cd "$params" && \
-      EW_PARAMS="$params" QT_QPA_PLATFORM=offscreen ECQ_MODE=--layout \
-      /usr/bin/timeout 30 "$bin" ew_controllerqt.d 2>/dev/null)
-rc=$?
+# Aislamiento estricto: nunca tocar CONTROL_RING ni params/ de produccion.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/params" "$tmp/log"
+cp "$params/earthworm.d.base" "$tmp/params/earthworm.d"
+[ -f "$params/earthworm_global.d" ] && cp "$params/earthworm_global.d" "$tmp/params/"
+grep -q 'MOD_EW_CONTROLLERQT' "$tmp/params/earthworm.d" || \
+    printf ' Module   MOD_EW_CONTROLLERQT   173    # test\n' >> "$tmp/params/earthworm.d"
+grep -q 'TEST_CTRL_RING' "$tmp/params/earthworm.d" || \
+    printf ' Ring   TEST_CTRL_RING     1061\n' >> "$tmp/params/earthworm.d"
+
+cat > "$tmp/params/test_layout.d" <<EOF
+MyModuleId      MOD_EW_CONTROLLERQT
+Ring            TEST_CTRL_RING
+HeartBeatInt    30
+PollInt         3600
+LogFile         0
+LogDir          $tmp/log
+EOF
 
 fail=0
 ok()  { echo "ok   $*"; }
 bad() { echo "FALLA $*"; fail=$((fail + 1)); }
 
-metric() {  # metric <nombre>
-    printf '%s\n' "$out" | awk -v k="metric $1" '$1" "$2==k {print $3}'
+metric() {  # metric <out> <nombre>
+    printf '%s\n' "$1" | awk -v k="metric $2" '$1" "$2==k {print $3}'
 }
 
-if [ "$rc" -ne 0 ]; then
-    bad "--layout devolvio rc=$rc"
-    printf '%s\n' "$out" | tail -5
-    exit 1
-fi
+for scale in 1 1.5 2; do
+    out=$(cd "$tmp/params" && \
+          EW_PARAMS="$tmp/params" EW_LOG="$tmp/log" \
+          QT_QPA_PLATFORM=offscreen QT_SCALE_FACTOR="$scale" ECQ_MODE=--layout \
+          /usr/bin/timeout 30 "$bin" test_layout.d 2>/dev/null)
+    rc=$?
 
-gap=$(metric gap_details_ring)
-rings=$(metric rings_height)
-minw=$(metric window_min_width)
-minh=$(metric window_min_height)
+    if [ "$rc" -ne 0 ]; then
+        bad "[scale=$scale] --layout devolvio rc=$rc"
+        printf '%s\n' "$out" | tail -5
+        continue
+    fi
 
-[ -n "$gap" ] && [ "$gap" -ge 0 ] && [ "$gap" -le 40 ] \
-    && ok "gap Details->Ring = ${gap}px (<= 40)" \
-    || bad "gap Details->Ring = '${gap}' (esperado 0..40)"
+    gap=$(metric "$out" gap_details_ring)
+    rings=$(metric "$out" rings_height)
+    minw=$(metric "$out" window_min_width)
+    minh=$(metric "$out" window_min_height)
 
-[ -n "$rings" ] && [ "$rings" -ge 200 ] \
-    && ok "alto del panel de anillos = ${rings}px (>= 200)" \
-    || bad "alto del panel de anillos = '${rings}' (esperado >= 200)"
+    [ -n "$gap" ] && [ "$gap" -ge 0 ] && [ "$gap" -le 40 ] \
+        && ok "[scale=$scale] gap Details->Ring = ${gap}px (<= 40)" \
+        || bad "[scale=$scale] gap Details->Ring = '${gap}' (esperado 0..40)"
 
-[ -n "$minw" ] && [ "$minw" -le 700 ] \
-    && ok "ancho minimo de la ventana = ${minw}px (<= 700)" \
-    || bad "ancho minimo de la ventana = '${minw}' (esperado <= 700)"
+    [ -n "$rings" ] && [ "$rings" -ge 200 ] \
+        && ok "[scale=$scale] alto del panel de anillos = ${rings}px (>= 200)" \
+        || bad "[scale=$scale] alto del panel de anillos = '${rings}' (esperado >= 200)"
 
-[ -n "$minh" ] && [ "$minh" -le 640 ] \
-    && ok "alto minimo de la ventana = ${minh}px (<= 640)" \
-    || bad "alto minimo de la ventana = '${minh}' (esperado <= 640)"
+    [ -n "$minw" ] && [ "$minw" -le 700 ] \
+        && ok "[scale=$scale] ancho minimo de la ventana = ${minw}px (<= 700)" \
+        || bad "[scale=$scale] ancho minimo de la ventana = '${minw}' (esperado <= 700)"
+
+    [ -n "$minh" ] && [ "$minh" -le 640 ] \
+        && ok "[scale=$scale] alto minimo de la ventana = ${minh}px (<= 640)" \
+        || bad "[scale=$scale] alto minimo de la ventana = '${minh}' (esperado <= 640)"
+done
 
 exit "$fail"

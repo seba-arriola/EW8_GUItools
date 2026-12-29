@@ -16,6 +16,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,7 +54,7 @@ struct BpqMww {
     int             seeded;
     pthread_mutex_t proc_mu;
     pid_t           run_pgid;
-    volatile int    cancel;
+    _Atomic int     cancel;
 };
 
 static void copy_str(char *dst, size_t n, const char *src)
@@ -96,11 +97,20 @@ BpqMww *bpq_mww_new(const BpqConfig *cfg, char *err, size_t errn)
     return m;
 }
 
+void bpq_mww_reset_cancel(BpqMww *m)
+{
+    if (!m) return;
+    pthread_mutex_lock(&m->proc_mu);
+    atomic_store_explicit(&m->cancel, 0, memory_order_release);
+    m->run_pgid = 0;
+    pthread_mutex_unlock(&m->proc_mu);
+}
+
 void bpq_mww_cancel(BpqMww *m)
 {
     if (!m) return;
     pthread_mutex_lock(&m->proc_mu);
-    m->cancel = 1;
+    atomic_store_explicit(&m->cancel, 1, memory_order_release);
     if (m->run_pgid > 0) {
         kill(-m->run_pgid, SIGKILL);
         kill(m->run_pgid, SIGKILL);
@@ -313,6 +323,8 @@ static int read_all(const char *path, char **buf, size_t *cap)
             char *p = (char *)realloc(*buf, c);
 
             if (!p) {
+                if (*buf && *cap > 0)
+                    (*buf)[n < *cap ? n : *cap - 1] = '\0';
                 fclose(f);
                 return -1;
             }
@@ -416,7 +428,7 @@ static int run_mww_script(BpqMww *m, const CsnwphaseCfg *cfg, double magnitude,
     fprintf(log, "##### fin script run.sh #####\n");
     fclose(log);
 
-    if (m->cancel) {
+    if (atomic_load_explicit(&m->cancel, memory_order_acquire)) {
         if (err && errlen) snprintf(err, errlen, "cancelado");
         return -2;
     }
@@ -452,7 +464,7 @@ static int run_mww_script(BpqMww *m, const CsnwphaseCfg *cfg, double magnitude,
     close(sync_fd[1]);
     pthread_mutex_lock(&m->proc_mu);
     m->run_pgid = pid;
-    if (m->cancel) {
+    if (atomic_load_explicit(&m->cancel, memory_order_acquire)) {
         kill(-pid, SIGKILL);
         kill(pid, SIGKILL);
         cancelled = 1;
@@ -476,7 +488,8 @@ static int run_mww_script(BpqMww *m, const CsnwphaseCfg *cfg, double magnitude,
                 m->run_pgid = 0;
                 reaped = 1;
             }
-            if (m->cancel) cancelled = 1;
+            if (atomic_load_explicit(&m->cancel, memory_order_acquire))
+                cancelled = 1;
         }
         pthread_mutex_unlock(&m->proc_mu);
 
@@ -497,7 +510,7 @@ static int run_mww_script(BpqMww *m, const CsnwphaseCfg *cfg, double magnitude,
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     }
     close(sync_fd[0]);
-    if (m->cancel) cancelled = 1;
+    if (atomic_load_explicit(&m->cancel, memory_order_acquire)) cancelled = 1;
 
     if (WIFEXITED(status)) rc = WEXITSTATUS(status);
     else if (WIFSIGNALED(status)) rc = 128 + WTERMSIG(status);
@@ -541,10 +554,12 @@ BpqMwwResult *bpq_mww_run(BpqMww *m, int dry_run, char *err, size_t errn)
         return NULL;
     }
 
-    pthread_mutex_lock(&m->proc_mu);
-    m->cancel = 0;
-    m->run_pgid = 0;
-    pthread_mutex_unlock(&m->proc_mu);
+    if (atomic_load_explicit(&m->cancel, memory_order_acquire)) {
+        copy_str(m->runerr, sizeof(m->runerr), "cancelado");
+        build_texts(m);
+        if (err && errn) copy_str(err, errn, m->runerr);
+        return NULL;
+    }
 
     cfg = m->cfg;
     in = m->in;
@@ -556,7 +571,7 @@ BpqMwwResult *bpq_mww_run(BpqMww *m, int dry_run, char *err, size_t errn)
 
     rc = csnwphase_input_prep(&cfg, &in, m->rundir, &nsta, &ntr, ebuf,
                               sizeof(ebuf));
-    if (m->cancel) {
+    if (atomic_load_explicit(&m->cancel, memory_order_acquire)) {
         copy_str(m->runerr, sizeof(m->runerr), "cancelado");
         build_texts(m);
         if (err && errn) copy_str(err, errn, m->runerr);
@@ -575,7 +590,7 @@ BpqMwwResult *bpq_mww_run(BpqMww *m, int dry_run, char *err, size_t errn)
     else
         rc = run_mww_script(m, &cfg, in.magnitude, ebuf, sizeof(ebuf));
 
-    if (rc == -2 || m->cancel) {
+    if (rc == -2 || atomic_load_explicit(&m->cancel, memory_order_acquire)) {
         copy_str(m->runerr, sizeof(m->runerr), "cancelado");
         build_texts(m);
         if (err && errn) copy_str(err, errn, m->runerr);
@@ -678,6 +693,7 @@ void bpq_mww_ball_snapshot(const BpqMww *m, BpqMwwBallCtx *out)
 {
     if (!out) return;
     memset(out, 0, sizeof(*out));
+    out->dpr = 1.0;
     if (!m || !m->have_out) return;
     out->have_out = 1;
     if (!m->res.out.have_mt) return;

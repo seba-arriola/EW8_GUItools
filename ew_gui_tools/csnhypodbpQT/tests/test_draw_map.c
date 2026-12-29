@@ -195,6 +195,22 @@ int main(void)
         CK(buf[0] != 0 || buf[1] != 0 || buf[2] != 0);
     }
 
+    /* --- 4b. zoom regional alto (15x): el borde negro no tapa el relleno -- */
+    {
+        CsnhypodbpMapPt one = pts[1];
+        double rx = 0.0, ry = 0.0;
+        ewgui_geo_project(one.lat, one.lon, 360.0, 180.0, &rx, &ry);
+        c.pts = &one; c.npts = 1; c.preferred = 0; c.selected = -1;
+        c.zoom = 15.0; c.cx = rx; c.cy = ry; c.pan_x = 0.0; c.pan_y = 0.0;
+        memset(buf, 0, (size_t)stride * H);
+        CK(bpq_scene_paint(BPQ_SCENE_MAP_PLAN, &c, buf, W, H, stride) == 0);
+        CK(count_px(buf, stride, PX_RED) > 20);
+        c.selected = 0;
+        memset(buf, 0, (size_t)stride * H);
+        CK(bpq_scene_paint(BPQ_SCENE_MAP_PLAN, &c, buf, W, H, stride) == 0);
+        CK(count_px(buf, stride, PX_GREEN) > 20);
+    }
+
     /* --- 5. los 3 puntos a la vez quedan dentro del lienzo --- */
     {
         double zoom, cx, cy;

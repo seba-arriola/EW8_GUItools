@@ -23,6 +23,12 @@ struct ExportChoice {
     ExportFormat format = ExportFormat::Png;
 };
 
+/* Resuelve formato y extension sobre la ruta devuelta por QFileDialog
+ * (funcion pura testeable sin dialogo). */
+ExportChoice resolveExportChoice(const QString &path,
+                                 const QString &selectedFilter,
+                                 bool vectorFormats = true);
+
 ExportChoice pickExportPath(QWidget *parent,
                             const QString &defaultName = QString(),
                             bool vectorFormats = true);

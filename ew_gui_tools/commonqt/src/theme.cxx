@@ -43,7 +43,9 @@ void set_dark_mode(QApplication &app, bool on)
     if (!app.property(kLightPaletteProperty).isValid())
         app.setProperty(kLightPaletteProperty, QVariant::fromValue(app.palette()));
 
-    QPalette p;
+    /* Construir desde base oscura para que Fusion derive Light/Midlight/Dark/
+     * Mid/Shadow oscuros (sin biseles ni separadores blancos). */
+    QPalette p(QColor(0x3a, 0x3a, 0x3a), QColor(0x2b, 0x2b, 0x2b));
     p.setColor(QPalette::Window, QColor(0x2b, 0x2b, 0x2b));
     p.setColor(QPalette::WindowText, QColor(0xe6, 0xe6, 0xe6));
     p.setColor(QPalette::Base, QColor(0x1e, 0x1e, 0x1e));

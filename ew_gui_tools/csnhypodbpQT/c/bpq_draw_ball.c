@@ -20,20 +20,21 @@ void bpq_mww_ball_draw_ctx(cairo_t *cr, int w, int h, const BpqMwwBallCtx *c)
     unsigned char *data;
     int stride, n, x, y, ox, oy;
     double R;
+    const double dpr = (c && isfinite(c->dpr) && c->dpr > 0.0) ? c->dpr : 1.0;
 
     if (!cr || w <= 0 || h <= 0) return;
 
     cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
     cairo_paint(cr);
 
-    n = (w < h ? w : h) - 6;
+    n = (w < h ? w : h) - (int)llround(6.0 * dpr);
     if (n < 40) return;
     if (!c || !c->have_out || !c->have_mt) {
         cairo_set_source_rgb(cr, 0.45, 0.45, 0.45);
         cairo_select_font_face(cr, "sans", CAIRO_FONT_SLANT_NORMAL,
                                CAIRO_FONT_WEIGHT_NORMAL);
-        cairo_set_font_size(cr, 12.0);
-        cairo_move_to(cr, 8.0, h / 2.0);
+        cairo_set_font_size(cr, 12.0 * dpr);
+        cairo_move_to(cr, 8.0 * dpr, h / 2.0);
         cairo_show_text(cr, (c && c->have_out) ? "sin mecanismo focal"
                                                : "sin resultado");
         return;
@@ -93,7 +94,7 @@ void bpq_mww_ball_draw_ctx(cairo_t *cr, int w, int h, const BpqMwwBallCtx *c)
     /* Contorno del circulo: sin el, un mecanismo dilatado se confunde con el
      * fondo blanco. */
     cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.55);
-    cairo_set_line_width(cr, 1.0);
+    cairo_set_line_width(cr, 1.0 * dpr);
     cairo_arc(cr, ox + n / 2.0, oy + n / 2.0, R, 0.0, 2.0 * M_PI);
     cairo_stroke(cr);
 }

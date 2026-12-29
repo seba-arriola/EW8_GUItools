@@ -58,8 +58,16 @@ public:
 
     /* Se llama DIRECTO desde el hilo GUI: mientras runJob bloquea el bucle de
      * eventos del worker, una conexion en cola no se atenderia nunca. */
-    void resetCancel()   { m_cancel.store(0); m_cCancel = 0; }
-    void requestCancel() { m_cancel.store(1); m_cCancel = 1; }
+    void resetCancel()
+    {
+        m_cancel.store(0, std::memory_order_release);
+        __atomic_store_n(&m_cCancel, 0, __ATOMIC_RELEASE);
+    }
+    void requestCancel()
+    {
+        m_cancel.store(1, std::memory_order_release);
+        __atomic_store_n(&m_cCancel, 1, __ATOMIC_RELEASE);
+    }
 
 signals:
     /* `out` es del receptor (delete). `ok` = 0 si no hubo solucion y `err` trae

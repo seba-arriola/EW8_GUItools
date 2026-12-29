@@ -25,32 +25,86 @@
 
 #include "ecq_capi.h"
 
+static const char *strip_dir(const char *s)
+{
+    const char *slash;
+
+    if (!s)
+        return "";
+    slash = strrchr(s, '/');
+    return slash ? slash + 1 : s;
+}
+
+static int ends_with_ci(const char *s, const char *suffix)
+{
+    const size_t slen = s ? strlen(s) : 0;
+    const size_t flen = suffix ? strlen(suffix) : 0;
+
+    return slen >= flen && flen > 0 &&
+           strcasecmp(s + slen - flen, suffix) == 0;
+}
+
+static int scan_prefix(const char *logdir, const char *prefix,
+                       char *best, size_t bestlen)
+{
+    DIR *d;
+    struct dirent *e;
+    struct stat st;
+    time_t best_t = 0;
+    int found = 0;
+    const size_t plen = strlen(prefix);
+
+    if (!prefix || !*prefix)
+        return 0;
+    d = opendir(logdir);
+    if (!d)
+        return -1;
+
+    while ((e = readdir(d)) != NULL) {
+        char path[1024];
+        int w;
+
+        if (strncasecmp(e->d_name, prefix, plen) != 0)
+            continue;
+        if (!ends_with_ci(e->d_name, ".log"))
+            continue;
+        w = snprintf(path, sizeof(path), "%s/%s", logdir, e->d_name);
+        if (w < 0 || (size_t)w >= sizeof(path))
+            continue;
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+            continue;
+        /* >= para que dos ficheros del mismo segundo resuelvan al ultimo leido
+         * (mismo criterio que el scan del GTK). */
+        if (!found || st.st_mtime >= best_t) {
+            best_t = st.st_mtime;
+            snprintf(best, bestlen, "%s", path);
+            found = 1;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
 static void base_prefix(const char *name, const char *config, char *out, size_t n)
 {
     const char *base = (config && *config) ? config : name;
-    const char *slash;
 
     if (name && strcmp(name, "startstop") == 0)
         base = "startstop";
-    if (!base)
-        base = "";
-    /* basename por si el campo trae ruta. */
-    slash = strrchr(base, '/');
-    if (slash)
-        base = slash + 1;
+    base = strip_dir(base);
     snprintf(out, n, "%s_", base);
 }
 
 int ecq_log_path(const char *logdir, const char *name, const char *config,
                  char *out, size_t outlen, char *err, size_t errlen)
 {
-    DIR *d;
-    struct dirent *e;
-    struct stat st;
     char prefix[160];
-    char best[600];
-    time_t best_t = 0;
+    char alt_prefix[160] = "";
+    char best[1024];
     int found = 0;
+    const char *nbase = strip_dir(name);
+    const char *cbase = strip_dir(config);
+    int prefer_name = 0;
 
     if (out && outlen)
         out[0] = '\0';
@@ -62,36 +116,33 @@ int ecq_log_path(const char *logdir, const char *name, const char *config,
             snprintf(err, errlen, "(LogDir not accessible: )");
         return -1;
     }
-    d = opendir(logdir);
-    if (!d) {
+
+    base_prefix(name, config, prefix, sizeof(prefix));
+    /* Los puertos *QT que reutilizan el .d legado (`ew_controllerQT ew_controller.d`,
+     * `csnrvQT csnrv.d`, `csnstaevdispQT csnstaevdisp.d`) escriben `<proceso>_*.log`.
+     * Si `name` termina en QT y difiere de `config`, probamos primero `<name>_`. */
+    if (*nbase && *cbase && strcasecmp(nbase, cbase) != 0 &&
+        strcmp(nbase, "startstop") != 0) {
+        snprintf(alt_prefix, sizeof(alt_prefix), "%s_", nbase);
+        if (ends_with_ci(nbase, "QT"))
+            prefer_name = 1;
+    }
+
+    if (prefer_name) {
+        found = scan_prefix(logdir, alt_prefix, best, sizeof(best));
+        if (found == 0)
+            found = scan_prefix(logdir, prefix, best, sizeof(best));
+    } else {
+        found = scan_prefix(logdir, prefix, best, sizeof(best));
+        if (found == 0 && alt_prefix[0])
+            found = scan_prefix(logdir, alt_prefix, best, sizeof(best));
+    }
+
+    if (found < 0) {
         if (err)
             snprintf(err, errlen, "(LogDir not accessible: %s)", logdir);
         return -1;
     }
-
-    base_prefix(name, config, prefix, sizeof(prefix));
-
-    while ((e = readdir(d)) != NULL) {
-        char path[600];
-        const size_t plen = strlen(prefix);
-
-        if (strncasecmp(e->d_name, prefix, plen) != 0)
-            continue;
-        if (!strstr(e->d_name, ".log"))
-            continue;
-        snprintf(path, sizeof(path), "%s/%s", logdir, e->d_name);
-        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
-            continue;
-        /* >= para que dos ficheros del mismo segundo resuelvan al ultimo leido
-         * (mismo criterio que el scan del GTK). */
-        if (!found || st.st_mtime >= best_t) {
-            best_t = st.st_mtime;
-            snprintf(best, sizeof(best), "%s", path);
-            found = 1;
-        }
-    }
-    closedir(d);
-
     if (!found) {
         if (err)
             snprintf(err, errlen, "(no log file)");

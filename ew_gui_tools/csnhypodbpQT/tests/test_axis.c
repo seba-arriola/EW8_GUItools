@@ -72,6 +72,9 @@ static void testStep(void)
     CK(fabs(bpq_axis_step(120.0, 400.0, 1.0) - 50.0) < 1e-9);
     CK(fabs(bpq_axis_step(600.0, 400.0, 1.0) - 200.0) < 1e-9);
     CK(fabs(bpq_axis_step(1.0, 400.0, 1.0) - 0.2) < 1e-9);
+    CK(fabs(bpq_axis_step(0.1, 400.0, 1.0) - 0.02) < 1e-9);
+    CK(fabs(bpq_axis_step(INFINITY, 400.0, 1.0) - 1.0) < 1e-9);
+    CK(fabs(bpq_axis_step(NAN, 400.0, 1.0) - 1.0) < 1e-9);
     CK(fabs(bpq_axis_step(0.0, 400.0, 1.0) - 1.0) < 1e-9);
     CK(fabs(bpq_axis_step(120.0, 0.0, 1.0) - 1.0) < 1e-9);
 }

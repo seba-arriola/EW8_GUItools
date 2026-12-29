@@ -112,7 +112,7 @@ static void marker_rgb(int kind, int selected, double *r, double *g, double *b)
 }
 
 static void draw_marker(cairo_t *cr, double x, double y, double radius,
-                        int kind, int selected)
+                        double line_w, int kind, int selected)
 {
     double r, g, b;
     marker_rgb(kind, selected, &r, &g, &b);
@@ -120,7 +120,7 @@ static void draw_marker(cairo_t *cr, double x, double y, double radius,
     cairo_arc(cr, x, y, radius, 0.0, 2.0 * M_PI);
     cairo_fill_preserve(cr);
     cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
-    cairo_set_line_width(cr, 0.8);
+    cairo_set_line_width(cr, line_w);
     cairo_stroke(cr);
 }
 
@@ -242,7 +242,7 @@ void bpq_profile_draw(cairo_t *cr, int w, int h, const BpqProfileCtx *c)
             if (!isfinite(p->lon) || !isfinite(p->depth)) continue;
             csnhypodbp_frame_project(&f, p->lon, -p->depth, &sx, &sy);
             draw_marker(cr, sx, sy, ((p->kind == 1 || p->kind == 2) ? 5.5 : 3.5) * dpr,
-                        p->kind, 0);
+                        0.8 * dpr, p->kind, 0);
         }
     }
     if (c->selected >= 0 && c->selected < c->npts) {
@@ -250,7 +250,7 @@ void bpq_profile_draw(cairo_t *cr, int w, int h, const BpqProfileCtx *c)
         double sx, sy;
         if (isfinite(p->lon) && isfinite(p->depth)) {
             csnhypodbp_frame_project(&f, p->lon, -p->depth, &sx, &sy);
-            draw_marker(cr, sx, sy, 7.0 * dpr, p->kind, 1);
+            draw_marker(cr, sx, sy, 7.0 * dpr, 0.8 * dpr, p->kind, 1);
         }
     }
     cairo_restore(cr);

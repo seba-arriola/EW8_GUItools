@@ -97,8 +97,12 @@ TvqMainWindow::TvqMainWindow(TvqConfig *cfg, TvqCore *core, QWidget *parent)
 
 TvqMainWindow::~TvqMainWindow()
 {
+    if (m_timer)
+        m_timer->stop();
+    if (m_bg)
+        m_bg->stop();
     /* El canvas puede recibir un paint durante la destruccion: se le quita la
-     * funcion antes de que el core se libere (main.cxx lo hace despues). */
+     * funcion antes de que el core se libere (main.cxx destruye `win` primero). */
     if (m_traces)
         m_traces->setPaintFn({});
     if (m_axis)
@@ -115,6 +119,7 @@ void TvqMainWindow::buildMenu()
     QMenu *view = menuBar()->addMenu(QStringLiteral("&View"));
     m_dark = view->addAction(QStringLiteral("Dark mode"));
     m_dark->setCheckable(true);
+    m_dark->setChecked(ewguiqt::dark_mode(*qApp));
     connect(m_dark, &QAction::toggled, this, &TvqMainWindow::onToggleDark);
 
     QMenu *disp = menuBar()->addMenu(QStringLiteral("&Display"));
@@ -342,8 +347,8 @@ void TvqMainWindow::onHovered(double x, double y)
     if (!m_traces || !m_core)
         return;
 
-    const bool inside = ((int)x > TVQ_PANEL_WIDTH &&
-                         (int)x < m_traces->width() &&
+    const bool inside = (x > (double)TVQ_PANEL_WIDTH &&
+                         x < (double)m_traces->width() &&
                          y >= 0.0 && y < (double)m_traces->height());
     double oldx = -1.0;
     const int was = tvq_core_guide(m_core, &oldx);
@@ -352,7 +357,8 @@ void TvqMainWindow::onHovered(double x, double y)
         return;   /* mismo estado: no repintar por cada pixel del raton */
 
     tvq_core_set_guide(m_core, x, inside ? 1 : 0);
-    m_traces->requestRepaint();
+    if (tvq_core_pick_phase(m_core) != '\0')
+        m_traces->requestRepaint();
 }
 
 void TvqMainWindow::onLeft()
@@ -364,7 +370,8 @@ void TvqMainWindow::onLeft()
     if (!tvq_core_guide(m_core, &x))
         return;
     tvq_core_set_guide(m_core, -1.0, 0);
-    m_traces->requestRepaint();
+    if (tvq_core_pick_phase(m_core) != '\0')
+        m_traces->requestRepaint();
 }
 
 void TvqMainWindow::repaintAll()
@@ -409,7 +416,9 @@ void TvqMainWindow::updatePickCursor()
     double rgb[3] = { 0.0, 0.0, 0.0 };
     tvq_core_get_colour(m_core, ph == 'S' ? TVQ_COLOUR_S : TVQ_COLOUR_P, rgb);
 
-    QPixmap pm(26, 26);
+    const qreal dpr = std::max<qreal>(1.0, m_traces->devicePixelRatioF());
+    QPixmap pm(qRound(26 * dpr), qRound(26 * dpr));
+    pm.setDevicePixelRatio(dpr);
     pm.fill(Qt::transparent);
     QPainter p(&pm);
     p.setRenderHint(QPainter::Antialiasing, true);
@@ -462,7 +471,7 @@ void TvqMainWindow::onPlace(double x, double y)
 void TvqMainWindow::onStationsPerScreen()
 {
     bool ok = false;
-    const int cur = m_cfg->stations_per_screen;
+    const int cur = tvq_core_stations_per_screen(m_core);
     const int v = QInputDialog::getInt(
         this, QStringLiteral("Stations per screen"),
         QStringLiteral("Stations visible per screen (1-512):"), cur, 1,
@@ -478,7 +487,7 @@ void TvqMainWindow::onStationsPerScreen()
 void TvqMainWindow::onTimeWindow()
 {
     bool ok = false;
-    const int cur = m_cfg->time_window_min;
+    const int cur = tvq_core_time_window_min(m_core);
     const int v = QInputDialog::getInt(
         this, QStringLiteral("Time window"),
         QStringLiteral("Window width (minutes, 1-120):"), cur, 1,
@@ -513,6 +522,11 @@ void TvqMainWindow::onReloadStations()
         m_scrollY = 0;
         updateScrollRange();
         repaintAll();
+    } else if (!m_instrumented) {
+        QMessageBox::warning(
+            this, QStringLiteral("Reload stations"),
+            QStringLiteral("No se pudo recargar StaFile (%1)")
+                .arg(QString::fromUtf8(m_cfg ? m_cfg->sta_file : "")));
     }
 }
 
@@ -623,6 +637,9 @@ void TvqMainWindow::onColour(int role)
 void TvqMainWindow::applyColour(int role, const double rgb[3])
 {
     tvq_core_set_colour(m_core, role, rgb);
+    if ((role == TVQ_COLOUR_P || role == TVQ_COLOUR_S) &&
+        tvq_core_pick_phase(m_core) != '\0')
+        updatePickCursor();
     repaintAll();
 }
 
@@ -842,7 +859,7 @@ QString TvqMainWindow::interactProbe()
 
     const double expect =
         l0 + ((double)(x - TVQ_PANEL_WIDTH) / (double)(w - TVQ_PANEL_WIDTH)) *
-                 ((double)m_cfg->time_window_min * 60.0);
+                 ((double)tvq_core_time_window_min(m_core) * 60.0);
     out += QStringLiteral("hit_row=%1\n").arg(row);
     out += QStringLiteral("hit_dt_ms=%1\n")
                .arg(std::fabs(t - expect) * 1000.0, 0, 'f', 3);
@@ -981,7 +998,7 @@ QString TvqMainWindow::interactProbe()
 
     /* 11) scroll: rueda, acumulador de muescas, Ctrl+rueda, teclas y clic. */
     {
-        const int sps0 = m_cfg->stations_per_screen;
+        const int sps0 = tvq_core_stations_per_screen(m_core);
         const int v0 = m_scrollY;
         const QPointF center(w / 2.0, h / 2.0);
         const QPointF global(0.0, 0.0);

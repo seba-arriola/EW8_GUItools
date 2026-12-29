@@ -10,10 +10,13 @@
  *   R3. Los handles son opacos y los libera el llamante (new/free).
  *   R4. Este header no incluye nada con Qt ni cairo: se compila igual desde C.
  *
- * Hilos: la capa C es MONOHILO. La UI la conduce desde sus QTimer, sin locks.
+ * Hilos: `sev_core_refresh()` corre en un QThread dedicado (solo toca `db`,
+ * `sta`/`ev` y el estado de refresco) mientras `sev_core_background()` corre en
+ * el hilo GUI (solo toca `ring`/`hb`/`pid`, campos disjuntos). `sev_core_snapshot()`
+ * se llama unicamente desde el hilo GUI con el worker ya terminado.
  *
- * `SevConfig` se PRESTA a core/map: debe vivir mas que ellos (main.cxx la
- * libera despues de app.exec()).
+ * `SevConfig` se PRESTA a core/map: debe vivir mas que la ventana y el core
+ * (`main.cxx` destruye la ventana antes de liberar core y cfg).
  */
 
 #include <stddef.h>
@@ -46,7 +49,7 @@ typedef struct {
 
     char overlay_files[SEV_MAX_OVERLAYS][SEV_MAX_STR];
     int  n_overlay_files;
-    struct { char layer[64]; char hex[8]; } overlay_colors[SEV_MAX_OVERLAYS];
+    struct { char layer[64]; char hex[16]; } overlay_colors[SEV_MAX_OVERLAYS];
     int  n_overlay_colors;
     double overlay_width;               /* 0 = sin override */
     char overlay_hides[SEV_MAX_OVERLAYS][64];

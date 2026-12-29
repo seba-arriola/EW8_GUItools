@@ -92,31 +92,32 @@ EWINC    := $(EW_HOME)/$(EW_VERSION)/include
 EWLIBDIR := $(EW_HOME)/$(EW_VERSION)/lib
 
 # cairo: necesario para los lienzos (c/), nunca expuesto a ui/.
-CAIRO    := $(shell pkg-config --cflags --libs cairo 2>/dev/null)
+CAIRO_CFLAGS := $(shell pkg-config --cflags cairo 2>/dev/null)
+CAIRO_LIBS   := $(shell pkg-config --libs cairo 2>/dev/null)
 PQCFLAGS := $(shell pkg-config --cflags libpq 2>/dev/null)
 PQLIBS   := $(shell pkg-config --libs libpq 2>/dev/null)
 
-CFLAGS   = -Wall -O2 -g -fPIC $(CAIRO) $(PQCFLAGS) -I$(EWINC) \
+CFLAGS   = -Wall -O2 -g -fPIC $(CAIRO_CFLAGS) $(PQCFLAGS) -I$(EWINC) \
            -I../common/include -I../csnhypodbp -I../csnloc -I../wavestore \
            -I../csnwphase -Ic \
            -D_LINUX -D_REENTRANT -fno-stack-protector -U_FORTIFY_SOURCE
 
 CXXFLAGS = -Wall -O2 -g -fPIC -std=c++17 \
            -I$(QT_INC) -I$(QT_INC)/QtWidgets -I$(QT_INC)/QtGui -I$(QT_INC)/QtCore \
-           -I$(QT_ARCH)/mkspecs/linux-g++ -Ic -Iui -Itests \
+           -I$(QT_ARCH)/mkspecs/linux-g++ -Ic -Iui \
            -I../commonqt/include
 
 MOCFLAGS = -I$(QT_INC) -I$(QT_INC)/QtWidgets -I$(QT_INC)/QtGui -I$(QT_INC)/QtCore \
            -Ic -Iui -I../commonqt/include
 
-LDFLAGS  = -L$(QT_LIB) -lQt6Widgets -lQt6Gui -lQt6Core $(CAIRO) $(PQLIBS) -lm -lpthread
+LDFLAGS  = -L$(QT_LIB) -lQt6Widgets -lQt6Gui -lQt6Core $(CAIRO_LIBS) $(PQLIBS) -lm -lpthread
 
 # .a / .o ajenos. NO se enlaza libewgui_gtk4.a (arrastraria GTK).
-# commonqt/build/libewguiqt.a es la infra Qt compartida (canvas, modelos, boot).
-EWLIBS   = ../commonqt/build/libewguiqt.a \
-           ../csnwphase/libcsnwphase.a ../csnloc/libcsnloc_tt.a \
+# EWLIBS_C son las libs puras de C (sin Qt), usadas por `make check-c`.
+EWLIBS_C = ../csnwphase/libcsnwphase.a ../csnloc/libcsnloc_tt.a \
            ../wavestore/libwavestore.a \
            $(EWLIBDIR)/libmseed2.a $(EWLIBDIR)/rw_mag.o $(EWLIBDIR)/libew_mt.a
+EWLIBS   = ../commonqt/build/libewguiqt.a $(EWLIBS_C)
 
 # Dependencias de cabeceras: sin esto la ABI se rompe en silencio (AGENTS §5).
 CFLAGS   += -MMD -MP -MF $(BUILDDIR)/$(@F).dep
@@ -173,14 +174,17 @@ $(BUILDDIR)/moc_%.o: $(BUILDDIR)/moc_%.cxx | $(BUILDDIR)
 COMMONQT_DEPS := $(wildcard ../commonqt/src/*.cxx ../commonqt/include/ewguiqt/*.h \
                             ../commonqt/Makefile ../common/src/*.c \
                             ../common/include/ewgui/*.h)
+CSNLOC_DEPS   := $(wildcard ../csnloc/*.c ../csnloc/*.h ../csnloc/Makefile)
+WSTORE_DEPS   := $(wildcard ../wavestore/*.c ../wavestore/*.h ../wavestore/Makefile)
+CSNWPHASE_DEPS := $(wildcard ../csnwphase/*.c ../csnwphase/*.h ../csnwphase/Makefile)
 
 ../commonqt/build/libewguiqt.a: $(COMMONQT_DEPS)
 	$(MAKE) -C ../commonqt
-../csnloc/libcsnloc_tt.a:
+../csnloc/libcsnloc_tt.a: $(CSNLOC_DEPS)
 	$(MAKE) -C ../csnloc libcsnloc_tt.a
-../wavestore/libwavestore.a:
+../wavestore/libwavestore.a: $(WSTORE_DEPS)
 	$(MAKE) -C ../wavestore libwavestore.a
-../csnwphase/libcsnwphase.a:
+../csnwphase/libcsnwphase.a: $(CSNWPHASE_DEPS)
 	$(MAKE) -C ../csnwphase libcsnwphase.a
 
 # ---------------------------------------------------------------------------
@@ -235,10 +239,10 @@ CANVAS_DEPS := $(BUILDDIR)/c_bpq_canvas.o $(BUILDDIR)/c_bpq_map.o \
                $(BUILDDIR)/bp_sds.o $(BUILDDIR)/cw_ewgui_sds.o \
                $(BUILDDIR)/cw_ewgui_export_cairo.o
 
-$(BUILDDIR)/test_canvas: tests/test_canvas.c $(CANVAS_DEPS) | $(BUILDDIR)
+$(BUILDDIR)/test_canvas: tests/test_canvas.c $(CANVAS_DEPS) $(EWLIBS_C) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_canvas.c $(CANVAS_DEPS) \
-	    $(EWLIBS) $(PQLIBS) $(CAIRO) -lm -lpthread
+	    $(EWLIBS_C) $(PQLIBS) $(CAIRO_LIBS) -lm -lpthread
 	@chmod +x $@
 
 # Anillos + mensajes: necesita rw_mag.o (wr_mag_scnl/rd_mag) y libew_mt.a (GetKey).
@@ -278,18 +282,18 @@ WAVE_DEPS := $(BUILDDIR)/c_bpq_wave.o $(BUILDDIR)/c_bpq_sds_globals.o \
              $(BUILDDIR)/cw_ewgui_wave.o $(BUILDDIR)/cw_ewgui_sds.o \
              $(BUILDDIR)/cw_ewgui_dsp.o $(BUILDDIR)/cw_ewgui_stalta.o
 
-$(BUILDDIR)/test_wave: tests/test_wave.c $(WAVE_DEPS) $(EWLIBS) | $(BUILDDIR)
+$(BUILDDIR)/test_wave: tests/test_wave.c $(WAVE_DEPS) $(EWLIBS_C) | $(BUILDDIR)
 	rm -f $@
-	$(CC) $(CFLAGS) -Itests -o $@ tests/test_wave.c $(WAVE_DEPS) $(EWLIBS) \
-	    $(CAIRO) -lm -lpthread
+	$(CC) $(CFLAGS) -Itests -o $@ tests/test_wave.c $(WAVE_DEPS) $(EWLIBS_C) \
+	    $(CAIRO_LIBS) -lm -lpthread
 	@chmod +x $@
 
 # Cache de trazas (LRU por bytes): trazas sinteticas, sin store ni SDS.
 $(BUILDDIR)/test_wavecache: tests/test_wavecache.c $(WAVE_DEPS) \
-                $(BUILDDIR)/c_bpq_wavecache.o $(EWLIBS) | $(BUILDDIR)
+                $(BUILDDIR)/c_bpq_wavecache.o $(EWLIBS_C) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_wavecache.c $(WAVE_DEPS) \
-	    $(BUILDDIR)/c_bpq_wavecache.o $(EWLIBS) $(CAIRO) -lm -lpthread
+	    $(BUILDDIR)/c_bpq_wavecache.o $(EWLIBS_C) $(CAIRO_LIBS) -lm -lpthread
 	@chmod +x $@
 
 # Tiempos de viaje P en capas (.crh): formulas cerradas, sin store ni SDS.
@@ -312,9 +316,9 @@ STA_DEPS := $(BUILDDIR)/c_bpq_stations.o $(BUILDDIR)/c_bpq_tt.o \
             $(BUILDDIR)/bp_statable.o \
             $(BUILDDIR)/bp_station.o $(BUILDDIR)/bp_tt.o
 
-$(BUILDDIR)/test_stations: tests/test_stations.c $(STA_DEPS) $(EWLIBS) | $(BUILDDIR)
+$(BUILDDIR)/test_stations: tests/test_stations.c $(STA_DEPS) $(EWLIBS_C) | $(BUILDDIR)
 	rm -f $@
-	$(CC) $(CFLAGS) -Itests -o $@ tests/test_stations.c $(STA_DEPS) $(EWLIBS) \
+	$(CC) $(CFLAGS) -Itests -o $@ tests/test_stations.c $(STA_DEPS) $(EWLIBS_C) \
 	    -lm -lpthread
 	@chmod +x $@
 
@@ -330,10 +334,10 @@ LOCATE_DEPS := $(BUILDDIR)/c_bpq_locate.o $(BUILDDIR)/c_bpq_stations.o \
                $(BUILDDIR)/bp_magmarks.o \
                $(BUILDDIR)/cw_ewgui_sds.o
 
-$(BUILDDIR)/test_locate: tests/test_locate.c $(LOCATE_DEPS) $(EWLIBS) | $(BUILDDIR)
+$(BUILDDIR)/test_locate: tests/test_locate.c $(LOCATE_DEPS) $(EWLIBS_C) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_locate.c $(LOCATE_DEPS) \
-	    $(EWLIBS) -lm -lpthread
+	    $(EWLIBS_C) -lm -lpthread
 	@chmod +x $@
 
 # Núcleo puro del preview (estados, formateo y magnitud preferida).
@@ -353,10 +357,10 @@ MANUAL_DEPS := $(BUILDDIR)/c_bpq_manual.o $(BUILDDIR)/bp_manual.o \
                $(BUILDDIR)/bp_station.o \
                $(BUILDDIR)/bp_statable.o $(BUILDDIR)/bp_tt.o
 
-$(BUILDDIR)/test_manual: tests/test_manual.c $(MANUAL_DEPS) $(CANVAS_DEPS) $(EWLIBS) | $(BUILDDIR)
+$(BUILDDIR)/test_manual: tests/test_manual.c $(MANUAL_DEPS) $(CANVAS_DEPS) $(EWLIBS_C) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_manual.c $(MANUAL_DEPS) \
-	    $(CANVAS_DEPS) $(EWLIBS) $(PQLIBS) $(CAIRO) -lm -lpthread
+	    $(CANVAS_DEPS) $(EWLIBS_C) $(PQLIBS) $(CAIRO_LIBS) -lm -lpthread
 	@chmod +x $@
 
 # Estado manual por evento: clave, migracion y no borrar al cambiar de solucion.
@@ -368,10 +372,10 @@ $(BUILDDIR)/test_manual_state: tests/test_manual_state.c $(BUILDDIR)/c_bpq_manua
 	@chmod +x $@
 
 # Canvas de trazas: reusa el juego completo del lienzo (mapa/perfil/trazas).
-$(BUILDDIR)/test_traces: tests/test_traces.c $(CANVAS_DEPS) $(EWLIBS) | $(BUILDDIR)
+$(BUILDDIR)/test_traces: tests/test_traces.c $(CANVAS_DEPS) $(EWLIBS_C) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_traces.c $(CANVAS_DEPS) \
-	    $(EWLIBS) $(PQLIBS) $(CAIRO) -lm -lpthread
+	    $(EWLIBS_C) $(PQLIBS) $(CAIRO_LIBS) -lm -lpthread
 	@chmod +x $@
 
 # Sub-pestana magnitudes (6.1): ventanas (magmarks), filas (magrow), puerta
@@ -386,17 +390,17 @@ MAG_DEPS := $(BUILDDIR)/c_bpq_magpanel.o $(BUILDDIR)/c_bpq_draw_mag.o \
             $(BUILDDIR)/cw_ewgui_wave.o $(BUILDDIR)/cw_ewgui_sds.o \
             $(BUILDDIR)/cw_ewgui_dsp.o $(BUILDDIR)/cw_ewgui_stalta.o
 
-$(BUILDDIR)/test_magpanel: tests/test_magpanel.c $(MAG_DEPS) $(EWLIBS) | $(BUILDDIR)
+$(BUILDDIR)/test_magpanel: tests/test_magpanel.c $(MAG_DEPS) $(EWLIBS_C) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_magpanel.c $(MAG_DEPS) \
-	    $(EWLIBS) $(PQLIBS) $(CAIRO) -lm -lpthread
+	    $(EWLIBS_C) $(PQLIBS) $(CAIRO_LIBS) -lm -lpthread
 	@chmod +x $@
 
 # Eje de tiempo comun: estilo, paso 1-2-5, banda de arrastre y gesto de release.
-$(BUILDDIR)/test_axis: tests/test_axis.c $(CANVAS_DEPS) $(EWLIBS) | $(BUILDDIR)
+$(BUILDDIR)/test_axis: tests/test_axis.c $(CANVAS_DEPS) $(EWLIBS_C) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_axis.c $(CANVAS_DEPS) \
-	    $(EWLIBS) $(PQLIBS) $(CAIRO) -lm -lpthread
+	    $(EWLIBS_C) $(PQLIBS) $(CAIRO_LIBS) -lm -lpthread
 	@chmod +x $@
 
 # Panel Mww (6.3): config de csnwphase + overrides de la tabla + playera.
@@ -406,10 +410,10 @@ MWW_DEPS := $(BUILDDIR)/c_bpq_mww.o $(BUILDDIR)/c_bpq_draw_ball.o \
             $(BUILDDIR)/cw_ewgui_dsp.o $(BUILDDIR)/bp_sds.o \
             $(BUILDDIR)/c_bpq_sds_globals.o
 
-$(BUILDDIR)/test_mww: tests/test_mww.c $(MWW_DEPS) $(EWLIBS) | $(BUILDDIR)
+$(BUILDDIR)/test_mww: tests/test_mww.c $(MWW_DEPS) $(EWLIBS_C) | $(BUILDDIR)
 	rm -f $@
-	$(CC) $(CFLAGS) -Itests -o $@ tests/test_mww.c $(MWW_DEPS) $(EWLIBS) \
-	    $(PQLIBS) $(CAIRO) -lm -lpthread
+	$(CC) $(CFLAGS) -Itests -o $@ tests/test_mww.c $(MWW_DEPS) $(EWLIBS_C) \
+	    $(PQLIBS) $(CAIRO_LIBS) -lm -lpthread
 	@chmod +x $@
 
 # Origen fijado (fase 7): nucleo puro del pin.
@@ -426,10 +430,10 @@ $(BUILDDIR)/mk_test_arc: tests/mk_test_arc.c $(RINGS_DEPS) | $(BUILDDIR)
 	@chmod +x $@
 
 # Paneles de planta y perfil con contexto real.
-$(BUILDDIR)/test_draw_map: tests/test_draw_map.c $(CANVAS_DEPS) | $(BUILDDIR)
+$(BUILDDIR)/test_draw_map: tests/test_draw_map.c $(CANVAS_DEPS) $(EWLIBS_C) | $(BUILDDIR)
 	rm -f $@
 	$(CC) $(CFLAGS) -Itests -o $@ tests/test_draw_map.c $(CANVAS_DEPS) \
-	    $(EWLIBS) $(PQLIBS) $(CAIRO) -lm -lpthread
+	    $(EWLIBS_C) $(PQLIBS) $(CAIRO_LIBS) -lm -lpthread
 	@chmod +x $@
 
 # AC3: bpq_capi.h es C++-safe incluso incluido DESPUES de Qt (`slots`).
@@ -451,6 +455,8 @@ check-scripts: $(TARGET)
 	@sh tests/test_table_ui_invariants.sh
 	@sh tests/test_ui_input.sh
 	@sh tests/test_magdrag.sh
+	@QT_SCALE_FACTOR=1.5 sh tests/test_magdrag.sh
+	@QT_SCALE_FACTOR=2 sh tests/test_magdrag.sh
 	@sh tests/test_magreq.sh
 	@sh tests/test_pin.sh
 	@sh tests/test_search_lock.sh
@@ -475,31 +481,10 @@ check-c: $(TEST_C_BINS)
 	@$(THIS_DIR)/$(BUILDDIR)/test_manual_state
 	@$(THIS_DIR)/$(BUILDDIR)/test_magpanel
 	@$(THIS_DIR)/$(BUILDDIR)/test_axis
-	@$(THIS_DIR)/$(BUILDDIR)/test_mww
+	@cd $(PARAMS_DIR) && $(THIS_DIR)/$(BUILDDIR)/test_mww
 	@$(THIS_DIR)/$(BUILDDIR)/test_pin
 
-check: qt_check $(TEST_C_BINS)
-	@chmod +x $(TEST_C_BINS)
-	@cd $(PARAMS_DIR) && $(THIS_DIR)/$(BUILDDIR)/test_capi_config csnhypodbp.d
-	@$(THIS_DIR)/$(BUILDDIR)/test_canvas
-	@cd $(PARAMS_DIR) && $(THIS_DIR)/$(BUILDDIR)/test_rings
-	@$(THIS_DIR)/$(BUILDDIR)/test_events
-	@$(THIS_DIR)/$(BUILDDIR)/test_draw_map
-	@$(THIS_DIR)/$(BUILDDIR)/test_wave
-	@$(THIS_DIR)/$(BUILDDIR)/test_wavecache
-	@$(THIS_DIR)/$(BUILDDIR)/test_tt1d
-	@cd $(PARAMS_DIR) && $(THIS_DIR)/$(BUILDDIR)/test_tt1d_hyp
-	@cd $(PARAMS_DIR) && $(THIS_DIR)/$(BUILDDIR)/test_stations
-	@$(THIS_DIR)/$(BUILDDIR)/test_traces
-	@$(THIS_DIR)/$(BUILDDIR)/test_db
-	@$(THIS_DIR)/$(BUILDDIR)/test_locate
-	@$(THIS_DIR)/$(BUILDDIR)/test_preview
-	@$(THIS_DIR)/$(BUILDDIR)/test_manual
-	@$(THIS_DIR)/$(BUILDDIR)/test_manual_state
-	@$(THIS_DIR)/$(BUILDDIR)/test_magpanel
-	@$(THIS_DIR)/$(BUILDDIR)/test_axis
-	@$(THIS_DIR)/$(BUILDDIR)/test_mww
-	@$(THIS_DIR)/$(BUILDDIR)/test_pin
+check: qt_check check-c
 	@$(MAKE) --no-print-directory probe
 	@$(MAKE) --no-print-directory check-scripts
 

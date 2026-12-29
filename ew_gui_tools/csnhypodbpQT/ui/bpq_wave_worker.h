@@ -32,6 +32,7 @@ struct BpqFetchReq {
     QString sta, net, chan, loc;
     double  t0 = 0.0;       /* ventana propia de esta traza (absoluta) */
     double  seconds = 0.0;
+    int     row = -1;       /* indice en m_traces (-1 => usar indice de req) */
 };
 
 class BpqWaveWorker : public QObject
@@ -41,9 +42,12 @@ public:
     BpqWaveWorker(BpqWave *wave, const BpqConfig *cfg, BpqWaveCache *cache,
                   QObject *parent = nullptr);
 
-    /* Debe correr EN el hilo del worker (se invoca con QMetaObject::invokeMethod). */
+    /* Debe correr EN el hilo del worker (se invoca con QMetaObject::invokeMethod).
+     * `gen` es la generacion viva en la ventana: si cambia en medio del lote
+     * (otra estacion o cierre), se aborta entre canales. */
     void runJob(quint64 jobId, const QVector<BpqFetchReq> &req,
-                double t0, double window);
+                double t0, double window,
+                const std::atomic<quint64> *gen = nullptr);
 
     /* Llena la cache sin repintar. `gen` es la generacion viva en la ventana:
      * si cambio, el usuario ya pidio otra estacion y este prefetch se aborta. */

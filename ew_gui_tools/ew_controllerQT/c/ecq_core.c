@@ -234,8 +234,11 @@ int ecq_tick(EcqCore *core, time_t now)
     if (!core || !core->ring_ok)
         return 0;
 
-    if (ewgui_heartbeat_due(&core->hb, (double)now, core->cfg.heart_beat_int))
-        (void)send_msg(core, core->type_hb, "");
+    if (ewgui_heartbeat_due(&core->hb, (double)now, core->cfg.heart_beat_int)) {
+        char hb[64];
+        snprintf(hb, sizeof(hb), "%ld %d", (long)now, (int)getpid());
+        (void)send_msg(core, core->type_hb, hb);
+    }
 
     if (core->last_poll == 0 || now - core->last_poll >= core->cfg.poll_int) {
         core->last_poll = now;
@@ -262,8 +265,6 @@ int ecq_noreply(EcqCore *core, time_t now)
         if (on)
             ecq_logf("startstop no responde: %ld s sin TYPE_STATUS (PollInt %d)\n",
                      (long)(now - core->last_status), core->cfg.poll_int);
-        else
-            ecq_logf("startstop vuelve a responder\n");
         build_view(core);   /* la columna Status pasa a "?" y vuelve */
     }
     return on;
@@ -319,7 +320,10 @@ int ecq_apply_status(EcqCore *core, const char *buf)
     ewgui_ctrl_parse_status(tmp, &core->status);
     core->seen_status = 1;
     core->last_status = time(NULL);
-    core->noreply = 0;
+    if (core->noreply) {
+        core->noreply = 0;
+        ecq_logf("startstop vuelve a responder\n");
+    }
     core->seq++;
     build_view(core);
     return 0;
@@ -424,12 +428,14 @@ const char *ecq_action_message(EcqAction action, int pid, char *payload, size_t 
 
     switch (action) {
     case ECQ_ACT_STOP:
-        snprintf(payload, paylen, "%d", pid);
+        if (payload && paylen)
+            snprintf(payload, paylen, "%d", pid);
         return "TYPE_STOP";
     case ECQ_ACT_RESTART:
     case ECQ_ACT_START:
         /* Start = restart: ew_controller_gui.c:248-254 no inventa un TYPE_START. */
-        snprintf(payload, paylen, "%d", pid);
+        if (payload && paylen)
+            snprintf(payload, paylen, "%d", pid);
         return "TYPE_RESTART";
     case ECQ_ACT_RECONFIG:
         return "TYPE_RECONFIG";

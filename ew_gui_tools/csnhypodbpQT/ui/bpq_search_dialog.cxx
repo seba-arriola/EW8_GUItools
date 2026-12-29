@@ -41,7 +41,8 @@ static bool pick_date(QWidget *parent, const QString &cur, QDate *out)
     QDialog dlg(parent);
     QVBoxLayout *lay = new QVBoxLayout(&dlg);
     QCalendarWidget *cal = new QCalendarWidget(&dlg);
-    const QDate curDate = QDate::fromString(cur.left(10), QStringLiteral("yyyy-MM-dd"));
+    const QDate curDate = QDate::fromString(cur.trimmed().left(10),
+                                            QStringLiteral("yyyy-MM-dd"));
 
     dlg.setObjectName("calendar-dialog");
     dlg.setWindowTitle(QStringLiteral("Pick date"));

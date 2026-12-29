@@ -50,9 +50,7 @@ class QSplitter;
 class QTabWidget;
 class QTableView;
 class BpqCanvasWidget;
-class BpqEventsModel;
 class BpqSortProxy;
-class BpqOriginsModel;
 
 namespace ewguiqt { class SortProxy; }
 namespace ewguiqt { class ColumnFitter; }
@@ -94,7 +92,9 @@ private:
     void fetchTraces(const CsnhypodbpSolution *sol); /* ondas de las picadas */
     void buildTraceRows(const CsnhypodbpStaRow *base); /* canales de UNA estacion */
     QString pickDefaultStation() const;      /* la mas cercana con picada */
+    int     activeOriginIndex() const;       /* pin > selected > preferred */
     const CsnhypodbpSolution *currentSolution() const;
+    bool    activeCandidateValid() const;    /* candidata vigente de la solucion activa */
     /* --- origen fijado (pin) ------------------------------------------- */
     void onOriginDoubleClicked(const QModelIndex &idx);
     void pinOrigin(int row, bool forceReload, bool switchTab = true);
@@ -123,7 +123,7 @@ private:
      * con `err` (y la vista vuelve a vivo+historial). */
     int  applySearch(double t0, double t1, int maxEvents, QString *err);
     int  applySearchEx(const BpqSearchParams &params, QString *err);
-    void clearSearch();                      /* vuelve a vivo + historial */
+    void clearSearch(bool preserveStatus = false); /* vuelve a vivo + historial */
     void onDbSearchFinished(quint64 job, BpqEvents *store, const QString &err);
     void onDbRecentFinished(quint64 job, BpqEvents *store, const QString &err);
     void updateSearchBanner(int count);
@@ -246,6 +246,7 @@ private:
     BpqDbWorker     *m_dbWorker = nullptr;
     quint64          m_dbJob = 0;
     int              m_dbSearchMax = 0;
+    QString          m_pendingStatusMsg; /* error de busqueda preservado al recargar */
     QSet<QString>    m_noDataStas;       /* estaciones confirmadas sin muestras */
     double           m_searchFrom = 0.0;
     double           m_searchTo = 0.0;
@@ -366,6 +367,12 @@ private:
     BpqMagCtx                 m_magCtx{};
     int                       m_magKind = 0;
     BpqMagStaCache            m_magSta;        /* TYPE_MAGNITUDE por estacion (128 LRU) */
+    /* Cache por (origin_id, kind) para bpq_db_mag_stations (incluye negativos)
+     * para no consultar PostgreSQL en el hilo GUI en cada pixel de arrastre. */
+    QString                   m_magDbOriginId;
+    int                       m_magDbKind = -1;
+    bool                      m_magDbValid = false;
+    QVector<CsnhypodbpMagIn>  m_magDbVals;
     QString                   m_candMww;       /* Mww calculada para el evento actual */
     int                       m_magDragGrab = 0;
     double                    m_magDragX = 0.0;      /* px de dispositivo */

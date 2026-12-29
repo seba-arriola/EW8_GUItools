@@ -24,8 +24,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define BPQ_WAVECACHE_KEY_MAX 96
-
 typedef struct {
     char               key[BPQ_WAVECACHE_KEY_MAX];
     BpqTrace          *tr;
@@ -78,12 +76,18 @@ void bpq_wavecache_free(BpqWaveCache *c)
 int bpq_wavecache_key(char *out, size_t n, const char *sta, const char *net,
                       const char *chan, const char *loc, double t0, double span)
 {
+    int w;
+
     if (!out || n == 0 || !sta || !sta[0]) return 0;
     if (!isfinite(t0) || !isfinite(span) || !(span > 0.0)) return 0;
     /* %.3f: dos soluciones del mismo evento comparten clave; una ventana
      * distinta (120 s vs 700 s) no colisiona. */
-    snprintf(out, n, "%s.%s.%s.%s|%.3f|%.3f", sta, net ? net : "",
-             chan ? chan : "", loc ? loc : "", t0, span);
+    w = snprintf(out, n, "%s.%s.%s.%s|%.3f|%.3f", sta, net ? net : "",
+                 chan ? chan : "", loc ? loc : "", t0, span);
+    if (w < 0 || (size_t)w >= n || (size_t)w >= BPQ_WAVECACHE_KEY_MAX) {
+        out[0] = '\0';
+        return 0;
+    }
     return 1;
 }
 
@@ -207,21 +211,14 @@ static int wavecache_put_locked(BpqWaveCache *c, const char *key, const BpqTrace
     sz = bpq_trace_bytes(tr);
     if (sz == 0) return 0;
 
-    /* Misma clave: reemplazo (no consume entradas). */
+    /* Misma clave: se elimina la entrada anterior y se reaplica el chequeo de
+     * tamano / desalojo para nunca exceder `max_bytes`. */
     for (i = 0; i < c->cap; i++) {
         BpqWaveCacheEntry *e = &c->e[i];
 
         if (!e->tr || strcmp(e->key, key) != 0) continue;
-        if (!bpq_trace_clone(tr, &copy)) return 0;
-        bpq_trace_free(e->tr);
-        atomic_fetch_sub(&c->bytes, (long long)e->bytes);
-        e->tr = copy;
-        e->bytes = sz;
-        snprintf(e->key, sizeof(e->key), "%s", key);
-        e->use = ++c->tick;
-        atomic_fetch_add(&c->bytes, (long long)sz);
-        atomic_fetch_add(&c->inserts, 1);
-        return 1;
+        entry_clear(c, i);
+        break;
     }
 
     /* Ni vaciando la cache cabe: no se guarda (y se avisa en las stats). */

@@ -25,6 +25,7 @@
 #include <QFrame>
 #include <QHeaderView>
 #include <QImage>
+#include <QImageReader>
 #include <QLabel>
 #include <QMenu>
 #include <QMenuBar>
@@ -164,11 +165,9 @@ void CrvMainWindow::buildUi()
     m_mags->setSelectionMode(QAbstractItemView::NoSelection);
     m_mags->setFocusPolicy(Qt::NoFocus);
     m_mags->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-    m_mags->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_mags->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     m_mags->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_mags->setShowGrid(false);
-    m_mags->setMinimumHeight(110);
-    m_mags->setMaximumHeight(160);
 
     {
         static const char *const types[4] = { "Ml", "Mwp", "Mb", "Ms" };
@@ -183,6 +182,15 @@ void CrvMainWindow::buildUi()
                 m_mags->setItem(i, c, it);
             }
         }
+    }
+    {
+        int rowsH = 0;
+        for (int i = 0; i < m_mags->rowCount(); i++)
+            rowsH += m_mags->rowHeight(i);
+        const int wantH = m_mags->horizontalHeader()->sizeHint().height() +
+                          rowsH + 2 * m_mags->frameWidth() + 4;
+        m_mags->setMinimumHeight(std::min(110, wantH));
+        m_mags->setMaximumHeight(std::max(160, wantH));
     }
     v->addWidget(m_mags);
 
@@ -222,15 +230,18 @@ void CrvMainWindow::loadMapImage()
     if (!m_cfg || !m_cfg->map_image[0])
         return;
 
-    QImage img(QString::fromUtf8(m_cfg->map_image));
+    QImageReader reader(QString::fromUtf8(m_cfg->map_image));
+    QImage img = reader.read();
     if (img.isNull()) {
-        std::fprintf(stderr, "csnrvQT: no se pudo cargar el mapa <%s>\n",
-                     m_cfg->map_image);
-        crv_logf("no se pudo cargar el mapa %s\n", m_cfg->map_image);
+        const QByteArray why = reader.errorString().toUtf8();
+        std::fprintf(stderr, "csnrvQT: no se pudo cargar el mapa <%s>: %s\n",
+                     m_cfg->map_image, why.constData());
+        crv_logf("no se pudo cargar el mapa %s: %s\n",
+                 m_cfg->map_image, why.constData());
         return;
     }
-    /* ARGB32 en little-endian es BGRA, lo que espera cairo. */
-    img = img.convertToFormat(QImage::Format_ARGB32);
+    /* ARGB32 en little-endian es BGRA, lo que espera cairo (conversion in-place). */
+    img.convertTo(QImage::Format_ARGB32);
     crv_map_set_background(m_map, img.constBits(), img.width(), img.height(),
                            img.bytesPerLine());
     if (!crv_map_has_background(m_map)) {
@@ -410,7 +421,7 @@ void CrvMainWindow::onExport()
 
 void CrvMainWindow::onLayers()
 {
-    if (!m_map || crv_map_nlayers(m_map) <= 0)
+    if (!m_map)
         return;
     const int n = crv_map_nlayers(m_map);
     QVector<ewguiqt::OverlayLayerItem> items;

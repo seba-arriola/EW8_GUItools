@@ -23,26 +23,40 @@ double bpq_axis_step(double span, double plot_px, double dpr)
     double want, base;
     int i;
 
-    if (!(span > 0.0) || !(plot_px > 1.0)) return 1.0;
-    if (!(dpr > 0.0)) dpr = 1.0;
+    if (!isfinite(span) || !(span > 0.0) || !isfinite(plot_px) || !(plot_px > 1.0))
+        return 1.0;
+    if (!isfinite(dpr) || !(dpr > 0.0)) dpr = 1.0;
     want = span * 80.0 * dpr / plot_px;
-    if (!(want > 0.0)) return 1.0;
+    if (!isfinite(want) || !(want > 0.0)) return 1.0;
 
     base = 1.0;
-    while (base <= want) base *= 10.0;
-    base /= 10.0;
+    while (base < want && isfinite(base * 10.0)) base *= 10.0;
+    while (base > want && base > 1e-6) base /= 10.0;
     for (i = 0; i < 3; i++)
         if (base * nice[i] >= want) return base * nice[i];
     return base * 10.0;
 }
 
-static int axis_hhmmss(double epoch, char *out, size_t n)
+static int axis_hhmmss(double epoch, double step, char *out, size_t n)
 {
     time_t t;
     struct tm g;
 
-    if (!out || n < 9 || !isfinite(epoch) || epoch <= 0.0) return 0;
-    t = (time_t)floor(epoch);
+    if (!out || n < 11 || !isfinite(epoch) || epoch <= 0.0) return 0;
+    if (step < 1.0) {
+        const long long ds = llround(epoch * 10.0);
+        int tenths = (int)(ds % 10);
+        t = (time_t)(ds / 10);
+        if (tenths < 0) {
+            tenths += 10;
+            t -= 1;
+        }
+        memset(&g, 0, sizeof(g));
+        if (!gmtime_r(&t, &g)) return 0;
+        snprintf(out, n, "%02d:%02d:%02d.%d", g.tm_hour, g.tm_min, g.tm_sec, tenths);
+        return 1;
+    }
+    t = (time_t)floor(epoch + 1e-6);
     memset(&g, 0, sizeof(g));
     if (!gmtime_r(&t, &g)) return 0;
     snprintf(out, n, "%02d:%02d:%02d", g.tm_hour, g.tm_min, g.tm_sec);
@@ -127,7 +141,7 @@ void bpq_axis_paint(cairo_t *cr, int w, int h, const BpqAxisPaint *p)
         cairo_line_to(cr, x + 0.5 * dpr, 4.5 * dpr);
         cairo_stroke(cr);
 
-        if (!axis_hhmmss(t, lbl, sizeof(lbl))) continue;
+        if (!axis_hhmmss(t, step, lbl, sizeof(lbl))) continue;
         cairo_text_extents(cr, lbl, &ext);
         /* No invadir el borde derecho: la ultima etiqueta se omite. */
         if (x + 2.0 * dpr + ext.width > (double)w - 1.0) continue;

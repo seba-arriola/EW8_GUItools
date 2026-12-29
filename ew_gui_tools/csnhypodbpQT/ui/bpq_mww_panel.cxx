@@ -183,6 +183,7 @@ void BpqMwwPanel::setMww(BpqMww *m)
 void BpqMwwPanel::setStatus(const QString &txt, bool error)
 {
     if (!m_status) return;
+    m_statusError = error;
     const bool dark = qApp && ewguiqt::dark_mode(*qApp);
     m_status->setText(txt);
     if (error)
@@ -191,6 +192,16 @@ void BpqMwwPanel::setStatus(const QString &txt, bool error)
     else
         m_status->setStyleSheet(dark ? QStringLiteral("color: #81c784;")
                                      : QStringLiteral("color: #1b5e20;"));
+}
+
+void BpqMwwPanel::applyTheme()
+{
+    if (m_status)
+        setStatus(m_status->text(), m_statusError);
+    if (m_ball) {
+        m_ballCtx.dpr = m_ball->devicePixelRatioF();
+        m_ball->requestRepaint();
+    }
 }
 
 void BpqMwwPanel::setBusy(bool on)
@@ -416,6 +427,7 @@ void BpqMwwPanel::refresh()
     rebuildParams();
     rebuildResultRows();
     bpq_mww_ball_snapshot(m_mww, &m_ballCtx);
+    m_ballCtx.dpr = m_ball ? m_ball->devicePixelRatioF() : 1.0;
     if (m_ball) {
         m_ball->setContext(m_mww ? &m_ballCtx : nullptr);
         m_ball->requestRepaint();
@@ -447,7 +459,7 @@ void BpqMwwPanel::applyParamEdit(int row)
     QString name;
     bool ok;
 
-    if (!m_mww || row < 0 || row >= m_rows.size() || row >= m_edit.size())
+    if (m_busy || !m_mww || row < 0 || row >= m_rows.size() || row >= m_edit.size())
         return;
     le = m_edit[row];
     if (!le) return;
@@ -457,8 +469,12 @@ void BpqMwwPanel::applyParamEdit(int row)
     ok = bpq_mww_edit(m_mww, field, le->text().toUtf8().constData());
 
     refreshParamsInPlace();
-    le->setStyleSheet(ok ? QString()
-                         : QStringLiteral("border: 1px solid #b00020;"));
+    {
+        const bool dark = qApp && ewguiqt::dark_mode(*qApp);
+        le->setStyleSheet(ok ? QString()
+                             : (dark ? QStringLiteral("border: 1px solid #ff6b6b;")
+                                     : QStringLiteral("border: 1px solid #b00020;")));
+    }
     if (!ok) {
         setStatus(QStringLiteral("valor invalido para %1 (se descarta y vuelve "
                                  "al de la solucion/'.d')")

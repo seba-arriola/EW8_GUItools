@@ -34,7 +34,7 @@ ui/                         C++17/Qt6: sólo <Qt…>, ewguiqt/*, crv_capi.h
                             y modos offscreen --dump/--layout/--shot/--interact
   crv_mainwindow.{h,cxx}    ventana; ninguna regla de negocio
   crv_canvas_widget.h       adaptador fino sobre ewguiqt::CanvasWidget
-  crv_overlay_dialog.{h,cxx} QCheckBox por capa (sin desplegables, WSLg #1299)
+  (capas: ewguiqt::OverlayDialog en commonqt, QCheckBox sin desplegables, WSLg #1299)
 ```
 
 `cairo` vive **solo** en `c/`: el fondo lo decodifica la UI con `QImage` y llega como BGRA

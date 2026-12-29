@@ -309,6 +309,7 @@ void bpq_events_clear(BpqEvents *e)
     }
     e->ngroups = 0;
     e->fixed_cap = 0;
+    csnhypodbp_mag_store_init(&e->pending);
 }
 
 static int find_event_group(const BpqEvents *e, const char *event_id)

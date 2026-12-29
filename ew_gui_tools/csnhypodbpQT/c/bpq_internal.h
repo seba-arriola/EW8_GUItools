@@ -48,6 +48,15 @@ int         bpq_mww_load_rundir(BpqMww *m, const char *rundir);
 /* Handle crudo de la conexion (lo usa bpq_mww_save; no sale de c/). */
 void *bpq_db_ewguidb(BpqDb *d);
 
+/* EwGuiTrace crudo de una traza (interno de c/: bpq_draw_mag.c). */
+void *bpq_trace_ew(const BpqTrace *t);
+
+/* Directorio temporal de EW_PARAMS para csnmags (compartido entre bpq_mag.c y bpq_locate.c). */
+int  bpq_mag_prepare_params(const BpqConfig *cfg,
+                            const BpqMagGate *gates, const char *ewp,
+                            char *ov_dir, size_t ov_dir_n);
+void bpq_mag_cleanup_params(const char *ov_dir);
+
 /* Marcador de posicion de las escenas que aun no tienen dibujo real (bpq_canvas.c). */
 void bpq_scene_draw_placeholder(cairo_t *cr, int w, int h, BpqScene s);
 

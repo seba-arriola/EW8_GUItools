@@ -344,9 +344,11 @@ void sev_map_draw(cairo_t *cr, int width, int height,
 
                 ewgui_geo_project(st->lat, st->lon, img_w, img_h, &x, &y);
 
-                ratio = (st->elev_m - s->elev_min) /
-                        (s->elev_max - s->elev_min);
-                if (ratio < 0.0)
+                {
+                    const double span = s->elev_max - s->elev_min;
+                    ratio = (span > 0.0) ? (st->elev_m - s->elev_min) / span : 0.0;
+                }
+                if (!isfinite(ratio) || ratio < 0.0)
                     ratio = 0.0;
                 if (ratio > 1.0)
                     ratio = 1.0;

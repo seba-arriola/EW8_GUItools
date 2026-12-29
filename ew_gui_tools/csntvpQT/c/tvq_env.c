@@ -59,7 +59,7 @@ void tvq_env_update(TvqCore *c, int width, int force)
         if (c->env_w != width || !c->env_ok)
             should = 1;
     } else if (!(fabs(t_right - c->env_t_right) < 0.5 && c->stale)) {
-        double window_secs = (double)c->cfg->time_window_min * 60.0;
+        double window_secs = (double)c->time_window_min * 60.0;
         double interval_ms = (window_secs / (double)width) * 1000.0;
 
         if (interval_ms < 500.0)
@@ -90,7 +90,7 @@ void tvq_env_update(TvqCore *c, int width, int force)
         if (!s->circ || s->circ_size <= 0)
             continue;
         (void)ewgui_trace_envelope(s->circ, s->circ_size, s->last_abs, s->rate,
-                                   t_right, (double)c->cfg->time_window_min * 60.0,
+                                   t_right, (double)c->time_window_min * 60.0,
                                    30.0, width, &fp, &s->cache);
     }
 }

@@ -31,15 +31,19 @@ void tvq_pick_add(TvqStation *s, long index, double t, char phase, char origin)
 
     csntvp_pick_label(phase, origin, label, sizeof label);
     slot = (int)(s->pick_next % TVQ_MAX_PICKS_PER_STA);
-    s->picks[slot].t = t;
-    s->picks[slot].index = index;
-    snprintf(s->picks[slot].label, sizeof s->picks[slot].label, "%s", label);
-    s->picks[slot].phase = (phase == 'S' || phase == 's') ? 'S' : 'P';
-    s->picks[slot].origin = (origin == 'M' || origin == 'm') ? 'M' : 'A';
-    s->picks[slot].in_use = 1;
-    s->pick_next++;
-    if (s->n_picks < TVQ_MAX_PICKS_PER_STA)
-        s->n_picks++;
+    {
+        const int was_used = (s->picks[slot].in_use > 0);
+
+        s->picks[slot].t = t;
+        s->picks[slot].index = index;
+        snprintf(s->picks[slot].label, sizeof s->picks[slot].label, "%s", label);
+        s->picks[slot].phase = (phase == 'S' || phase == 's') ? 'S' : 'P';
+        s->picks[slot].origin = (origin == 'M' || origin == 'm') ? 'M' : 'A';
+        s->picks[slot].in_use = 1;
+        s->pick_next++;
+        if (!was_used && s->n_picks < TVQ_MAX_PICKS_PER_STA)
+            s->n_picks++;
+    }
 }
 
 void tvq_pick_replace_near(TvqCore *c, TvqStation *s, double t, double window)
@@ -79,6 +83,28 @@ int tvq_core_ingest_pick(TvqCore *c, const char *msg, int len)
     if (!csntvp_pick_parse(buf, &pm))
         return 0;
 
+    if ((unsigned char)pm.mod == c->modid && (unsigned char)pm.inst == c->instid) {
+        for (int i = 0; i < c->n_sta; i++) {
+            TvqStation *si = &c->sta[i];
+
+            if (strcmp(si->sta, pm.sta) != 0)
+                continue;
+            for (int k = 0; k < TVQ_MAX_PICKS_PER_STA; k++) {
+                if (si->picks[k].in_use > 0 &&
+                    si->picks[k].index == (long)pm.seq) {
+                    si->picks[k].t = pm.t;
+                    csntvp_pick_label(pm.phase, pm.origin, si->picks[k].label,
+                                      sizeof si->picks[k].label);
+                    si->picks[k].phase = pm.phase;
+                    si->picks[k].origin = pm.origin;
+                    si->picks[k].in_use = 1;
+                    c->changed |= TVQ_CH_PICKS;
+                    return 1;
+                }
+            }
+        }
+    }
+
     for (int i = 0; i < c->n_sta; i++) {
         if (strcmp(c->sta[i].sta, pm.sta) == 0) {
             s = &c->sta[i];
@@ -87,21 +113,6 @@ int tvq_core_ingest_pick(TvqCore *c, const char *msg, int len)
     }
     if (!s)
         return 0;
-
-    if ((unsigned char)pm.mod == c->modid && (unsigned char)pm.inst == c->instid) {
-        for (int k = 0; k < TVQ_MAX_PICKS_PER_STA; k++) {
-            if (s->picks[k].in_use > 0 && s->picks[k].index == (long)pm.seq) {
-                s->picks[k].t = pm.t;
-                csntvp_pick_label(pm.phase, pm.origin, s->picks[k].label,
-                                  sizeof s->picks[k].label);
-                s->picks[k].phase = pm.phase;
-                s->picks[k].origin = pm.origin;
-                s->picks[k].in_use = 1;
-                c->changed |= TVQ_CH_PICKS;
-                return 1;
-            }
-        }
-    }
 
     tvq_pick_add(s, pm.seq, pm.t, pm.phase, pm.origin);
     c->changed |= TVQ_CH_PICKS;

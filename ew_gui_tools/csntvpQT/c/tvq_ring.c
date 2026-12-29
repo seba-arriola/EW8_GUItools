@@ -6,6 +6,7 @@
  */
 #include <stdio.h>
 #include <string.h>
+#include <sys/shm.h>
 #include <unistd.h>
 
 #include "earthworm.h"
@@ -84,6 +85,21 @@ int tvq_core_open_rings(TvqCore *c, char *err, size_t errlen)
     c->pick_logo[0].instid = iw;
     c->pick_logo[0].mod = mw;
     c->pick_logo[0].type = c->type_pick;
+
+    /* Verificar existencia de ambos segmentos SHM antes de tport_attach:
+     * tport_attach llama exit(-1) si el anillo no existe. */
+    if (wave_key < 0 || shmget(wave_key, 0, 0) < 0) {
+        if (err)
+            snprintf(err, errlen, "anillo de entrada <%s> (key %ld) no creado",
+                     c->cfg->in_ring, wave_key);
+        return -1;
+    }
+    if (pick_key < 0 || shmget(pick_key, 0, 0) < 0) {
+        if (err)
+            snprintf(err, errlen, "anillo de salida <%s> (key %ld) no creado",
+                     c->cfg->out_ring, pick_key);
+        return -1;
+    }
 
     (void)ewgui_ring_attach(&c->wave, wave_key, inst, mod);
     (void)ewgui_ring_attach(&c->pick, pick_key, inst, mod);

@@ -137,11 +137,6 @@ int crv_core_attach_ring(CrvCore *c)
         return -1;
     }
 
-    ewgui_ring_attach(&c->ring, key, inst, mod);
-    c->ring_ok = 1;
-    c->inst = inst;
-    c->mod = mod;
-
     if (GetType("TYPE_HEARTBEAT", &c->type_hb) != 0 ||
         GetType("TYPE_ERROR", &c->type_err) != 0 ||
         GetType("TYPE_HYP2000ARC", &c->type_arc) != 0 ||
@@ -150,12 +145,17 @@ int crv_core_attach_ring(CrvCore *c)
         return -1;
     }
 
+    ewgui_ring_attach(&c->ring, key, inst, mod);
+    c->inst = inst;
+    c->mod = mod;
+
     c->logo_arc.instid = 0;
     c->logo_arc.mod = 0;
     c->logo_arc.type = c->type_arc;
     c->logo_mag.instid = 0;
     c->logo_mag.mod = 0;
     c->logo_mag.type = c->type_mag;
+    c->ring_ok = 1;
 
     crv_logf("anillo %s conectado (key %ld, inst %u, mod %u)\n",
              c->cfg->ring, key, (unsigned)inst, (unsigned)mod);
@@ -234,14 +234,28 @@ int crv_core_tick(CrvCore *c, time_t now)
         char msg[65536];
         int res;
 
+        int n = 0;
+        enum { MAX_MSGS_PER_TICK = 512 };
+
         logos[0] = c->logo_arc;
         logos[1] = c->logo_mag;
 
-        while ((res = ewgui_ring_drain(&c->ring, logos, 2, &reclogo, &recsize,
-                                       msg, sizeof(msg) - 1)) != GET_NONE) {
-            if (res == GET_TOOBIG)
+        while (n < MAX_MSGS_PER_TICK) {
+            res = ewgui_ring_drain(&c->ring, logos, 2, &reclogo, &recsize,
+                                   msg, sizeof(msg) - 1);
+            if (res == GET_NONE)
+                break;
+            if (res == GET_TOOBIG) {
+                n++;
                 continue;   /* no hubo copia: recsize es el tamano real */
-            if (recsize <= 0 || recsize >= (long)sizeof(msg) - 1)
+            }
+            if (res != GET_OK && res != GET_MISS && res != GET_NOTRACK) {
+                crv_logf("error leyendo anillo (res=%d); abortando drenaje del tick\n",
+                         res);
+                break;
+            }
+            n++;
+            if (recsize <= 0 || recsize > (long)sizeof(msg) - 1)
                 continue;
             msg[recsize] = '\0';
 

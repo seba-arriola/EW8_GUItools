@@ -42,7 +42,7 @@ typedef struct {
     double initial_zoom;                /* def. 8.0, clamp 0.2..50.0 */
     char overlay_files[CRV_MAX_OVERLAYS][CRV_MAX_STR];
     int  n_overlay_files;
-    struct { char layer[64]; char hex[8]; } overlay_colors[CRV_MAX_OVERLAYS];
+    struct { char layer[64]; char hex[16]; } overlay_colors[CRV_MAX_OVERLAYS];
     int  n_overlay_colors;
     double overlay_width;               /* 0 = sin override */
     char overlay_hides[CRV_MAX_OVERLAYS][64];

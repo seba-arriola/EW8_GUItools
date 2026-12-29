@@ -132,10 +132,10 @@ static void check_missing_key()
 static void check_print_config()
 {
     char path[512];
-    snprintf(path, sizeof path, "%s/ew_controllerqt.d", PARAMS_DIR);
+    snprintf(path, sizeof path, "%s/ew_controller.d", PARAMS_DIR);
     char err[512] = "";
     EcqConfig *cfg = ecq_config_load(path, err, sizeof err);
-    CHECK(cfg != NULL, "no se pudo leer el ew_controllerqt.d del repo");
+    CHECK(cfg != NULL, "no se pudo leer el ew_controller.d del repo");
     if (!cfg)
         return;
 
@@ -149,11 +149,11 @@ static void check_print_config()
         int saw_module = 0;
         while (fgets(line, sizeof line, out)) {
             n++;
-            if (strncmp(line, "MyModuleId      MOD_EW_CONTROLLERQT", 34) == 0)
+            if (strncmp(line, "MyModuleId      MOD_CONTROL", 27) == 0)
                 saw_module = 1;
         }
         CHECK(n == 6, "print-config deberia sacar 6 lineas");
-        CHECK(saw_module, "print-config no saca MyModuleId MOD_EW_CONTROLLERQT");
+        CHECK(saw_module, "print-config no saca MyModuleId MOD_CONTROL");
         fclose(out);
     }
     ecq_config_free(cfg);

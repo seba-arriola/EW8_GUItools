@@ -343,8 +343,12 @@ int bpq_db_load_recent(BpqDb *db, const BpqConfig *cfg, BpqEvents *store,
         if (err) snprintf(err, errn, "sin conexion a la base");
         return 0;
     }
-    if (ewguidb_query_recent_events(db->db, hours, &ev, &n) < 0 || !ev || n <= 0) {
+    if (ewguidb_query_recent_events(db->db, hours, &ev, &n) < 0) {
         if (err) snprintf(err, errn, "historial: %s", ewguidb_last_error(db->db));
+        ewguidb_rows_free(ev);
+        return 0;
+    }
+    if (!ev || n <= 0) {
         ewguidb_rows_free(ev);
         return 0;
     }

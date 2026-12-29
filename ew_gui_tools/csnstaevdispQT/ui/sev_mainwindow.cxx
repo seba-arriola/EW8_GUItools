@@ -24,6 +24,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QImage>
+#include <QImageReader>
 #include <QLabel>
 #include <QMenu>
 #include <QMenuBar>
@@ -83,13 +84,17 @@ SevMainWindow::~SevMainWindow()
 {
     if (m_dataTimer)
         m_dataTimer->stop();
+    if (m_bgTimer)
+        m_bgTimer->stop();
     if (m_refreshThread) {
+        m_refreshThread->disconnect(this);
         m_refreshThread->wait();
+        delete m_refreshThread;
         m_refreshThread = nullptr;
     }
-    /* core y cfg los libera main.cxx despues de app.exec(). El canvas puede
-     * recibir un paint durante la destruccion: se le quita el mapa antes de
-     * liberarlo (con NULL pinta el lienzo gris). */
+    /* core y cfg los libera main.cxx despues de destruir la ventana. El canvas
+     * puede recibir un paint durante la destruccion: se le quita el mapa antes
+     * de liberarlo (con NULL pinta el lienzo gris). */
     if (m_canvas)
         m_canvas->setMap(nullptr);
     sev_map_free(m_map);
@@ -156,16 +161,19 @@ void SevMainWindow::loadMapImage()
     if (!m_cfg || !m_cfg->map_image[0])
         return;
 
-    QImage img(QString::fromUtf8(m_cfg->map_image));
+    QImageReader reader(QString::fromUtf8(m_cfg->map_image));
+    QImage img = reader.read();
     if (img.isNull()) {
+        const QByteArray why = reader.errorString().toUtf8();
         std::fprintf(stderr,
-                     "csnstaevdispQT: no se pudo cargar el mapa <%s>\n",
-                     m_cfg->map_image);
-        sev_logf("no se pudo cargar el mapa %s\n", m_cfg->map_image);
+                     "csnstaevdispQT: no se pudo cargar el mapa <%s>: %s\n",
+                     m_cfg->map_image, why.constData());
+        sev_logf("no se pudo cargar el mapa %s: %s\n",
+                 m_cfg->map_image, why.constData());
         return;
     }
-    /* ARGB32 en little-endian es BGRA, lo que espera cairo. */
-    img = img.convertToFormat(QImage::Format_ARGB32);
+    /* ARGB32 en little-endian es BGRA, lo que espera cairo (conversion in-place). */
+    img.convertTo(QImage::Format_ARGB32);
     sev_map_set_background(m_map, img.constBits(), img.width(), img.height(),
                            img.bytesPerLine());
     if (!sev_map_has_background(m_map)) {
@@ -183,12 +191,24 @@ void SevMainWindow::setSnapshot(const SevSnapshot &s)
         s.nev == m_snap.nev &&
         s.db_ok == m_snap.db_ok &&
         s.elev_min == m_snap.elev_min &&
-        s.elev_max == m_snap.elev_max &&
-        (s.nsta == 0 ||
-         std::memcmp(s.sta, m_snap.sta, s.nsta * sizeof(s.sta[0])) == 0) &&
-        (s.nev == 0 ||
-         std::memcmp(s.ev, m_snap.ev, s.nev * sizeof(s.ev[0])) == 0)) {
-        return;
+        s.elev_max == m_snap.elev_max) {
+        bool same = true;
+        for (size_t i = 0; i < s.nsta && same; ++i) {
+            if (std::strcmp(s.sta[i].sta, m_snap.sta[i].sta) != 0 ||
+                s.sta[i].lat != m_snap.sta[i].lat ||
+                s.sta[i].lon != m_snap.sta[i].lon ||
+                s.sta[i].elev_m != m_snap.sta[i].elev_m)
+                same = false;
+        }
+        for (size_t i = 0; i < s.nev && same; ++i) {
+            if (s.ev[i].qid != m_snap.ev[i].qid ||
+                s.ev[i].lat != m_snap.ev[i].lat ||
+                s.ev[i].lon != m_snap.ev[i].lon ||
+                s.ev[i].mag != m_snap.ev[i].mag)
+                same = false;
+        }
+        if (same)
+            return;
     }
     m_hasSnap = true;
     m_snap = s;
@@ -280,7 +300,7 @@ void SevMainWindow::onExport()
 
 void SevMainWindow::onLayers()
 {
-    if (!m_map || sev_map_nlayers(m_map) <= 0)
+    if (!m_map)
         return;
     const int n = sev_map_nlayers(m_map);
     QVector<ewguiqt::OverlayLayerItem> items;

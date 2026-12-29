@@ -145,6 +145,19 @@ else
     bad "interact: muesca=${wd:-?} contra track_h=${th:-?}"
 fi
 
+# --- 5. matriz HiDPI offscreen (1.5x y 2x) ---------------------------------
+for scale in 1.5 2; do
+    hout="$(QT_QPA_PLATFORM=offscreen QT_SCALE_FACTOR="$scale" CSNTVPQT_MODE=--interact \
+            "$BIN" "$tmp/fixture.d" 2>/dev/null)"
+    hdt=$(printf '%s\n' "$hout" | sed -n 's/^hit_dt_ms=\(.*\)$/\1/p')
+    if printf '%s\n' "$hout" | grep -q '^pick_placed=1$' && \
+       [ -n "$hdt" ] && LC_ALL=C awk -v v="$hdt" 'BEGIN { exit !(v + 0 < 1.0) }'; then
+        ok "HiDPI ${scale}x: interact + picado exacto (${hdt} ms)"
+    else
+        bad "HiDPI ${scale}x: fallo interact/picado (dt=${hdt:-?})"
+    fi
+done
+
 if [ "$fail" -eq 0 ]; then
     echo "OK: modos instrumentados de csntvpQT"
 else

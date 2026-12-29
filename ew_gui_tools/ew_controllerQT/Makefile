@@ -67,7 +67,7 @@ CFLAGS   = -Wall -O2 -g -fPIC -I$(EWINC) -I../common/include -Ic \
            -D_LINUX -D_REENTRANT -fno-stack-protector -U_FORTIFY_SOURCE
 CXXFLAGS = -Wall -O2 -g -fPIC -std=c++17 \
            -I$(QT_INC) -I$(QT_INC)/QtWidgets -I$(QT_INC)/QtGui -I$(QT_INC)/QtCore \
-           -I$(QT_ARCH)/mkspecs/linux-g++ -I../commonqt/include -Ic -Iui -Itests
+           -I$(QT_ARCH)/mkspecs/linux-g++ -I../commonqt/include -Ic -Iui
 
 MOCFLAGS = -I$(QT_INC) -I$(QT_INC)/QtWidgets -I$(QT_INC)/QtGui -I$(QT_INC)/QtCore \
            -I../commonqt/include -Ic -Iui

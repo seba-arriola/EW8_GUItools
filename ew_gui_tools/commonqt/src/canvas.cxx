@@ -71,6 +71,8 @@ QImage CanvasWidget::grabImage() const
     const QSize px(std::max(1, qRound(self->width() * dpr)),
                    std::max(1, qRound(self->height() * dpr)));
     self->ensureImage(px, dpr);
+    if (self->m_img.isNull())
+        return QImage();
     self->m_img.fill(self->palette().color(QPalette::Window));
     if (self->m_fn)
         self->m_fn(self->m_img.bits(), px.width(), px.height(), self->m_img.bytesPerLine());
@@ -103,6 +105,8 @@ void CanvasWidget::paintEvent(QPaintEvent *)
     const QSize px(std::max(1, qRound(width() * dpr)),
                    std::max(1, qRound(height() * dpr)));
     ensureImage(px, dpr);
+    if (m_img.isNull())
+        return;
 
     m_img.fill(palette().color(QPalette::Window));
     if (m_fn)
@@ -137,6 +141,12 @@ void CanvasWidget::mouseMoveEvent(QMouseEvent *ev)
     const QPointF p = ev->position();
     emit hovered(p.x(), p.y());
     if (m_pressed) {
+        if (!(ev->buttons() & Qt::LeftButton)) {
+            m_pressed = false;
+            m_moved = false;
+            QWidget::mouseMoveEvent(ev);
+            return;
+        }
         const QPointF d = p - m_last;
         if (d.manhattanLength() > double(m_clickSlop))
             m_moved = true;

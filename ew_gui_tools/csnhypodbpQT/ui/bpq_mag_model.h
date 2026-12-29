@@ -40,6 +40,7 @@ public:
      * El estado vive por nombre de estacion y sobrevive a setRows/reset. */
     bool isStationOn(const QString &sta) const;
     void setStationOn(const QString &sta, bool on);
+    void clearExcluded();
     bool isChecked(int r) const;
     QStringList offStations() const;   /* ordenadas, para dump/test */
 

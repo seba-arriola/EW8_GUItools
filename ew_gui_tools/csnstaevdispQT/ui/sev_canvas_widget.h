@@ -22,10 +22,8 @@ public:
     {
         setMinSizeHint(320, 320);
         setPaintFn([this](unsigned char *bgra, int w, int h, int stride) {
-            /* Limpia el buffer completo: si el usuario panea fuera del mapa,
-             * lo que no cubre el fondo no debe mostrar memoria sin inicializar
-             * (el GTK pinta ahi el fondo del widget). */
-            std::memset(bgra, 0xdd, std::size_t(stride) * std::size_t(h));
+            /* CanvasWidget ya relleno el buffer con el color opaco del tema
+             * (QPalette::Window), evitando fondo claro/semi-transparente en oscuro. */
             if (m_map && m_view) {
                 sev_map_paint_bgra(m_map, m_view,
                                    m_snap ? m_snap : &m_empty,

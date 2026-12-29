@@ -274,17 +274,29 @@ static void draw_stalta(cairo_t *cr, const BpqTracesCtx *c, const BpqTrace *t,
     peak = bpq_stalta_peak(st);
     if (!(peak > 0.0)) peak = 1.0;
 
-    step = (long)fmax(1.0, (double)n / (pw * 2.0));
+    {
+        long vis_n = (long)ceil(c->window * rate);
+        if (vis_n < 1) vis_n = 1;
+        if (vis_n > n) vis_n = n;
+        step = (long)fmax(1.0, (double)vis_n / (pw * 2.0));
+    }
     cairo_set_source_rgba(cr, 0.55, 0.35, 0.75, 0.85);
     cairo_set_line_width(cr, 1.0 * dpr);
-    for (k = 0; k < n; k += step) {
-        const double ts = t_trace + (double)k / rate;
-        const double xs = x0 + ((ts - c->t0) / c->window) * pw;
-        const double ys = yc + half - (cf[k] / peak) * (2.0 * half);
+    {
+        int started = 0;
+        for (k = 0; k < n; k += step) {
+            const double ts = t_trace + (double)k / rate;
+            const double xs = x0 + ((ts - c->t0) / c->window) * pw;
+            const double ys = yc + half - (cf[k] / peak) * (2.0 * half);
 
-        if (xs < x0 - 1.0 || xs > x0 + pw + 1.0) continue;
-        if (k == 0) cairo_move_to(cr, xs, ys);
-        else cairo_line_to(cr, xs, ys);
+            if (xs < x0 - 1.0 || xs > x0 + pw + 1.0) continue;
+            if (!started) {
+                cairo_move_to(cr, xs, ys);
+                started = 1;
+            } else {
+                cairo_line_to(cr, xs, ys);
+            }
+        }
     }
     cairo_stroke(cr);
 
@@ -458,13 +470,6 @@ void bpq_traces_draw(cairo_t *cr, int w, int h, const BpqTracesCtx *c)
             cairo_stroke(cr);
             cairo_set_dash(cr, NULL, 0, 0.0);
         }
-    }
-
-    /* Sin estaciones que mostrar. */
-    if (c->n <= 0) {
-        cairo_set_source_rgb(cr, 0.45, 0.45, 0.48);
-        cairo_move_to(cr, 8.0 * dpr, h / 2.0);
-        cairo_show_text(cr, "sin estaciones");
     }
 }
 

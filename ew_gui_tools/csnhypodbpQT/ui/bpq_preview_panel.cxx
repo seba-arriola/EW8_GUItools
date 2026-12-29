@@ -200,6 +200,12 @@ void BpqPreviewPanel::render(const CsnhypodbpPreviewVals &v, int prefMag)
                     QColor(dark ? "#c792ea" : "#7a3ea8"));
         m_busy->setPalette(bp);
     }
+    if (m_err) {
+        QPalette ep = m_err->palette();
+        ep.setColor(QPalette::WindowText,
+                    QColor(dark ? "#ff6b6b" : "#a02020"));
+        m_err->setPalette(ep);
+    }
 
     /* Estado por color del titulo, sin fondo amarillo/rojo. */
     if (cand)
@@ -269,10 +275,15 @@ QString BpqPreviewPanel::dump() const
         }
     }
     if (m_title) {
-        if (m_title->styleSheet().contains(QStringLiteral("#a02020")))
+        const QString ss = m_title->styleSheet();
+        if (ss.contains(QStringLiteral("#a02020")))
             color = QStringLiteral("#a02020");
-        else if (m_title->styleSheet().contains(QStringLiteral("#8a5a00")))
+        else if (ss.contains(QStringLiteral("#ff6b6b")))
+            color = QStringLiteral("#ff6b6b");
+        else if (ss.contains(QStringLiteral("#8a5a00")))
             color = QStringLiteral("#8a5a00");
+        else if (ss.contains(QStringLiteral("#ffb74d")))
+            color = QStringLiteral("#ffb74d");
     }
     return QStringLiteral("preview grid rows=2 cols=%1 headers=%2 values=%3 "
                           "bg=none title_color=%4\n")

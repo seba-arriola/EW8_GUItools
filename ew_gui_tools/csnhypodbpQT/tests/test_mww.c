@@ -467,6 +467,16 @@ int main(void)
         CK(strstr(find_name(rows, n, "origen t0 (UTC)"), ":60.") == NULL);
     }
 
+    /* --- 10. cancelacion temprana (antes de entrar en bpq_mww_run) ------- */
+    {
+        bpq_mww_reset_cancel(m);
+        bpq_mww_cancel(m);
+        err[0] = '\0';
+        CK(bpq_mww_run(m, 1, err, sizeof(err)) == NULL);
+        CK(strcmp(err, "cancelado") == 0);
+        bpq_mww_reset_cancel(m);
+    }
+
     bpq_mww_free(m);
     printf("== mww checks=%d fallas=%d ==\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

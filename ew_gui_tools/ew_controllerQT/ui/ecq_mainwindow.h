@@ -90,6 +90,8 @@ private:
     int  selectedPid() const;
     void selectPid(int pid);
     const EcqRow *rowOfPid(int pid) const;
+    const EcqRow *resolveRow(int &pid, const QString &modName,
+                             const QString &cfgName) const;
     void confirmAction(EcqAction action);
 
     EcqConfig m_cfg;
@@ -120,16 +122,21 @@ private:
     QVector<QLineEdit *> m_cfgEdits;
     EcqCfg *m_cfgFile = nullptr;
     QString m_cfgName;          /* .d del modulo elegido */
+    QString m_cfgModName;       /* nombre del modulo elegido (re-resolucion tras restart) */
     int     m_cfgPid = 0;
     bool    m_frozen = false;
 
     /* Pestana Logs */
     QPushButton *m_logPick = nullptr;
     ewguiqt::LogView *m_logView = nullptr;
+    QString m_logModName;
+    QString m_logCfgName;
     int m_logPid = 0;
 
     ewguiqt::ColumnFitter *m_modFit = nullptr;
     ewguiqt::ColumnFitter *m_ringFit = nullptr;
+    int m_lastModRows = -1;
+    int m_lastRingRows = -1;
 
     /* Timers */
     QTimer *m_readTimer = nullptr;

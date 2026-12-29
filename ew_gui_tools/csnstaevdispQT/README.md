@@ -31,7 +31,7 @@ ui/                         sólo <Qt...>, ewguiqt/* y sev_capi.h
   main.cxx                  ewguiqt::boot; flags headless y modos offscreen
   sev_mainwindow.{h,cxx}    ventana, menú, gestos, export y diálogos
   sev_canvas_widget.h       adaptador fino sobre ewguiqt::CanvasWidget
-  sev_overlay_dialog.{h,cxx} QDialog + QCheckBox (WSLg #1299)
+  (capas: ewguiqt::OverlayDialog en commonqt, QCheckBox sin desplegables, WSLg #1299)
 tests/                      tests C + scripts headless
 ```
 

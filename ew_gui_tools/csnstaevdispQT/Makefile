@@ -63,15 +63,16 @@ OBJ_MOC := $(addprefix $(BUILDDIR)/moc_,$(UI_HDR:=.o))
 EWINC    := $(EW_HOME)/$(EW_VERSION)/include
 EWLIBDIR := $(EW_HOME)/$(EW_VERSION)/lib
 
-CAIRO    := $(shell pkg-config --cflags --libs cairo 2>/dev/null)
+CAIRO_CFLAGS := $(shell pkg-config --cflags cairo 2>/dev/null)
+CAIRO_LIBS   := $(shell pkg-config --libs cairo 2>/dev/null)
 PQCFLAGS := $(shell pkg-config --cflags libpq 2>/dev/null)
 PQLIBS   := $(shell pkg-config --libs libpq 2>/dev/null)
 
-CFLAGS   = -Wall -O2 -g -fPIC $(CAIRO) $(PQCFLAGS) -I$(EWINC) -I../common/include -Ic \
+CFLAGS   = -Wall -O2 -g -fPIC $(CAIRO_CFLAGS) $(PQCFLAGS) -I$(EWINC) -I../common/include -Ic \
            -D_LINUX -D_REENTRANT -fno-stack-protector -U_FORTIFY_SOURCE
 CXXFLAGS = -Wall -O2 -g -fPIC -std=c++17 \
            -I$(QT_INC) -I$(QT_INC)/QtWidgets -I$(QT_INC)/QtGui -I$(QT_INC)/QtCore \
-           -I$(QT_ARCH)/mkspecs/linux-g++ -I../commonqt/include -Ic -Iui -Itests
+           -I$(QT_ARCH)/mkspecs/linux-g++ -I../commonqt/include -Ic -Iui
 
 MOCFLAGS = -I$(QT_INC) -I$(QT_INC)/QtWidgets -I$(QT_INC)/QtGui -I$(QT_INC)/QtCore \
            -I../commonqt/include -Ic -Iui
@@ -80,7 +81,7 @@ MOCFLAGS = -I$(QT_INC) -I$(QT_INC)/QtWidgets -I$(QT_INC)/QtGui -I$(QT_INC)/QtCor
 # el linker estatico no resuelve los simbolos de Qt de boot.o.
 QTLIBS   = -L$(QT_LIB) -lQt6Widgets -lQt6Gui -lQt6Core
 EWLIBS   = ../commonqt/build/libewguiqt.a $(EWLIBDIR)/libew_mt.a
-LDFLAGS  = $(EWLIBS) $(QTLIBS) $(CAIRO) $(PQLIBS) -lm -lpthread
+LDFLAGS  = $(EWLIBS) $(QTLIBS) $(CAIRO_LIBS) $(PQLIBS) -lm -lpthread
 
 # Dependencias de cabeceras (AGENTS §5).
 CFLAGS   += -MMD -MP -MF $(BUILDDIR)/$(@F).dep
@@ -160,7 +161,7 @@ check-scripts: $(TARGET)
 	@echo "== test_integration =="
 	@sh tests/test_integration.sh
 
-TEST_LIBS = $(OBJ_C) $(OBJ_CW) $(EWLIBDIR)/libew_mt.a $(PQLIBS) $(CAIRO) -lm
+TEST_LIBS = $(OBJ_C) $(OBJ_CW) $(EWLIBDIR)/libew_mt.a $(PQLIBS) $(CAIRO_LIBS) -lm
 
 $(BUILDDIR)/test_config: tests/test_config.c $(OBJ_C) $(OBJ_CW) | $(BUILDDIR)
 	$(CC) $(CFLAGS) -o $@ $< $(TEST_LIBS)

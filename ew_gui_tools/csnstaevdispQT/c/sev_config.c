@@ -153,6 +153,12 @@ SevConfig *sev_config_load(const char *path, char *err, size_t errlen)
         free(cfg);
         return NULL;
     }
+    if (cfg->heart_beat_int <= 0)
+        cfg->heart_beat_int = 30;
+    if (cfg->db_hours <= 0)
+        cfg->db_hours = 24;
+    if (!(cfg->station_size > 0.0))
+        cfg->station_size = 5.0;
     return cfg;
 }
 

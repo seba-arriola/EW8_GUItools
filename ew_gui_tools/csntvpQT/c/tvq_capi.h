@@ -145,7 +145,9 @@ void tvq_core_set_hold(TvqCore *c, int on);
 int  tvq_core_is_hold(const TvqCore *c);
 void tvq_core_view_range(const TvqCore *c, double *t_left, double *t_right);
 void tvq_core_set_stations_per_screen(TvqCore *c, int n);   /* 1..512 */
+int  tvq_core_stations_per_screen(const TvqCore *c);
 void tvq_core_set_time_window_min(TvqCore *c, int m);        /* 1..120 */
+int  tvq_core_time_window_min(const TvqCore *c);
 void tvq_core_set_filter(TvqCore *c, int type, double f1, double f2, int order);
 void tvq_core_get_filter(const TvqCore *c, int *type, double *f1, double *f2,
                          int *order);

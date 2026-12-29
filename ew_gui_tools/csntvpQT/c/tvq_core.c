@@ -65,6 +65,8 @@ TvqCore *tvq_core_new(const TvqConfig *cfg, char *err, size_t errlen)
     c->modid = cfg->module_id >= 0 ? (unsigned char)cfg->module_id : 0;
     c->instid = 0;
     c->zoom = 1.0;
+    c->stations_per_screen = cfg->stations_per_screen;
+    c->time_window_min = cfg->time_window_min;
     c->view_scale = 1.0;
     /* Sin fase armada: el modo picada se arma con p/s y se cancela con Esc
      * (o al soltar HOLD). Un clic sin fase no pica. */
@@ -183,48 +185,75 @@ int tvq_core_reload_stations(TvqCore *c)
 
 static void drain_waves(TvqCore *c)
 {
+    enum { MAX_WAVES_PER_TICK = 2000 };
     char msg[TVQ_TRACE_MSG_MAX];
     MSG_LOGO logo;
     long len;
     int res;
+    int n = 0;
 
     if (!c->wave.attached)
         return;
 
-    do {
+    while (n < MAX_WAVES_PER_TICK) {
         res = ewgui_ring_drain(&c->wave, c->wave_logo, 1, &logo, &len, msg,
                                (long)sizeof msg);
+        if (res == GET_NONE)
+            break;
         /* GET_MISS / GET_NOTRACK SI traen mensaje (transport.c:844-865). */
         if (res == GET_OK || res == GET_MISS || res == GET_NOTRACK) {
             if (logo.type == c->type_trace)
                 (void)tvq_core_ingest_trace(c, msg, (int)len);
+            n++;
+            continue;
         }
-    } while (res != GET_NONE);
+        if (res == GET_TOOBIG) {
+            n++;
+            continue;
+        }
+        tvq_logf("csntvpQT: error leyendo InRing (res=%d); abortando drenaje del tick\n",
+                 res);
+        break;
+    }
 }
 
 static void drain_picks(TvqCore *c)
 {
+    enum { MAX_PICKS_PER_TICK = 500 };
     char msg[TVQ_PICK_MSG_MAX];
     MSG_LOGO logo;
     long len;
     int res;
+    int n = 0;
 
     if (!c->pick.attached)
         return;
 
-    do {
+    while (n < MAX_PICKS_PER_TICK) {
         res = ewgui_ring_drain(&c->pick, c->pick_logo, 1, &logo, &len, msg,
                                (long)sizeof msg);
+        if (res == GET_NONE)
+            break;
         if (res == GET_OK || res == GET_MISS || res == GET_NOTRACK) {
             if (logo.type == c->type_pick)
                 (void)tvq_core_ingest_pick(c, msg, (int)len);
+            n++;
+            continue;
         }
-    } while (res != GET_NONE);
+        if (res == GET_TOOBIG) {
+            n++;
+            continue;
+        }
+        tvq_logf("csntvpQT: error leyendo OutRing (res=%d); abortando drenaje del tick\n",
+                 res);
+        break;
+    }
 }
 
 static void update_clock(TvqCore *c, double now, double dt)
 {
     double old;
+    const int prev_stale = c->stale;
 
     if (c->hold)
         return;
@@ -233,10 +262,14 @@ static void update_clock(TvqCore *c, double now, double dt)
 
     if (c->last_data_wall > 0.0 && (now - c->last_data_wall) > TVQ_STALE_SECS) {
         c->stale = 1;
+        if (c->stale != prev_stale)
+            c->changed |= TVQ_CH_TIME;
         return;
     }
 
     c->stale = 0;
+    if (c->stale != prev_stale)
+        c->changed |= TVQ_CH_TIME;
 
     if (c->latest_t <= 0.0 || fabs(now - c->latest_t) <= TVQ_MAX_REALTIME_SKEW) {
         c->latest_t = now - 2.0;
@@ -342,7 +375,7 @@ void tvq_core_view_range(const TvqCore *c, double *t_left, double *t_right)
         return;
 
     right = c->hold ? c->hold_t : c->smooth_t;
-    window_secs = (double)c->cfg->time_window_min * 60.0;
+    window_secs = (double)c->time_window_min * 60.0;
     if (t_right)
         *t_right = right;
     if (t_left)
@@ -357,11 +390,16 @@ void tvq_core_set_stations_per_screen(TvqCore *c, int n)
         n = 1;
     if (n > TVQ_MAX_STATIONS)
         n = TVQ_MAX_STATIONS;
-    if (n == c->cfg->stations_per_screen)
+    if (n == c->stations_per_screen)
         return;
-    ((TvqConfig *)c->cfg)->stations_per_screen = n;
+    c->stations_per_screen = n;
     c->env_ok = 0;
     c->changed |= TVQ_CH_STATIONS;
+}
+
+int tvq_core_stations_per_screen(const TvqCore *c)
+{
+    return c ? c->stations_per_screen : 12;
 }
 
 void tvq_core_set_time_window_min(TvqCore *c, int m)
@@ -372,12 +410,17 @@ void tvq_core_set_time_window_min(TvqCore *c, int m)
         m = 1;
     if (m > TVQ_MAX_MINUTES)
         m = TVQ_MAX_MINUTES;
-    if (m == c->cfg->time_window_min)
+    if (m == c->time_window_min)
         return;
-    ((TvqConfig *)c->cfg)->time_window_min = m;
+    c->time_window_min = m;
     tvq_env_invalidate(c);
     tvq_env_update(c, tvq_env_width(c), 1);
     c->changed |= TVQ_CH_TRACES | TVQ_CH_TIME;
+}
+
+int tvq_core_time_window_min(const TvqCore *c)
+{
+    return c ? c->time_window_min : 6;
 }
 
 void tvq_core_set_filter(TvqCore *c, int type, double f1, double f2, int order)
@@ -561,8 +604,8 @@ void tvq_core_dump_text(const TvqCore *c, FILE *out)
     fprintf(out, "module_id=%d attached=%d\n", (int)c->modid,
             c->wave.attached && c->pick.attached);
     fprintf(out, "n_sta=%d\n", c->n_sta);
-    fprintf(out, "stations_per_screen=%d\n", c->cfg->stations_per_screen);
-    fprintf(out, "time_window_min=%d\n", c->cfg->time_window_min);
+    fprintf(out, "stations_per_screen=%d\n", c->stations_per_screen);
+    fprintf(out, "time_window_min=%d\n", c->time_window_min);
     fprintf(out, "pick_replace_window=%.1f\n", c->cfg->pick_replace_secs);
     fprintf(out, "hold=%d zoom=%.2f stale=%d\n", c->hold, c->zoom, c->stale);
     fprintf(out, "pick_phase=%s\n",

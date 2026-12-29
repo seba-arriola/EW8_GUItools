@@ -30,7 +30,10 @@ extern "C" {
  * Se renombra SOLO para C++ y se restaura el macro de Qt al terminar.
  */
 #ifdef __cplusplus
-#  undef slots
+#  ifdef slots
+#    define BPQ_HAD_QT_SLOTS
+#    undef slots
+#  endif
 #  define slots bpq_slots_member
 #endif
 #include "../../csnhypodbp/csnhypodbp_group.h"     /* CsnhypodbpPick / CsnhypodbpSolution / parse / group */
@@ -52,7 +55,10 @@ extern "C" {
 #include "../../csnhypodbp/csnhypodbp_locate.h"    /* CsnhypodbpTrace / MagOut / locate_run */
 #ifdef __cplusplus
 #  undef slots
-#  define slots Q_SLOTS            /* restaurar el macro de Qt */
+#  ifdef BPQ_HAD_QT_SLOTS
+#    define slots Q_SLOTS          /* restaurar el macro de Qt */
+#    undef BPQ_HAD_QT_SLOTS
+#  endif
 #endif
 
 /* --- constantes que en csnhypodbp viven en el header GTK csnhypodbp.h ---
@@ -450,7 +456,9 @@ typedef struct {
 BpqWaveCache *bpq_wavecache_new(size_t max_bytes, int max_entries);
 void          bpq_wavecache_free(BpqWaveCache *c);
 
-/* Clave canonica SCNL + t0 (1 ms) + span. 0 si la peticion no es valida. */
+#define BPQ_WAVECACHE_KEY_MAX 128
+
+/* Clave canonica SCNL + t0 (1 ms) + span. 0 si la peticion no es valida o trunca. */
 int           bpq_wavecache_key(char *out, size_t n, const char *sta,
                                 const char *net, const char *chan,
                                 const char *loc, double t0, double span);
@@ -857,10 +865,6 @@ void bpq_magpanel_gates(const BpqMagPanel *p, BpqMagGate out[BPQ_MAG_KINDS]);
 /* Linea de estado de la barra ("N estaciones | K en uso | ..."). */
 void bpq_magpanel_status(const CsnhypodbpMagRow *rows, int n, char *out, size_t errn);
 
-/* EwGuiTrace CRUDO de una traza (lo piden los nucleos que trabajan sobre la
- * traza, p.ej. `csnhypodbp_magview_build`). NULL si no hay. */
-void *bpq_trace_ew(const BpqTrace *t);
-
 /* Clic sobre el canvas de magnitudes: 1 si agarra la franja (solo el handle de
  * arriba), con `grab` 1=t0 2=t1 3=ambos y el instante bajo el puntero. */
 int  bpq_mag_hit(const BpqMagCtx *c, int w, int h, double mx, double my,
@@ -961,9 +965,15 @@ typedef struct {
     int    have_out;
     int    have_mt;
     double m_rr, m_tt, m_pp, m_rt, m_rp, m_tp;
+    double dpr;
 } BpqMwwBallCtx;
 
 void    bpq_mww_ball_snapshot(const BpqMww *m, BpqMwwBallCtx *out);
+
+/* Limpia el flag de cancelacion antes de encolar un nuevo `bpq_mww_run`
+ * (llamar desde el hilo GUI antes de QMetaObject::invokeMethod para que un
+ * `bpq_mww_cancel` temprano no se pierda). */
+void    bpq_mww_reset_cancel(BpqMww *m);
 
 /* Aborta una corrida en curso matando el grupo de procesos de `run.sh`.
  * Seguro de llamar desde el hilo GUI mientras otro hilo ejecuta `bpq_mww_run`. */

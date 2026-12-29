@@ -65,19 +65,29 @@ int bpq_mag_prepare_params(const BpqConfig *cfg, const BpqMagGate *gates,
         return 0;
     }
 
-    /* Enlazar el resto de archivos de EW_PARAMS (StaFile, .hyp, .crh, etc.). */
-    dir = opendir(ewp);
-    if (dir) {
-        while ((de = readdir(dir)) != NULL) {
-            char target[1024], linkp[1024];
-            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
-                continue;
-            if (strcmp(de->d_name, "csnmags.d") == 0) continue;
-            snprintf(target, sizeof(target), "%s/%s", ewp, de->d_name);
-            snprintf(linkp, sizeof(linkp), "%s/%s", tmpl, de->d_name);
-            (void)symlink(target, linkp);
+    /* Enlazar el resto de archivos de EW_PARAMS (StaFile, .hyp, .crh, etc.).
+     * Canonicalizar `ewp` con realpath para que rutas relativas (".",
+     * "run_working_v8/params") no creen enlaces rotos dentro de /tmp. */
+    {
+        char abs_ewp[1024];
+        const char *base_ewp = realpath(ewp, abs_ewp) ? abs_ewp : ewp;
+
+        dir = opendir(base_ewp);
+        if (dir) {
+            while ((de = readdir(dir)) != NULL) {
+                char target[1024], linkp[1024];
+                int wt, wl;
+                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                    continue;
+                if (strcmp(de->d_name, "csnmags.d") == 0) continue;
+                wt = snprintf(target, sizeof(target), "%s/%s", base_ewp, de->d_name);
+                wl = snprintf(linkp, sizeof(linkp), "%s/%s", tmpl, de->d_name);
+                if (wt > 0 && (size_t)wt < sizeof(target) &&
+                    wl > 0 && (size_t)wl < sizeof(linkp))
+                    (void)symlink(target, linkp);
+            }
+            closedir(dir);
         }
-        closedir(dir);
     }
 
     snprintf(dst_cfg, sizeof(dst_cfg), "%s/csnmags.d", tmpl);

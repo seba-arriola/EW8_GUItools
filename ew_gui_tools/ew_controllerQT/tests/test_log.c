@@ -90,6 +90,37 @@ int main(void)
     CHECK(strstr(out, "Upper_Mod_1.log") != NULL,
           "no se eligio el log escrito con otras mayusculas");
 
+    /* Puertos *QT que corren con el .d legado (`ew_controller.d`, `csnrv.d`). */
+    touch("ew_controller_20260101.log", "viejo gtk\n", now + 50);
+    touch("ew_controllerQT_20261215.log", "nuevo qt\n", now + 30);
+    CHECK(ecq_log_path(g_dir, "ew_controllerQT", "ew_controller", out, sizeof out,
+                       err, sizeof err) == 0,
+          "deberia encontrar el log de ew_controllerQT con ew_controller.d");
+    CHECK(strstr(out, "ew_controllerQT_20261215.log") != NULL,
+          "ew_controllerQT debe preferir su log propio sobre el legado");
+
+    touch("csnrvQT_20261215.log", "rv qt\n", now + 30);
+    CHECK(ecq_log_path(g_dir, "csnrvQT", "csnrv", out, sizeof out,
+                       err, sizeof err) == 0,
+          "deberia encontrar el log de csnrvQT con csnrv.d");
+    CHECK(strstr(out, "csnrvQT_20261215.log") != NULL,
+          "csnrvQT debe resolver csnrvQT_*.log");
+
+    /* Instancias multi-config (csnmags_raw.d) siguen priorizando el config. */
+    touch("csnmags_20261215.log", "main\n", now + 40);
+    touch("csnmags_raw_20261215.log", "raw\n", now + 35);
+    CHECK(ecq_log_path(g_dir, "csnmags", "csnmags_raw", out, sizeof out,
+                       err, sizeof err) == 0,
+          "deberia encontrar el log de csnmags_raw");
+    CHECK(strstr(out, "csnmags_raw_20261215.log") != NULL,
+          "csnmags_raw debe elegir el log de su config");
+
+    /* Archivos comprimidos .log.gz / .log.bak no deben coincidir. */
+    touch("onlygz_20261215.log.gz", "gz\n", now + 60);
+    CHECK(ecq_log_path(g_dir, "onlygz", "onlygz", out, sizeof out,
+                       err, sizeof err) == -1,
+          ".log.gz no debe tomarse como .log");
+
     /* Directorio inaccesible / sin ficheros: mensajes exactos del GTK. */
     CHECK(ecq_log_path("/no/existe/ecq", "probe", "probe", out, sizeof out,
                        err, sizeof err) == -1, "un LogDir inexistente deberia fallar");

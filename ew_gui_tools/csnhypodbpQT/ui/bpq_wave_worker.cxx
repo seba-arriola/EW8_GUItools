@@ -63,15 +63,22 @@ BpqTrace *BpqWaveWorker::serve(const BpqFetchReq &r, double t0, double window,
 }
 
 void BpqWaveWorker::runJob(quint64 jobId, const QVector<BpqFetchReq> &req,
-                           double t0, double window)
+                           double t0, double window,
+                           const std::atomic<quint64> *gen)
 {
     int with = 0;
 
     for (int i = 0; i < req.size(); i++) {
+        if (gen && gen->load() != jobId) return;
         BpqTrace *t = serve(req.at(i), t0, window, nullptr);
 
+        if (gen && gen->load() != jobId) {
+            bpq_trace_free(t);
+            return;
+        }
         if (t) with++;
-        emit traceReady(jobId, i, t);
+        const int row = (req.at(i).row >= 0) ? req.at(i).row : i;
+        emit traceReady(jobId, row, t);
     }
     emit jobFinished(jobId, req.size(), with);
 }

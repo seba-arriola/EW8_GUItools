@@ -70,6 +70,8 @@ struct TvqCore {
     int    stale;
 
     double zoom;
+    int    stations_per_screen;
+    int    time_window_min;
     char   pick_phase;
     int    pick_seq;
 

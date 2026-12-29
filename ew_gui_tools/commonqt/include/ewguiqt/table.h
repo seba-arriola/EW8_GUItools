@@ -23,6 +23,7 @@
 
 #include <QAbstractItemModel>
 #include <QObject>
+#include <QPointer>
 #include <QSortFilterProxyModel>
 #include <QString>
 #include <QVector>
@@ -133,7 +134,7 @@ protected:
     bool eventFilter(QObject *obj, QEvent *ev) override;
 
 private:
-    QTableView *m_view = nullptr;
+    QPointer<QTableView> m_view;
     QVector<int> m_min;
     int m_padding = 10;
     int m_max = -1;

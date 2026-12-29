@@ -124,6 +124,10 @@ check: qt_check $(LIB) $(TEST_BINS)
 		echo "== $$t =="; \
 		LC_ALL=C QT_QPA_PLATFORM=offscreen $(BUILDDIR)/$$t || exit 1; \
 	done
+	@for scale in 1.5 2; do \
+		echo "== test_canvas (QT_SCALE_FACTOR=$$scale) =="; \
+		LC_ALL=C QT_QPA_PLATFORM=offscreen QT_SCALE_FACTOR=$$scale $(BUILDDIR)/test_canvas || exit 1; \
+	done
 	@echo "== check_no_sci_deps =="
 	@bash tests/test_no_sci_deps.sh
 	@echo "== check_no_gtk_link =="

@@ -154,7 +154,7 @@ seedfn=$(sed -n '/void BpqMainWindow::seedMww/,/^}/p' "$ui")
 if printf '%s\n' "$seedfn" | grep -q 'v > mag' &&
    ! printf '%s\n' "$seedfn" | grep -q 'm_prefMag' &&
    grep -q 'min_magnitude' "$here/../c/bpq_mww.c" &&
-   grep -q 'fmod(sol->otime, 60.0)' "$here/../c/bpq_mww.c"; then
+   grep -q 'ot_cs - ot_fl' "$here/../c/bpq_mww.c"; then
     ok "mww: semilla maxima, fallback MinMagnitude y t0 con fraccion"
 else
     bad "la semilla Mww no sigue los defaults de la GTK"

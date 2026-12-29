@@ -16,7 +16,7 @@ class LogView : public QPlainTextEdit {
 public:
     explicit LogView(QWidget *parent = nullptr);
 
-    void setTailBytes(qint64 bytes) { m_tail = bytes; }
+    void setTailBytes(qint64 bytes) { m_tail = bytes > 0 ? bytes : 1; }
     qint64 tailBytes() const { return m_tail; }
 
     /* false si el fichero no se pudo abrir (el texto queda vacio). */

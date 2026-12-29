@@ -26,8 +26,6 @@ public:
                 crv_map_paint_bgra(m_map, m_view,
                                    m_snap ? m_snap : &m_empty,
                                    bgra, w, h, stride, devicePixelRatioF());
-            } else {
-                std::memset(bgra, 0xdd, std::size_t(stride) * std::size_t(h));
             }
         });
     }

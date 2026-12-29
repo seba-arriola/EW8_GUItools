@@ -107,97 +107,100 @@ static int run_gui(QApplication &app, const QStringList &args)
             std::fprintf(stderr, "csnhypodbpQT: %s\n", terr);
     }
 
-    BpqMainWindow win(cfg);
-    /* Tamano de ventana para los tests headless (--dump/--layout/--shot):
-     * BPQ_WIN_SIZE=1600x900. Sin la variable queda el 1100x750 de siempre. */
-    if (const char *ws = std::getenv("BPQ_WIN_SIZE")) {
-        int w = 0, h = 0;
-
-        if (std::sscanf(ws, "%dx%d", &w, &h) == 2 && w > 0 && h > 0)
-            win.resize(w, h);
-    }
-    win.show();
-
     int rc = 0;
-    const bool headless = (mode && mode[0]);
-    if (headless) {
-        /* Se difiere al bucle de eventos para que la ventana este realizada. */
-        QTimer::singleShot(0, &app, [&win, mode, &rc, &app]() {
-            /* Fixture/pin/click de la fase 7 (BPQ_TEST_*). */
-            win.runTestHooks();
-            /* El fetch de ondas es asincrono: se espera para que el volcado y la
-             * captura muestren lo mismo que vera el usuario. */
-            const char *wms = std::getenv("BPQ_WAVE_WAIT_MS");
-            const int wait_ms = (wms && wms[0]) ? std::atoi(wms) : 3000;
-            win.waitForWaves(wait_ms > 0 ? wait_ms : 0);
-            if (std::strcmp(mode, "--dump") == 0) {
-                std::fputs(win.dumpTree().toUtf8().constData(), stdout);
-            } else if (std::strcmp(mode, "--layout") == 0) {
-                std::fputs(win.dumpLayout().toUtf8().constData(), stdout);
-            } else if (std::strcmp(mode, "--shot") == 0) {
-                /* BPQ_SHOT_LOCATE=1: corre el locate antes de la captura (para
-                 * ver el cuadro del preview en estado CANDIDATA).
-                 * BPQ_SHOT_MOUSE=1: manda rueda/arrastre/clic reales. */
-                if (std::getenv("BPQ_SHOT_LOCATE")) (void)win.runLocateForTest();
-                if (std::getenv("BPQ_SHOT_MOUSE")) (void)win.runMouseForTest();
-                const char *p = std::getenv("BPQ_SHOT");
-                const QString path = QString::fromUtf8(p && p[0] ? p : "/tmp/bpq_shot.png");
-                if (!win.saveShot(path)) {
-                    std::fprintf(stderr, "csnhypodbpQT: no se pudo escribir %s\n",
-                                 path.toUtf8().constData());
-                    rc = 1;
-                } else {
-                    std::fprintf(stdout, "shot=%s\n", path.toUtf8().constData());
-                }
-            } else if (std::strcmp(mode, "--locate") == 0) {
-                /* Cadena real (csnloc + refinador) sobre la solucion elegida. */
-                rc = win.runLocateForTest() ? 0 : 1;
-            } else if (std::strcmp(mode, "--confirm") == 0) {
-                /* locate + Confirm: ARC de confirmacion y publicacion. */
-                if (!win.runLocateForTest()) {
-                    rc = 1;
-                } else {
-                    rc = win.runConfirmForTest() ? 0 : 1;
-                }
-            } else if (std::strcmp(mode, "--mww") == 0) {
-                /* Semilla + dry-run del motor (o real con BPQ_MWW_REAL=1). */
-                rc = win.runMwwForTest() ? 0 : 1;
-            } else if (std::strcmp(mode, "--magcalc") == 0) {
-                /* locate + boton `calculate`: csnmags con las ventanas del panel. */
-                rc = win.runMagCalcForTest() ? 0 : 1;
-            } else if (std::strcmp(mode, "--mouse") == 0) {
-                /* Eventos REALES de raton sobre los canvas (zoom/paneo/pick). */
-                rc = win.runMouseForTest() ? 0 : 1;
-            } else if (std::strcmp(mode, "--magdrag") == 0) {
-                /* Arrastre de la franja de magnitudes: dueno y cancelacion. */
-                rc = win.runMagDragForTest() ? 0 : 1;
-            } else if (std::strcmp(mode, "--input") == 0) {
-                /* Una tecla/rueda a un widget concreto + volcado del estado. */
-                if (!win.runInputForTest())
-                    rc = 1;
-                else
-                    std::fputs(win.dumpTree().toUtf8().constData(), stdout);
-            } else if (std::strcmp(mode, "--sort") == 0) {
-                /* Clic REAL en una cabecera + volcado del orden resultante. */
-                if (!win.runSortForTest())
-                    rc = 1;
-                else
-                    std::fputs(win.dumpTree().toUtf8().constData(), stdout);
-            } else {
-                std::fprintf(stderr, "csnhypodbpQT: BPQ_MODE desconocido <%s>\n", mode);
-                rc = 1;
-            }
-            app.quit();
-        });
-    } else {
-        const char *ms = std::getenv("BPQ_EXIT_AFTER_MS");
-        if (ms && ms[0]) {
-            int t = std::atoi(ms);
-            if (t > 0) QTimer::singleShot(t, &app, &QCoreApplication::quit);
-        }
-    }
+    int apprc = 0;
+    {
+        BpqMainWindow win(cfg);
+        /* Tamano de ventana para los tests headless (--dump/--layout/--shot):
+         * BPQ_WIN_SIZE=1600x900. Sin la variable queda el 1100x750 de siempre. */
+        if (const char *ws = std::getenv("BPQ_WIN_SIZE")) {
+            int w = 0, h = 0;
 
-    const int apprc = app.exec();
+            if (std::sscanf(ws, "%dx%d", &w, &h) == 2 && w > 0 && h > 0)
+                win.resize(w, h);
+        }
+        win.show();
+
+        const bool headless = (mode && mode[0]);
+        if (headless) {
+            /* Se difiere al bucle de eventos para que la ventana este realizada. */
+            QTimer::singleShot(0, &app, [&win, mode, &rc, &app]() {
+                /* Fixture/pin/click de la fase 7 (BPQ_TEST_*). */
+                win.runTestHooks();
+                /* El fetch de ondas es asincrono: se espera para que el volcado y la
+                 * captura muestren lo mismo que vera el usuario. */
+                const char *wms = std::getenv("BPQ_WAVE_WAIT_MS");
+                const int wait_ms = (wms && wms[0]) ? std::atoi(wms) : 3000;
+                win.waitForWaves(wait_ms > 0 ? wait_ms : 0);
+                if (std::strcmp(mode, "--dump") == 0) {
+                    std::fputs(win.dumpTree().toUtf8().constData(), stdout);
+                } else if (std::strcmp(mode, "--layout") == 0) {
+                    std::fputs(win.dumpLayout().toUtf8().constData(), stdout);
+                } else if (std::strcmp(mode, "--shot") == 0) {
+                    /* BPQ_SHOT_LOCATE=1: corre el locate antes de la captura (para
+                     * ver el cuadro del preview en estado CANDIDATA).
+                     * BPQ_SHOT_MOUSE=1: manda rueda/arrastre/clic reales. */
+                    if (std::getenv("BPQ_SHOT_LOCATE")) (void)win.runLocateForTest();
+                    if (std::getenv("BPQ_SHOT_MOUSE")) (void)win.runMouseForTest();
+                    const char *p = std::getenv("BPQ_SHOT");
+                    const QString path = QString::fromUtf8(p && p[0] ? p : "/tmp/bpq_shot.png");
+                    if (!win.saveShot(path)) {
+                        std::fprintf(stderr, "csnhypodbpQT: no se pudo escribir %s\n",
+                                     path.toUtf8().constData());
+                        rc = 1;
+                    } else {
+                        std::fprintf(stdout, "shot=%s\n", path.toUtf8().constData());
+                    }
+                } else if (std::strcmp(mode, "--locate") == 0) {
+                    /* Cadena real (csnloc + refinador) sobre la solucion elegida. */
+                    rc = win.runLocateForTest() ? 0 : 1;
+                } else if (std::strcmp(mode, "--confirm") == 0) {
+                    /* locate + Confirm: ARC de confirmacion y publicacion. */
+                    if (!win.runLocateForTest()) {
+                        rc = 1;
+                    } else {
+                        rc = win.runConfirmForTest() ? 0 : 1;
+                    }
+                } else if (std::strcmp(mode, "--mww") == 0) {
+                    /* Semilla + dry-run del motor (o real con BPQ_MWW_REAL=1). */
+                    rc = win.runMwwForTest() ? 0 : 1;
+                } else if (std::strcmp(mode, "--magcalc") == 0) {
+                    /* locate + boton `calculate`: csnmags con las ventanas del panel. */
+                    rc = win.runMagCalcForTest() ? 0 : 1;
+                } else if (std::strcmp(mode, "--mouse") == 0) {
+                    /* Eventos REALES de raton sobre los canvas (zoom/paneo/pick). */
+                    rc = win.runMouseForTest() ? 0 : 1;
+                } else if (std::strcmp(mode, "--magdrag") == 0) {
+                    /* Arrastre de la franja de magnitudes: dueno y cancelacion. */
+                    rc = win.runMagDragForTest() ? 0 : 1;
+                } else if (std::strcmp(mode, "--input") == 0) {
+                    /* Una tecla/rueda a un widget concreto + volcado del estado. */
+                    if (!win.runInputForTest())
+                        rc = 1;
+                    else
+                        std::fputs(win.dumpTree().toUtf8().constData(), stdout);
+                } else if (std::strcmp(mode, "--sort") == 0) {
+                    /* Clic REAL en una cabecera + volcado del orden resultante. */
+                    if (!win.runSortForTest())
+                        rc = 1;
+                    else
+                        std::fputs(win.dumpTree().toUtf8().constData(), stdout);
+                } else {
+                    std::fprintf(stderr, "csnhypodbpQT: BPQ_MODE desconocido <%s>\n", mode);
+                    rc = 1;
+                }
+                app.quit();
+            });
+        } else {
+            const char *ms = std::getenv("BPQ_EXIT_AFTER_MS");
+            if (ms && ms[0]) {
+                int t = std::atoi(ms);
+                if (t > 0) QTimer::singleShot(t, &app, &QCoreApplication::quit);
+            }
+        }
+
+        apprc = app.exec();
+    }
     bpq_config_free(cfg);
     return rc ? rc : apprc;
 }

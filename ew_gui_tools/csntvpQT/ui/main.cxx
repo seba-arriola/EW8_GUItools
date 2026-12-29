@@ -105,48 +105,51 @@ static int run_gui(QApplication &app, const QStringList &args)
         (void)tvq_core_seed_fixture(core, tvq_now_epoch() - 2.0, 40);
     }
 
-    TvqMainWindow win(cfg, core);
-    win.setInstrumented(instrumented);
-    win.show();
-
     int rc = 0;
-    if (instrumented) {
-        QTimer::singleShot(0, &app, [&win, &app, mode, &rc]() {
-            if (std::strcmp(mode, "--dump") == 0) {
-                std::fputs(win.dumpTree().toUtf8().constData(), stdout);
-            } else if (std::strcmp(mode, "--layout") == 0) {
-                std::fputs(win.dumpLayout().toUtf8().constData(), stdout);
-            } else if (std::strcmp(mode, "--interact") == 0) {
-                std::fputs(win.interactProbe().toUtf8().constData(), stdout);
-            } else if (std::strcmp(mode, "--shot") == 0) {
-                const char *p = std::getenv("CSNTVPQT_SHOT");
-                const QString path =
-                    QString::fromUtf8(p && p[0] ? p : "/tmp/csntvpqt_shot.png");
-                if (!win.saveShot(path)) {
-                    std::fprintf(stderr, "csntvpQT: no pude escribir %s\n",
-                                 path.toUtf8().constData());
-                    rc = 1;
-                } else {
-                    std::fprintf(stdout, "shot=%s\n",
-                                 path.toUtf8().constData());
-                }
-            } else {
-                std::fprintf(stderr, "csntvpQT: CSNTVPQT_MODE desconocido <%s>\n",
-                             mode);
-                rc = 1;
-            }
-            app.quit();
-        });
-    } else {
-        const char *ms = std::getenv("CSNTVPQT_EXIT_AFTER_MS");
-        if (ms && ms[0]) {
-            const int t = std::atoi(ms);
-            if (t > 0)
-                QTimer::singleShot(t, &app, &QCoreApplication::quit);
-        }
-    }
+    int apprc = 0;
+    {
+        TvqMainWindow win(cfg, core);
+        win.setInstrumented(instrumented);
+        win.show();
 
-    const int apprc = app.exec();
+        if (instrumented) {
+            QTimer::singleShot(0, &app, [&win, &app, mode, &rc]() {
+                if (std::strcmp(mode, "--dump") == 0) {
+                    std::fputs(win.dumpTree().toUtf8().constData(), stdout);
+                } else if (std::strcmp(mode, "--layout") == 0) {
+                    std::fputs(win.dumpLayout().toUtf8().constData(), stdout);
+                } else if (std::strcmp(mode, "--interact") == 0) {
+                    std::fputs(win.interactProbe().toUtf8().constData(), stdout);
+                } else if (std::strcmp(mode, "--shot") == 0) {
+                    const char *p = std::getenv("CSNTVPQT_SHOT");
+                    const QString path =
+                        QString::fromUtf8(p && p[0] ? p : "/tmp/csntvpqt_shot.png");
+                    if (!win.saveShot(path)) {
+                        std::fprintf(stderr, "csntvpQT: no pude escribir %s\n",
+                                     path.toUtf8().constData());
+                        rc = 1;
+                    } else {
+                        std::fprintf(stdout, "shot=%s\n",
+                                     path.toUtf8().constData());
+                    }
+                } else {
+                    std::fprintf(stderr, "csntvpQT: CSNTVPQT_MODE desconocido <%s>\n",
+                                 mode);
+                    rc = 1;
+                }
+                app.quit();
+            });
+        } else {
+            const char *ms = std::getenv("CSNTVPQT_EXIT_AFTER_MS");
+            if (ms && ms[0]) {
+                const int t = std::atoi(ms);
+                if (t > 0)
+                    QTimer::singleShot(t, &app, &QCoreApplication::quit);
+            }
+        }
+
+        apprc = app.exec();
+    }
     tvq_core_free(core);
     tvq_config_free(cfg);
     return rc ? rc : apprc;

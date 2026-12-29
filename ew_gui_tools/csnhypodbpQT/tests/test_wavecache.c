@@ -75,7 +75,7 @@ int main(void)
     BpqWaveCache *c;
     BpqTrace *t1, *t2, *t3, *hit = NULL;
     char k1[128], k2[128], k3[128], kspan[128], kbad[8];
-    const size_t sz = bpq_trace_bytes(mk(10.0));
+    size_t sz;
     BpqWaveCacheStats st;
 
     printf("== test_wavecache ==\n");
@@ -84,6 +84,7 @@ int main(void)
     t2 = mk(20.0);
     t3 = mk(30.0);
     CK(t1 && t2 && t3);
+    sz = bpq_trace_bytes(t1);
     CK(sz > sizeof(void *));
     CK(bpq_trace_bytes(NULL) == 0);
 
@@ -190,6 +191,30 @@ int main(void)
         CK(bpq_wavecache_put(cc, ka, t1) == 0);
         bpq_wavecache_stats(cc, &st);
         CK(st.toobig == 1 && st.entries == 0);
+        bpq_wavecache_free(cc);
+    }
+
+    /* --- reemplazo con misma clave: respeta max_bytes y toobig ------------ */
+    {
+        int32_t bigbuf[400];
+        BpqTrace *tbig;
+        BpqWaveCache *cc = bpq_wavecache_new(sz * 2, 10);
+        char ka[128], kb[128];
+        int i;
+
+        for (i = 0; i < 400; i++) bigbuf[i] = i;
+        tbig = bpq_trace_new(10.0, 100.0, bigbuf, 400);
+        CK(cc != NULL && tbig != NULL);
+        CK(bpq_wavecache_key(ka, sizeof ka, "A", "C1", "HHZ", "--", 1.0, 120.0));
+        CK(bpq_wavecache_key(kb, sizeof kb, "B", "C1", "HHZ", "--", 1.0, 120.0));
+        CK(bpq_wavecache_put(cc, ka, t1) == 1);
+        CK(bpq_wavecache_put(cc, kb, t2) == 1);
+        /* tbig supera max_bytes: reemplazo debe rechazarse (toobig) y no superar el tope. */
+        CK(bpq_wavecache_put(cc, ka, tbig) == 0);
+        bpq_wavecache_stats(cc, &st);
+        CK(st.bytes <= (long long)(sz * 2));
+        CK(st.toobig == 1);
+        bpq_trace_free(tbig);
         bpq_wavecache_free(cc);
     }
 

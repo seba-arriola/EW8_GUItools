@@ -47,7 +47,7 @@ static double marker_radius(int kind, int selected)
 }
 
 static void draw_marker(cairo_t *cr, double x, double y, double radius,
-                        int kind, int selected)
+                        double line_w, int kind, int selected)
 {
     double r, g, b;
     marker_rgb(kind, selected, &r, &g, &b);
@@ -55,7 +55,7 @@ static void draw_marker(cairo_t *cr, double x, double y, double radius,
     cairo_arc(cr, x, y, radius, 0.0, 2.0 * M_PI);
     cairo_fill_preserve(cr);
     cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
-    cairo_set_line_width(cr, 0.8);
+    cairo_set_line_width(cr, line_w);
     cairo_stroke(cr);
 }
 
@@ -492,7 +492,8 @@ void bpq_map_draw(cairo_t *cr, int w, int h, const BpqMapCtx *c, const BpqMap *m
             if (p->kind != k) continue;
             if (!isfinite(p->lat) || !isfinite(p->lon)) continue;
             ewgui_geo_project(p->lat, p->lon, iw, ih, &x, &y);
-            draw_marker(cr, x, y, marker_radius(p->kind, 0) * dpr / zoom, p->kind, 0);
+            draw_marker(cr, x, y, marker_radius(p->kind, 0) * dpr / zoom,
+                        0.8 * dpr / zoom, p->kind, 0);
         }
     }
     if (c->selected >= 0 && c->selected < c->npts) {
@@ -500,7 +501,8 @@ void bpq_map_draw(cairo_t *cr, int w, int h, const BpqMapCtx *c, const BpqMap *m
         double x, y;
         if (isfinite(p->lat) && isfinite(p->lon)) {
             ewgui_geo_project(p->lat, p->lon, iw, ih, &x, &y);
-            draw_marker(cr, x, y, marker_radius(p->kind, 1) * dpr / zoom, p->kind, 1);
+            draw_marker(cr, x, y, marker_radius(p->kind, 1) * dpr / zoom,
+                        0.8 * dpr / zoom, p->kind, 1);
         }
     }
 

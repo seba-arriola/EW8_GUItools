@@ -11,6 +11,7 @@
 #include <QCloseEvent>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDialog>
 #include <QEventLoop>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -367,10 +368,16 @@ void EcqMainWindow::applyTable(bool force)
     }
 
     selectPid(selPid);
-    if (m_modFit)
+    /* Reajustar anchos solo en la carga inicial o si cambia la estructura de
+     * filas, para no pisar ajustes manuales del operador en cada poll de 5 s. */
+    if (m_modFit && (force || m_lastModRows != t->nmods)) {
+        m_lastModRows = t->nmods;
         m_modFit->fit();
-    if (m_ringFit)
+    }
+    if (m_ringFit && (force || m_lastRingRows != t->nrings)) {
+        m_lastRingRows = t->nrings;
         m_ringFit->fit();
+    }
 }
 
 void EcqMainWindow::applyButtons()
@@ -392,8 +399,7 @@ void EcqMainWindow::applyStatusText(const QString &text)
 void EcqMainWindow::applySelection()
 {
     const int pid = selectedPid();
-    if (pid > 0)
-        ecq_select_pid(m_core, pid);
+    (void)ecq_select_pid(m_core, pid);
     applyButtons();
 }
 
@@ -457,6 +463,15 @@ void EcqMainWindow::onTick()
         (void)ecq_tick(m_core, now);
         if (ecq_should_quit(m_core)) {
             m_quitting = true;
+            for (int guard = 0; guard < 16; ++guard) {
+                QWidget *mw = QApplication::activeModalWidget();
+                if (!mw)
+                    break;
+                if (auto *dlg = qobject_cast<QDialog *>(mw))
+                    dlg->reject();
+                else
+                    mw->close();
+            }
             close();
             return;
         }
@@ -540,6 +555,32 @@ const EcqRow *EcqMainWindow::rowOfPid(int pid) const
     return nullptr;
 }
 
+const EcqRow *EcqMainWindow::resolveRow(int &pid, const QString &modName,
+                                        const QString &cfgName) const
+{
+    if (const EcqRow *r = rowOfPid(pid))
+        return r;
+    const EcqTable *t = ecq_table(m_core);
+    if (!t || modName.isEmpty())
+        return nullptr;
+    const EcqRow *match = nullptr;
+    int matches = 0;
+    for (int i = 0; i < t->nmods; ++i) {
+        if (QString::fromUtf8(t->mods[i].name) != modName)
+            continue;
+        if (!cfgName.isEmpty() &&
+            QString::fromUtf8(t->mods[i].cfgfile) != cfgName)
+            continue;
+        match = &t->mods[i];
+        ++matches;
+    }
+    if (matches == 1 && match) {
+        pid = match->pid;
+        return match;
+    }
+    return nullptr;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Acciones                                                                  */
 /* ------------------------------------------------------------------------- */
@@ -605,6 +646,17 @@ void EcqMainWindow::onTabChanged(int index)
             m_tabs->setCurrentIndex(1);
             return;
         }
+        /* Descartar realmente los cambios recargando el .d desde disco. */
+        ecq_cfg_free(m_cfgFile);
+        m_cfgFile = nullptr;
+        if (!m_cfgName.isEmpty()) {
+            char err[512] = "";
+            const QByteArray cfgUtf8 = m_cfgName.toUtf8();
+            m_cfgFile = ecq_cfg_open(cfgUtf8.constData(), err, sizeof(err));
+        }
+        rebuildCfgGrid();
+        if (m_cfgFile)
+            m_cfgMsg->setText(tr("Unsaved changes discarded."));
     }
     m_frozen = nowCfg;
     if (nowCfg)
@@ -626,21 +678,25 @@ void EcqMainWindow::onPickCfg()
     }
 
     QStringList labels;
-    QVector<int> index;
+    QStringList cfgfiles;
+    QStringList modnames;
+    QVector<int> pids;
     for (int i = 0; i < t->nmods; ++i) {
         char lab[200];
         ecq_module_label(m_core, i, lab, sizeof(lab));
         labels << QString::fromUtf8(lab);
-        index << i;
+        cfgfiles << QString::fromUtf8(t->mods[i].cfgfile);
+        modnames << QString::fromUtf8(t->mods[i].name);
+        pids << t->mods[i].pid;
     }
 
     int cur = 0;
-    for (int i = 0; i < index.size(); ++i)
-        if (t->mods[index.at(i)].pid == m_cfgPid)
+    for (int i = 0; i < pids.size(); ++i)
+        if (pids.at(i) == m_cfgPid)
             cur = i;
 
     const int chosen = ewguiqt::ListSelectDialog::pick(this, tr("Choose module"), labels, cur);
-    if (chosen < 0 || chosen >= index.size())
+    if (chosen < 0 || chosen >= pids.size())
         return;
 
     if (m_cfgFile && ecq_cfg_dirty(m_cfgFile)) {
@@ -649,17 +705,18 @@ void EcqMainWindow::onPickCfg()
             return;
     }
 
-    const EcqRow *r = &t->mods[index.at(chosen)];
     if (m_cfgFile) {
         ecq_cfg_free(m_cfgFile);
         m_cfgFile = nullptr;
     }
-    m_cfgName = QString::fromUtf8(r->cfgfile);
-    m_cfgPid = r->pid;
+    m_cfgName = cfgfiles.at(chosen);
+    m_cfgModName = modnames.at(chosen);
+    m_cfgPid = pids.at(chosen);
     m_cfgPick->setText(labels.at(chosen));
 
     char err[512] = "";
-    m_cfgFile = ecq_cfg_open(r->cfgfile, err, sizeof(err));
+    const QByteArray cfgUtf8 = m_cfgName.toUtf8();
+    m_cfgFile = ecq_cfg_open(cfgUtf8.constData(), err, sizeof(err));
     rebuildCfgGrid();
     if (!m_cfgFile) {
         m_cfgPath->setText(QString::fromUtf8(ecq_cfg_path(nullptr)));
@@ -674,6 +731,8 @@ void EcqMainWindow::onPickCfg()
 
 void EcqMainWindow::rebuildCfgGrid()
 {
+    for (int r = 0; r < m_cfgGrid->rowCount(); ++r)
+        m_cfgGrid->setRowStretch(r, 0);
     while (QLayoutItem *item = m_cfgGrid->takeAt(0)) {
         delete item->widget();
         delete item;
@@ -729,16 +788,24 @@ void EcqMainWindow::onCfgReconfig()
     if (ecq_cfg_dirty(m_cfgFile))
         return;
 
-    const EcqRow *r = rowOfPid(m_cfgPid);
-    if (!r)
+    const EcqRow *r = resolveRow(m_cfgPid, m_cfgModName, m_cfgName);
+    if (!r) {
+        m_cfgMsg->setText(tr("Module not found in current status (re-select it)."));
         return;
-    const QString where = tr("pid %1, %2").arg(m_cfgPid).arg(QString::fromUtf8(r->cfgfile));
-    if (!ewguiqt::confirm(this, tr("Restart '%1' (%2) to apply the saved config?")
-                                    .arg(QString::fromUtf8(r->name), where)))
+    }
+    const QString modName = QString::fromUtf8(r->name);
+    const QString cfgFile = QString::fromUtf8(r->cfgfile);
+    const bool isStartstop = (modName == QStringLiteral("startstop"));
+    const int targetPid = m_cfgPid;
+    const QString where = tr("pid %1, %2").arg(targetPid).arg(cfgFile);
+    const QString prompt = isStartstop
+        ? tr("Reconfigure 'startstop' (%1) to apply the saved config?").arg(where)
+        : tr("Restart '%1' (%2) to apply the saved config?").arg(modName, where);
+    if (!ewguiqt::confirm(this, prompt))
         return;
 
     char detail[128] = "";
-    if (std::strcmp(r->name, "startstop") == 0) {
+    if (isStartstop) {
         /* startstop no se reinicia: relee su config (TYPE_RECONFIG). */
         if (ecq_action(m_core, ECQ_ACT_RECONFIG, 0, detail, sizeof(detail)) != 0) {
             m_cfgMsg->setText(tr("Not connected to the control ring."));
@@ -747,7 +814,7 @@ void EcqMainWindow::onCfgReconfig()
         m_cfgMsg->setText(tr("Reconfig (startstop) sent... startstop re-reads its config."));
         return;
     }
-    if (ecq_action(m_core, ECQ_ACT_RESTART, m_cfgPid, detail, sizeof(detail)) != 0) {
+    if (ecq_action(m_core, ECQ_ACT_RESTART, targetPid, detail, sizeof(detail)) != 0) {
         m_cfgMsg->setText(tr("Not connected to the control ring."));
         return;
     }
@@ -792,11 +859,15 @@ void EcqMainWindow::onPickLog()
     }
 
     QStringList labels;
+    QStringList modnames;
+    QStringList cfgfiles;
     QVector<int> pids;
     for (int i = 0; i < t->nmods; ++i) {
         char lab[200];
         ecq_module_label(m_core, i, lab, sizeof(lab));
         labels << QString::fromUtf8(lab);
+        modnames << QString::fromUtf8(t->mods[i].name);
+        cfgfiles << QString::fromUtf8(t->mods[i].cfgfile);
         pids << t->mods[i].pid;
     }
 
@@ -809,17 +880,21 @@ void EcqMainWindow::onPickLog()
     if (chosen < 0 || chosen >= pids.size())
         return;
     m_logPid = pids.at(chosen);
+    m_logModName = modnames.at(chosen);
+    m_logCfgName = cfgfiles.at(chosen);
     m_logPick->setText(labels.at(chosen));
     refreshLog();
 }
 
 void EcqMainWindow::refreshLog()
 {
-    if (m_logPid <= 0 || !m_logView)
+    if ((m_logPid <= 0 && m_logModName.isEmpty()) || !m_logView)
         return;
-    const EcqRow *r = rowOfPid(m_logPid);
-    if (!r)
+    const EcqRow *r = resolveRow(m_logPid, m_logModName, m_logCfgName);
+    if (!r) {
+        m_logView->setStatus(tr("(module no longer present in status)"));
         return;
+    }
 
     char path[600] = "";
     char err[512] = "";
@@ -837,7 +912,8 @@ void EcqMainWindow::refreshLog()
 
 void EcqMainWindow::closeEvent(QCloseEvent *ev)
 {
-    if (!m_quitting && m_cfgFile && ecq_cfg_dirty(m_cfgFile)) {
+    const bool sigQuit = qApp && qApp->property("ewguiqt_signal_quit").toBool();
+    if (!m_quitting && !sigQuit && m_cfgFile && ecq_cfg_dirty(m_cfgFile)) {
         if (!ewguiqt::confirm(this,
                 tr("There are unsaved changes in the configuration. Discard them?"))) {
             ev->ignore();

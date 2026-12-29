@@ -83,9 +83,13 @@ int main(void)
     T_CHECK(fabs((r1 - l1) - 120.0) < 0.01, "TimeWindow 2 -> 120 s");
 
     tvq_core_set_time_window_min(c, 9999);
-    T_CHECK(cfg->time_window_min == 120, "TimeWindow fuera de rango se acota");
+    T_CHECK(tvq_core_time_window_min(c) == 120,
+            "TimeWindow fuera de rango se acota");
     tvq_core_set_stations_per_screen(c, 0);
-    T_CHECK(cfg->stations_per_screen == 1, "StationsPerScreen 0 se acota");
+    T_CHECK(tvq_core_stations_per_screen(c) == 1,
+            "StationsPerScreen 0 se acota");
+    T_CHECK(cfg->time_window_min == 6 && cfg->stations_per_screen == 2,
+            "setters no mutan el TvqConfig prestado");
 
     /* --- zoom ------------------------------------------------------------ */
     tvq_core_set_hold(c, 0);
@@ -94,6 +98,18 @@ int main(void)
     T_CHECK(tvq_core_zoom(c) <= TVQ_MAX_ZOOM + 1e-9, "zoom acotado arriba");
     tvq_core_adjust_scale(c, 1e-9);
     T_CHECK(tvq_core_zoom(c) >= TVQ_MIN_ZOOM - 1e-9, "zoom acotado abajo");
+
+    /* --- R11: transicion a STALE DATA dispara TVQ_CH_TIME --------------- */
+    {
+        double now_fresh = tvq_now_epoch();
+        (void)tvq_core_tick(c, now_fresh);
+        ch = tvq_core_tick(c, now_fresh + TVQ_STALE_SECS + 2.0);
+        T_CHECK((ch & TVQ_CH_TIME) != 0,
+                "R11: pasar a STALE DATA anuncia TVQ_CH_TIME");
+        ch = tvq_core_tick(c, now_fresh + TVQ_STALE_SECS + 2.1);
+        T_CHECK((ch & TVQ_CH_TIME) == 0,
+                "R11: permanecer en STALE no repite TVQ_CH_TIME");
+    }
 
     /* --- fase (P1/P2/P8): por defecto NINGUNA; p/s arman, Esc/HOLD desarman */
     T_CHECK(tvq_core_pick_phase(c) == '\0', "P1: sin fase armada por defecto");

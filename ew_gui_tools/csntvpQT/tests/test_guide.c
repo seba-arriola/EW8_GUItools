@@ -136,8 +136,8 @@ int main(void)
             "G3: x en el borde del panel no pinta");
     tvq_core_set_guide(c, (double)TVQ_PANEL_WIDTH + 0.5, 1);
     paint(c, shot, W, H, 0);
-    T_CHECK(diff_pixels(base, shot, W, 0, W, 0, H) == 0,
-            "G3: x.5 en el borde no pinta (hit lo rechaza)");
+    T_CHECK(diff_pixels(base, shot, W, 0, W, 0, H) > 0,
+            "G3: x.5 dentro del area de trazas se pinta (mismo umbral double que hit)");
     tvq_core_set_guide(c, (double)W + 10.0, 1);
     paint(c, shot, W, H, 0);
     T_CHECK(diff_pixels(base, shot, W, 0, W, 0, H) == 0,

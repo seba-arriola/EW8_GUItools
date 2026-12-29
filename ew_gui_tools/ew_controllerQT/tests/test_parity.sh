@@ -39,6 +39,7 @@ fi
 
 # --- fixture: params aislados con un anillo PROPIO --------------------------
 rm -rf "$tmp"
+trap 'rm -rf "$tmp"; command -v ipcrm >/dev/null 2>&1 && ipcrm -M 1061 >/dev/null 2>&1 || true' EXIT
 mkdir -p "$tmp/params" "$tmp/log"
 # kom necesita earthworm_global.d (tipos y modulos) en EW_PARAMS.
 cp "$params/earthworm.d.base" "$tmp/params/earthworm.d"

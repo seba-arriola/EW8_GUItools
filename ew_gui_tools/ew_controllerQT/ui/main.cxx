@@ -60,51 +60,54 @@ static int run_gui(QApplication &app, const QStringList &args)
     if (!mode || !mode[0])
         (void)ecq_log_init(cfg->log_file);
 
-    EcqMainWindow win(cfg);
-    win.show();
-
     int rc = 0;
-    if (mode && mode[0]) {
-        /* Modos instrumentados: volcado/geometria/captura deterministas, con
-         * QT_QPA_PLATFORM=offscreen. Es el oraculo de paridad del arnés. */
-        QTimer::singleShot(0, &app, [&win, &app, mode, &rc]() {
-            win.waitForSeq(1, 2000);
-            const char *sel = std::getenv("ECQ_SELECT_PID");
-            if (sel && sel[0])
-                win.selectPidForTest(std::atoi(sel));
+    int apprc = 0;
+    {
+        EcqMainWindow win(cfg);
+        win.show();
 
-            if (std::strcmp(mode, "--dump") == 0) {
-                std::fputs(win.dumpTree().toUtf8().constData(), stdout);
-            } else if (std::strcmp(mode, "--layout") == 0) {
-                std::fputs(win.dumpLayout().toUtf8().constData(), stdout);
-            } else if (std::strcmp(mode, "--interact") == 0) {
-                std::fputs(win.runInteractTest().toUtf8().constData(), stdout);
-            } else if (std::strcmp(mode, "--shot") == 0) {
-                const char *p = std::getenv("ECQ_SHOT");
-                const QString path = QString::fromUtf8(p && p[0] ? p : "/tmp/ecq_shot.png");
-                if (!win.saveShot(path)) {
-                    std::fprintf(stderr, "ew_controllerQT: no se pudo escribir %s\n",
-                                 path.toUtf8().constData());
-                    rc = 1;
+        if (mode && mode[0]) {
+            /* Modos instrumentados: volcado/geometria/captura deterministas, con
+             * QT_QPA_PLATFORM=offscreen. Es el oraculo de paridad del arnés. */
+            QTimer::singleShot(0, &app, [&win, &app, mode, &rc]() {
+                win.waitForSeq(1, 2000);
+                const char *sel = std::getenv("ECQ_SELECT_PID");
+                if (sel && sel[0])
+                    win.selectPidForTest(std::atoi(sel));
+
+                if (std::strcmp(mode, "--dump") == 0) {
+                    std::fputs(win.dumpTree().toUtf8().constData(), stdout);
+                } else if (std::strcmp(mode, "--layout") == 0) {
+                    std::fputs(win.dumpLayout().toUtf8().constData(), stdout);
+                } else if (std::strcmp(mode, "--interact") == 0) {
+                    std::fputs(win.runInteractTest().toUtf8().constData(), stdout);
+                } else if (std::strcmp(mode, "--shot") == 0) {
+                    const char *p = std::getenv("ECQ_SHOT");
+                    const QString path = QString::fromUtf8(p && p[0] ? p : "/tmp/ecq_shot.png");
+                    if (!win.saveShot(path)) {
+                        std::fprintf(stderr, "ew_controllerQT: no se pudo escribir %s\n",
+                                     path.toUtf8().constData());
+                        rc = 1;
+                    } else {
+                        std::fprintf(stdout, "shot=%s\n", path.toUtf8().constData());
+                    }
                 } else {
-                    std::fprintf(stdout, "shot=%s\n", path.toUtf8().constData());
+                    std::fprintf(stderr, "ew_controllerQT: ECQ_MODE desconocido <%s>\n", mode);
+                    rc = 1;
                 }
-            } else {
-                std::fprintf(stderr, "ew_controllerQT: ECQ_MODE desconocido <%s>\n", mode);
-                rc = 1;
+                app.quit();
+            });
+        } else {
+            const char *ms = std::getenv("ECQ_EXIT_AFTER_MS");
+            if (ms && ms[0]) {
+                const int t = std::atoi(ms);
+                if (t > 0)
+                    QTimer::singleShot(t, &app, &QCoreApplication::quit);
             }
-            app.quit();
-        });
-    } else {
-        const char *ms = std::getenv("ECQ_EXIT_AFTER_MS");
-        if (ms && ms[0]) {
-            const int t = std::atoi(ms);
-            if (t > 0)
-                QTimer::singleShot(t, &app, &QCoreApplication::quit);
         }
-    }
 
-    const int apprc = app.exec();
+        apprc = app.exec();
+    }
     ecq_config_free(cfg);
     return rc ? rc : apprc;
 }

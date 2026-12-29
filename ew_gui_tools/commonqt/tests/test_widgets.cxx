@@ -4,6 +4,7 @@
 
 #include <QApplication>
 #include <QAbstractButton>
+#include <QCheckBox>
 #include <QColor>
 #include <QDialogButtonBox>
 #include <QFile>
@@ -23,8 +24,10 @@
 
 #include "ewguiqt/confirm.h"
 #include "ewguiqt/canvas.h"
+#include "ewguiqt/export_dialog.h"
 #include "ewguiqt/list_select.h"
 #include "ewguiqt/log_view.h"
+#include "ewguiqt/overlay_dialog.h"
 #include "ewguiqt/table.h"
 #include "ewguiqt/theme.h"
 
@@ -134,6 +137,10 @@ static void checkTheme(QApplication &app)
     CHECK(ewguiqt::dark_mode(app), "set_dark_mode(true) no se refleja");
     const QColor dark = app.palette().color(QPalette::Window);
     CHECK(dark.lightness() < 128, "la paleta oscura no es oscura");
+    CHECK(app.palette().color(QPalette::Light).lightness() < 128,
+          "QPalette::Light en modo oscuro no debe ser claro");
+    CHECK(app.palette().color(QPalette::Midlight).lightness() < 128,
+          "QPalette::Midlight en modo oscuro no debe ser claro");
 
     ewguiqt::set_dark_mode(app, true);   /* idempotente */
     CHECK(app.palette().color(QPalette::Window) == dark, "set_dark_mode no es idempotente");
@@ -474,6 +481,83 @@ static void checkLogView()
 
     view.setStatus(QStringLiteral("(no log file)"));
     CHECK(view.toPlainText() == QStringLiteral("(no log file)"), "setStatus no pinta el mensaje");
+
+    /* setTailBytes <= 0 se acota a >= 1 (no busca mas alla de EOF). */
+    view.setTailBytes(0);
+    CHECK(view.tailBytes() >= 1, "setTailBytes(0) debe acotarse a >= 1");
+    view.setTailBytes(-10);
+    CHECK(view.tailBytes() >= 1, "setTailBytes negativo debe acotarse a >= 1");
+}
+
+static void checkExportChoice()
+{
+    /* Ruta con punto en directorio padre (ew_8.0/out): debe anadir .png. */
+    auto c1 = ewguiqt::resolveExportChoice(
+        QStringLiteral("/tmp/ew_8.0/plot"),
+        QStringLiteral("PNG (*.png)"), true);
+    CHECK(c1.format == ewguiqt::ExportFormat::Png, "directorio con punto: formato PNG");
+    CHECK(c1.path == QStringLiteral("/tmp/ew_8.0/plot.png"),
+          "directorio con punto: debe anadir .png al nombre");
+
+    /* Filtros vectoriales sin extension en el nombre. */
+    auto c2 = ewguiqt::resolveExportChoice(
+        QStringLiteral("/tmp/ew_8.0/map"),
+        QStringLiteral("SVG (*.svg)"), true);
+    CHECK(c2.format == ewguiqt::ExportFormat::Svg &&
+          c2.path == QStringLiteral("/tmp/ew_8.0/map.svg"),
+          "filtro SVG anade .svg");
+
+    auto c3 = ewguiqt::resolveExportChoice(
+        QStringLiteral("/tmp/ew_8.0/map"),
+        QStringLiteral("PDF (*.pdf)"), true);
+    CHECK(c3.format == ewguiqt::ExportFormat::Pdf &&
+          c3.path == QStringLiteral("/tmp/ew_8.0/map.pdf"),
+          "filtro PDF anade .pdf");
+
+    /* vectorFormats=false: nunca devuelve Svg/Pdf aunque se teclee .svg/.pdf. */
+    auto c4 = ewguiqt::resolveExportChoice(
+        QStringLiteral("/tmp/out.svg"),
+        QStringLiteral("Images (*.png)"), false);
+    CHECK(c4.format == ewguiqt::ExportFormat::Png,
+          "vectorFormats=false no debe devolver Svg");
+    CHECK(c4.path.endsWith(QStringLiteral(".png")),
+          "vectorFormats=false asegura sufijo .png");
+}
+
+static void checkOverlayDialog()
+{
+    /* Sin capas: muestra aviso y no crashea. */
+    ewguiqt::OverlayDialog empty({}, nullptr);
+    CHECK(empty.findChildren<QCheckBox *>().isEmpty(),
+          "OverlayDialog vacio no crea checkboxes");
+
+    /* Con capas: toggles invocan callback. */
+    QVector<ewguiqt::OverlayLayerItem> items;
+    ewguiqt::OverlayLayerItem a;
+    a.name = QStringLiteral("placas");
+    a.color = QColor(255, 0, 0);
+    a.visible = true;
+    items.append(a);
+    ewguiqt::OverlayLayerItem b;
+    b.name = QStringLiteral("fallas");
+    b.color = QColor(0, 0, 255);
+    b.visible = false;
+    items.append(b);
+
+    int lastRow = -1;
+    bool lastOn = false;
+    ewguiqt::OverlayDialog dlg(items, [&](int row, bool on) {
+        lastRow = row;
+        lastOn = on;
+    });
+    const QList<QCheckBox *> checks = dlg.findChildren<QCheckBox *>();
+    CHECK(checks.size() == 2, "OverlayDialog crea 2 checkboxes");
+    if (checks.size() == 2) {
+        CHECK(checks.at(0)->isChecked() && !checks.at(1)->isChecked(),
+              "estado inicial de checkboxes coincide");
+        checks.at(1)->setChecked(true);
+        CHECK(lastRow == 1 && lastOn, "toggle dispara el callback con fila y estado");
+    }
 }
 
 int main(int argc, char **argv)
@@ -489,6 +573,8 @@ int main(int argc, char **argv)
     checkFillColumns();
     checkClickSlop();
     checkLogView();
+    checkExportChoice();
+    checkOverlayDialog();
 
     if (g_fail == 0)
         std::printf("OK: selectores, confirmacion, tema, orden de cabecera y visor de log\n");
