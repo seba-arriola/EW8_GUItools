@@ -82,6 +82,60 @@ int main(void)
     paint(c, b, W, H);
     T_CHECK(1, "band-pass y low-pass pintan sin fallar");
 
+    /* --- Gap largo (10 s) con DC alto + filtro HP: hueco en blanco, sin spike */
+    {
+        TvqConfig *gcfg = tvq_t_cfg("gap.sta", "GGG HHZ XX -- 1.0\n");
+        TvqCore *gc;
+        int32_t pkt[500];
+        char tbuf[4096];
+        int tlen;
+        const double tend = tvq_now_epoch() - 2.0;
+
+        gcfg->time_window_min = 1;
+        gc = tvq_core_new(gcfg, err, sizeof err);
+        T_CHECK(gc && tvq_core_load_stations(gc, err, sizeof err) == 0,
+                "core de prueba para gap");
+        for (int k = 0; k < 500; k++)
+            pkt[k] = 50000;   /* constante con DC grande */
+        tlen = tvq_t_trace(tbuf, sizeof tbuf, "GGG", "HHZ", "XX", "--", "i4",
+                           100.0, tend - 30.0, 500, pkt);
+        (void)tvq_core_ingest_trace(gc, tbuf, tlen);
+        for (int k = 0; k < 500; k++)
+            pkt[k] = 55000;   /* deriva termica tras 15 s de corte */
+        tlen = tvq_t_trace(tbuf, sizeof tbuf, "GGG", "HHZ", "XX", "--", "i4",
+                           100.0, tend - 10.0, 500, pkt);
+        (void)tvq_core_ingest_trace(gc, tbuf, tlen);
+
+        (void)tvq_core_tick(gc, tend + 2.0);
+        tvq_core_set_filter(gc, 1, 1.0, 0.0, 4);
+        paint(gc, b, W, H);
+        /* En el hueco central (entre tend-25 y tend-10) no debe haber linea falsa */
+        T_CHECK(gc->sta[0].cache.env_valid == 1, "envolvente calculada con gap");
+        {
+            int ew = gc->sta[0].cache.env_width;
+            int mid_px = (int)((42.0 / 60.0) * (double)ew); /* tend - 18 s */
+            T_CHECK(mid_px > 0 && mid_px < ew &&
+                        gc->sta[0].cache.env_has[mid_px] == 0,
+                    "gap largo (>=0.5 s) queda en blanco sin linea falsa");
+            T_CHECK(gc->sta[0].cache.env_max_abs <= 5.0,
+                    "sin spike de respuesta al escalon DC al salir del gap");
+        }
+
+        /* Resize durante STALE DATA sigue pintando */
+        (void)tvq_core_tick(gc, tend + 25.0); /* fuerza stale=1 */
+        {
+            unsigned char *wide = (unsigned char *)malloc(600 * H * 4);
+            if (wide) {
+                paint(gc, wide, 600, H);
+                T_CHECK(gc->sta[0].cache.env_width >= 600 - TVQ_PANEL_WIDTH,
+                        "resize durante STALE DATA recalcula envolvente");
+                free(wide);
+            }
+        }
+        tvq_core_free(gc);
+        tvq_config_free(gcfg);
+    }
+
     free(a);
     free(b);
     tvq_core_free(c);

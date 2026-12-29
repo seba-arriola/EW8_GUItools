@@ -178,6 +178,59 @@ int main(void)
         free(buf);
     }
 
+    /* N4: un glitch aislado de 1 muestra NO aplasta 1 min de onda real a 2 px */
+    {
+        TvqConfig *scfg = tvq_t_cfg("spike.sta", "SSS HHZ XX -- 1.0\n");
+        TvqCore *sc;
+        unsigned char *sbuf;
+        size_t cap = sizeof(TRACE2_HEADER) + (size_t)nsamp * sizeof(int32_t) + 64;
+        char *raw_pkt = malloc(cap);
+        int32_t *samps = malloc((size_t)nsamp * sizeof(int32_t));
+
+        scfg->stations_per_screen = 1;
+        scfg->time_window_min = 1;
+        sc = tvq_core_new(scfg, err, sizeof err);
+        sbuf = malloc((size_t)W * 200 * 4);
+        if (sc && raw_pkt && samps && sbuf &&
+            tvq_core_load_stations(sc, err, sizeof err) == 0) {
+            int len_s;
+            int painted_rows;
+
+            fill_wave(samps, nsamp, 500.0, 5000.0, rate);
+            samps[nsamp / 2] = 500000;   /* 1 muestra corrupta 1000x mayor */
+            len_s = tvq_t_trace(raw_pkt, cap, "SSS", "HHZ", "XX", "--", "i4",
+                                rate, t0, nsamp, samps);
+            (void)tvq_core_ingest_trace(sc, raw_pkt, len_s);
+            (void)tvq_core_tick(sc, now);
+            memset(sbuf, 0, (size_t)W * 200 * 4);
+            (void)tvq_paint_traces(sc, sbuf, W, 200, W * 4, 1.0, 0);
+            /* Contar cuantas filas tienen onda lejos del spike (mitad izquierda) */
+            painted_rows = rows_painted(sbuf, W / 2, 200, 200, 0);
+            /* OJO: rows_painted usa stride `w`, asi que medimos con helper inline */
+            {
+                int left_rows = 0;
+                for (int y = 0; y < 200; y++) {
+                    for (int x = TVQ_PANEL_WIDTH + 1; x < W / 2 - 10; x++) {
+                        const unsigned char *p =
+                            sbuf + ((size_t)y * (size_t)W + (size_t)x) * 4;
+                        if (p[0] < 60 && p[1] < 60 && p[2] < 60) {
+                            left_rows++;
+                            break;
+                        }
+                    }
+                }
+                (void)painted_rows;
+                T_CHECK(left_rows >= 40,
+                        "N4: un spike aislado de 1 muestra no aplasta la onda real");
+            }
+        }
+        free(sbuf);
+        free(samps);
+        free(raw_pkt);
+        tvq_core_free(sc);
+        tvq_config_free(scfg);
+    }
+
     tvq_core_free(c);
     tvq_config_free(cfg);
 

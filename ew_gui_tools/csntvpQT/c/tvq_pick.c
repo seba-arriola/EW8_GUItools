@@ -1,15 +1,15 @@
 /* Picadas: lectura del anillo, eco local y publicacion de las manuales.
  *
- * Reglas copiadas de csntvp (csntvp_data.c:356-399 y csntvp_gui.c:271-331):
- *   - el emparejamiento con la pista es SOLO por estacion (el canal de una S
- *     puede ser HHE/HHN mientras la traza visible es HHZ);
+ * Reglas copiadas de csntvp (csntvp_data.c:356-399 y csntvp_gui.c:271-331) y
+ * endurecidas para operacion en vivo:
+ *   - el emparejamiento prioriza (sta, chan) exacto si ese canal esta en la
+ *     vista, con fallback por estacion (asi una S de pickS en horizontales se
+ *     superpone sobre HHZ cuando solo se visualiza HHZ);
  *   - el eco de una picada propia se reconoce por (mod,inst) + seq y se
- *     actualiza en su slot en vez de duplicarse. Como este port usa su PROPIO
- *     MyModuleId (MOD_CSNTVPQT 175), el GTK ya no confunde las picadas del port
- *     con las suyas (y al reves);
- *   - PickReplaceWindow desactiva localmente las picadas de la estacion dentro
- *     de +/-N s: TYPE_PICK_SCNL no tiene retract, asi que el asociador vera la
- *     corregida como una picada nueva.
+ *     actualiza en su slot en vez de duplicarse (MOD_CSNTVPQT 175 propio);
+ *   - PickReplaceWindow desactiva localmente solo las picadas de la MISMA fase
+ *     dentro de +/-N s (picar S en un sismo local con S-P < 15 s no borra P);
+ *   - si OutRing esta adjunto, primero valida PUT_OK antes de alterar la vista.
  */
 #include <ctype.h>
 #include <math.h>
@@ -46,17 +46,24 @@ void tvq_pick_add(TvqStation *s, long index, double t, char phase, char origin)
     }
 }
 
-void tvq_pick_replace_near(TvqCore *c, TvqStation *s, double t, double window)
+void tvq_pick_replace_near(TvqCore *c, TvqStation *s, double t, double window,
+                           char phase)
 {
+    char want;
+
     if (!s || window <= 0.0)
         return;
+
+    want = (phase == 'S' || phase == 's') ? 'S' : 'P';
 
     for (int i = 0; i < TVQ_MAX_PICKS_PER_STA; i++) {
         if (s->picks[i].in_use <= 0 || s->picks[i].t <= 0.0)
             continue;
+        if (s->picks[i].phase != want)
+            continue;
         if (fabs(s->picks[i].t - t) <= window) {
-            tvq_logf("csntvpQT: reemplazo picada %ld de %s (%.3f -> %.3f)\n",
-                     s->picks[i].index, s->sta, s->picks[i].t, t);
+            tvq_logf("csntvpQT: reemplazo picada %c %ld de %s (%.3f -> %.3f)\n",
+                     want, s->picks[i].index, s->sta, s->picks[i].t, t);
             s->picks[i].in_use = 0;
             if (s->n_picks > 0)
                 s->n_picks--;
@@ -69,8 +76,8 @@ int tvq_core_ingest_pick(TvqCore *c, const char *msg, int len)
 {
     char buf[TVQ_PICK_MSG_MAX];
     CsntvpPickMsg pm;
-    TvqStation *s = NULL;
     int cp;
+    int matched = 0;
 
     if (!c || !msg || len <= 0)
         return 0;
@@ -105,16 +112,29 @@ int tvq_core_ingest_pick(TvqCore *c, const char *msg, int len)
         }
     }
 
+    /* 1.a pasada: coincidencia exacta por (estacion, canal). */
     for (int i = 0; i < c->n_sta; i++) {
-        if (strcmp(c->sta[i].sta, pm.sta) == 0) {
-            s = &c->sta[i];
-            break;
+        if (strcmp(c->sta[i].sta, pm.sta) == 0 &&
+            strcmp(c->sta[i].chan, pm.chan) == 0) {
+            tvq_pick_add(&c->sta[i], pm.seq, pm.t, pm.phase, pm.origin);
+            matched = 1;
         }
     }
-    if (!s)
+
+    /* 2.a pasada (fallback): si el canal del pick no esta en StaFile (ej. S de
+     * pickS en HHE cuando la vista solo muestra HHZ), superponer por estacion. */
+    if (!matched) {
+        for (int i = 0; i < c->n_sta; i++) {
+            if (strcmp(c->sta[i].sta, pm.sta) == 0) {
+                tvq_pick_add(&c->sta[i], pm.seq, pm.t, pm.phase, pm.origin);
+                matched = 1;
+            }
+        }
+    }
+
+    if (!matched)
         return 0;
 
-    tvq_pick_add(s, pm.seq, pm.t, pm.phase, pm.origin);
     c->changed |= TVQ_CH_PICKS;
     return 1;
 }
@@ -124,8 +144,6 @@ void tvq_core_set_pick_phase(TvqCore *c, char phase)
     if (!c)
         return;
 
-    /* 'P'/'S' arman; cualquier otra cosa (incluido 0, que es Esc) desarma.
-     * El modo nunca queda en un estado que no se pueda dibujar. */
     if (phase == 'P' || phase == 'p')
         c->pick_phase = 'P';
     else if (phase == 'S' || phase == 's')
@@ -143,11 +161,13 @@ int tvq_core_place_pick(TvqCore *c, int row, double t, char phase)
 {
     TvqStation *s;
     int seq;
-    char label[8];
+    char formatted[TVQ_PICK_MSG_MAX];
 
     if (!c || !c->hold)
         return 0;
     if (row < 0 || row >= c->n_sta)
+        return 0;
+    if (!isfinite(t) || t <= 0.0)
         return 0;
 
     phase = (char)toupper((unsigned char)phase);
@@ -155,24 +175,14 @@ int tvq_core_place_pick(TvqCore *c, int row, double t, char phase)
         return 0;
 
     s = &c->sta[row];
-
-    tvq_pick_replace_near(c, s, t, c->cfg->pick_replace_secs);
-
     seq = c->pick_seq;
-    c->pick_seq = (c->pick_seq + 1) % 1000000;
 
-    tvq_pick_add(s, seq, t, phase, 'M');
-    csntvp_pick_label(phase, 'M', label, sizeof label);
-
-    if (tvq_pick_msg_format(c->last_pick_msg, sizeof c->last_pick_msg,
+    if (tvq_pick_msg_format(formatted, sizeof formatted,
                             (int)c->type_pick, (int)c->modid, (int)c->instid,
                             seq, s->sta, s->chan, s->net, s->loc, phase,
                             t) != 0) {
-        c->last_pick_msg[0] = '\0';
-        c->have_last_pick = 0;
         return 0;
     }
-    c->have_last_pick = 1;
 
     if (c->pick.attached) {
         MSG_LOGO logo;
@@ -180,14 +190,21 @@ int tvq_core_place_pick(TvqCore *c, int row, double t, char phase)
         logo.instid = c->instid;
         logo.mod = c->modid;
         logo.type = c->type_pick;
-        if (ewgui_ring_put(&c->pick, &logo, (long)strlen(c->last_pick_msg),
-                           c->last_pick_msg) != PUT_OK) {
-            tvq_logf("csntvpQT: error inyectando pick: %s", c->last_pick_msg);
-        } else {
-            tvq_logf("csntvpQT: INYECTADO: %s", c->last_pick_msg);
+        if (ewgui_ring_put(&c->pick, &logo, (long)strlen(formatted),
+                           formatted) != PUT_OK) {
+            tvq_logf("csntvpQT: error inyectando pick en OutRing: %s",
+                     formatted);
+            return 0;
         }
+        tvq_logf("csntvpQT: INYECTADO: %s", formatted);
     }
 
+    c->pick_seq = (c->pick_seq + 1) % 1000000;
+    tvq_pick_replace_near(c, s, t, c->cfg->pick_replace_secs, phase);
+    tvq_pick_add(s, seq, t, phase, 'M');
+
+    snprintf(c->last_pick_msg, sizeof c->last_pick_msg, "%s", formatted);
+    c->have_last_pick = 1;
     c->changed |= TVQ_CH_PICKS;
     return 1;
 }

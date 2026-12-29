@@ -73,15 +73,23 @@ int main(void)
                 "el eco no duplica la picada");
     }
 
-    /* --- 4. PickReplaceWindow ------------------------------------------- */
+    /* --- 4. PickReplaceWindow (solo reemplaza la MISMA fase) ------------ */
     T_CHECK(tvq_core_place_pick(c, 0, 1003.0, 'S') == 1, "coloca una S cercana");
-    T_CHECK(tvq_core_station_info(c, 0, &si) == 1 && si.n_picks == 1,
-            "la picada previa dentro de la ventana se reemplaza");
+    T_CHECK(tvq_core_station_info(c, 0, &si) == 1 && si.n_picks == 2,
+            "S cercana NO destruye la picada P previa (sismo local S-P < 15 s)");
+    T_CHECK(tvq_core_place_pick(c, 0, 1002.0, 'P') == 1, "re-pica P cercana");
+    T_CHECK(tvq_core_station_info(c, 0, &si) == 1 && si.n_picks == 2,
+            "la picada P previa dentro de la ventana SI se reemplaza");
 
     cfg->pick_replace_secs = 0.0;
     T_CHECK(tvq_core_place_pick(c, 0, 1100.0, 'P') == 1, "coloca lejos");
-    T_CHECK(tvq_core_station_info(c, 0, &si) == 1 && si.n_picks == 2,
+    T_CHECK(tvq_core_station_info(c, 0, &si) == 1 && si.n_picks == 3,
             "con PickReplaceWindow 0 conviven");
+
+    /* tiempos invalidos <= 0 rechazados */
+    T_CHECK(tvq_core_place_pick(c, 0, 0.0, 'P') == 0 &&
+                tvq_core_place_pick(c, 0, -10.0, 'P') == 0,
+            "tiempo <= 0 no inyecta picadas en 1969/1970");
 
     /* --- 5. guardas del picado ------------------------------------------ */
     tvq_core_set_hold(c, 0);

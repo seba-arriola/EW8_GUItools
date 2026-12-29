@@ -55,6 +55,14 @@ int tvq_sta_load(const char *path, TvqStaEntry *arr, int max,
         return -1;
 
     fp = fopen(path, "r");
+    if (!fp && path[0] != '/') {
+        const char *ewp = getenv("EW_PARAMS");
+        if (ewp && ewp[0]) {
+            char alt[TVQ_MAX_STR * 2];
+            snprintf(alt, sizeof alt, "%s/%s", ewp, path);
+            fp = fopen(alt, "r");
+        }
+    }
     if (!fp) {
         if (err)
             snprintf(err, errlen, "no puedo abrir el StaFile <%s>", path);

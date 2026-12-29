@@ -62,6 +62,15 @@ int main(void)
                          sizeof err) == -1,
             "fichero sin estaciones -> -1");
 
+    /* Ruta relativa resuelta via $EW_PARAMS cuando cwd no es params/ */
+    tvq_t_write("rel_ewp.sta", "REL HHZ CX -- 0.005\n");
+    setenv("EW_PARAMS", tvq_t_dir(), 1);
+    n = 0;
+    T_CHECK(tvq_sta_load("rel_ewp.sta", arr, TVQ_MAX_STATIONS, &n, err,
+                         sizeof err) == 0 && n == 1 &&
+                strcmp(arr[0].sta, "REL") == 0,
+            "StaFile relativo resuelve via EW_PARAMS");
+
     printf(tvq_t_fail ? "FALLAS: test_sta\n" : "OK: test_sta\n");
     return tvq_t_fail ? 1 : 0;
 }

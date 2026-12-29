@@ -56,6 +56,7 @@ private:
     void updateScrollRange();
     void repaintAll();
     void syncPhaseLabel();
+    void syncFilterLabel();
     void updatePickCursor();   /* circulo con la letra de la fase bajo el cursor */
     void applyScroll(int value);       /* clamp 0..max y setValue */
     void scrollByPixels(int delta);    /* rueda/pixeles -> applyScroll */
@@ -67,6 +68,7 @@ private:
     void onStationsPerScreen();
     void onTimeWindow();
     void onCleanView();
+    void onToggleHideEmpty(bool on);
     void onReloadStations();
     void onFilterOptions();
     void applyColour(int role, const double rgb[3]);
@@ -83,8 +85,10 @@ private:
     QScrollBar *m_scroll = nullptr;
     QPushButton *m_hold = nullptr;
     QLabel *m_phase = nullptr;
+    QLabel *m_filter = nullptr;
     QMenu *m_colourMenu = nullptr;
     QAction *m_dark = nullptr;
+    QAction *m_hideEmpty = nullptr;
     QTimer *m_timer = nullptr;
     QTimer *m_bg = nullptr;
 

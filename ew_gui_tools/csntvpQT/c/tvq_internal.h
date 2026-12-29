@@ -81,12 +81,16 @@ struct TvqCore {
 
     EwGuiHeartbeat hb;
 
-    int warned_datatype;
-    int logged_first_trace;
+    int    warned_datatype;
+    int    logged_first_trace;
+    double last_ring_warn_wall;
+    unsigned long missed_waves, toobig_waves;
+    unsigned long missed_picks, toobig_picks;
 
     /* ultimo tamano pintado (px LOGICOS) y factor DPR activo */
     int    view_w, view_h;
     double view_scale;
+    int    hide_empty;
 
     /* guia vertical del puntero para el picado (px LOGICOS, mismo sistema que
      * tvq_core_hit). Se pinta solo con fase armada; la fija la UI. */
@@ -98,6 +102,7 @@ struct TvqCore {
     double env_t_right;
     double env_wall;
     int    env_ok;
+    int    env_dirty;                 /* llegaron muestras nuevas en ventana */
     int    env_repaint;               /* una envolvente se recalculo: repintar */
 
     double colour[TVQ_COLOUR_COUNT][3];
@@ -116,8 +121,11 @@ int  tvq_env_width(const TvqCore *c);
 void tvq_env_update(TvqCore *c, int width, int force);
 void tvq_env_invalidate(TvqCore *c);
 
+int  tvq_visible_stations(const TvqCore *c, int *rows, int max_rows);
+
 void tvq_pick_add(TvqStation *s, long index, double t, char phase, char origin);
-void tvq_pick_replace_near(TvqCore *c, TvqStation *s, double t, double window);
+void tvq_pick_replace_near(TvqCore *c, TvqStation *s, double t, double window,
+                           char phase);
 
 /* Nombre legible de las claves obligatorias que falten (para el error). */
 void tvq_missing_keys(char *out, size_t n, const int have[6]);

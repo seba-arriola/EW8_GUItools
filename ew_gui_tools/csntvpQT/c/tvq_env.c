@@ -53,10 +53,13 @@ void tvq_env_update(TvqCore *c, int width, int force)
 
     now = tvq_now_epoch();
 
-    if (force) {
+    /* Un cambio de ancho de ventana o invalidacion explicita SIEMPRE recalcula,
+     * incluso durante STALE DATA o HOLD (evita que un resize deje env_width < ew
+     * y oculte todas las trazas). */
+    if (force || !c->env_ok || c->env_w != width) {
         should = 1;
     } else if (c->hold) {
-        if (c->env_w != width || !c->env_ok)
+        if (c->env_dirty && (now - c->env_wall) >= 0.25)
             should = 1;
     } else if (!(fabs(t_right - c->env_t_right) < 0.5 && c->stale)) {
         double window_secs = (double)c->time_window_min * 60.0;
@@ -66,7 +69,7 @@ void tvq_env_update(TvqCore *c, int width, int force)
             interval_ms = 500.0;
         if (interval_ms > 1500.0)
             interval_ms = 1500.0;
-        if ((now - c->env_wall) * 1000.0 >= interval_ms || c->env_w != width)
+        if ((now - c->env_wall) * 1000.0 >= interval_ms)
             should = 1;
     }
     if (!should)
@@ -76,6 +79,7 @@ void tvq_env_update(TvqCore *c, int width, int force)
     c->env_t_right = t_right;
     c->env_wall = now;
     c->env_ok = 1;
+    c->env_dirty = 0;
     c->env_repaint = 1;
 
     fp.filter_type = c->filter_type;

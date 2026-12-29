@@ -168,8 +168,12 @@ int  tvq_core_guide(const TvqCore *c, double *x);   /* 1 = visible, 0 = oculta *
 
 /* Color de un papel (0..TVQ_COLOUR_COUNT-1). */
 void tvq_core_get_colour(const TvqCore *c, int role, double rgb[3]);
+void tvq_core_get_effective_colour(const TvqCore *c, int role, double rgb[3]);
 void tvq_core_set_colour(TvqCore *c, int role, const double rgb[3]);
 void tvq_core_set_dark(TvqCore *c, int dark);
+/* Ocultamiento no destructivo de pistas que aun no tienen muestras. */
+void tvq_core_set_hide_empty(TvqCore *c, int on);
+int  tvq_core_hide_empty(const TvqCore *c);
 /* Bloque copiable al .d (paridad con LogColorConfig del GTK). */
 void tvq_core_print_colour_config(const TvqCore *c, FILE *out);
 

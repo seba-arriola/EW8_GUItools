@@ -92,6 +92,7 @@ TvqMainWindow::TvqMainWindow(TvqConfig *cfg, TvqCore *core, QWidget *parent)
     m_bg->start();
 
     syncPhaseLabel();
+    syncFilterLabel();
     updateScrollRange();
 }
 
@@ -121,12 +122,19 @@ void TvqMainWindow::buildMenu()
     m_dark->setCheckable(true);
     m_dark->setChecked(ewguiqt::dark_mode(*qApp));
     connect(m_dark, &QAction::toggled, this, &TvqMainWindow::onToggleDark);
+    if (m_core)
+        tvq_core_set_dark(m_core, m_dark->isChecked() ? 1 : 0);
 
     QMenu *disp = menuBar()->addMenu(QStringLiteral("&Display"));
     disp->addAction(QStringLiteral("Stations per screen..."), this,
                     &TvqMainWindow::onStationsPerScreen);
     disp->addAction(QStringLiteral("Time window..."), this,
                     &TvqMainWindow::onTimeWindow);
+    m_hideEmpty = disp->addAction(QStringLiteral("Hide stations without data"));
+    m_hideEmpty->setCheckable(true);
+    m_hideEmpty->setChecked(false);
+    connect(m_hideEmpty, &QAction::toggled, this,
+            &TvqMainWindow::onToggleHideEmpty);
     disp->addAction(QStringLiteral("Clean view..."), this,
                     &TvqMainWindow::onCleanView);
     disp->addAction(QStringLiteral("Reload station list"), this,
@@ -162,10 +170,13 @@ void TvqMainWindow::buildUi()
 
     m_phase = new QLabel(central);
     bar->addWidget(m_phase);
+
+    m_filter = new QLabel(central);
+    bar->addWidget(m_filter);
     bar->addStretch(1);
 
     QLabel *hint = new QLabel(
-        QStringLiteral("P/S: arm | Esc: disarm | wheel/PgUp/PgDn: scroll | "
+        QStringLiteral("P/S: arm | Esc: disarm | wheel: scroll | "
                        "Ctrl+wheel: zoom | click: place"),
         central);
     QFont small = hint->font();
@@ -398,6 +409,33 @@ void TvqMainWindow::syncPhaseLabel()
                             : QStringLiteral("HOLD (freeze screen)"));
 }
 
+void TvqMainWindow::syncFilterLabel()
+{
+    int type = 0, order = 4;
+    double f1 = 0.0, f2 = 0.0;
+
+    if (!m_filter || !m_core)
+        return;
+
+    tvq_core_get_filter(m_core, &type, &f1, &f2, &order);
+    if (type == 1) {
+        m_filter->setText(QStringLiteral("| filter: HP %1 Hz (o%2)")
+                              .arg(f1, 0, 'f', 2)
+                              .arg(order));
+    } else if (type == 2) {
+        m_filter->setText(QStringLiteral("| filter: LP %1 Hz (o%2)")
+                              .arg(f1, 0, 'f', 2)
+                              .arg(order));
+    } else if (type == 3) {
+        m_filter->setText(QStringLiteral("| filter: BP %1-%2 Hz (o%3)")
+                              .arg(f1, 0, 'f', 2)
+                              .arg(f2, 0, 'f', 2)
+                              .arg(order));
+    } else {
+        m_filter->setText(QStringLiteral("| filter: Raw"));
+    }
+}
+
 /* Circulo con la letra de la fase bajo el cursor (el "modo picada" de
  * csnhypodbpQT, ui/bpq_mainwindow.cxx:1925-1958). Sin fase armada se restaura
  * el puntero normal: el clic tampoco pica. */
@@ -414,7 +452,12 @@ void TvqMainWindow::updatePickCursor()
     }
 
     double rgb[3] = { 0.0, 0.0, 0.0 };
-    tvq_core_get_colour(m_core, ph == 'S' ? TVQ_COLOUR_S : TVQ_COLOUR_P, rgb);
+    double bg[3] = { 1.0, 1.0, 1.0 };
+    tvq_core_get_effective_colour(m_core,
+                                  ph == 'S' ? TVQ_COLOUR_S : TVQ_COLOUR_P, rgb);
+    tvq_core_get_effective_colour(m_core, TVQ_COLOUR_BG, bg);
+    const double fill_lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+    const double bg_lum   = 0.299 * bg[0]  + 0.587 * bg[1]  + 0.114 * bg[2];
 
     const qreal dpr = std::max<qreal>(1.0, m_traces->devicePixelRatioF());
     QPixmap pm(qRound(26 * dpr), qRound(26 * dpr));
@@ -423,7 +466,8 @@ void TvqMainWindow::updatePickCursor()
     QPainter p(&pm);
     p.setRenderHint(QPainter::Antialiasing, true);
     p.setBrush(QBrush(QColor::fromRgbF(rgb[0], rgb[1], rgb[2])));
-    p.setPen(QPen(QColor(25, 25, 25), 1.5));
+    p.setPen(QPen(bg_lum <= 0.5 ? QColor(235, 235, 235) : QColor(25, 25, 25),
+                  1.5));
     p.drawEllipse(QRectF(3, 3, 20, 20));
     {
         QFont f = p.font();
@@ -432,7 +476,7 @@ void TvqMainWindow::updatePickCursor()
         f.setPointSize(9);
         p.setFont(f);
     }
-    p.setPen(Qt::white);
+    p.setPen(fill_lum > 0.65 ? Qt::black : Qt::white);
     p.drawText(QRectF(3, 3, 20, 20), Qt::AlignCenter, QString(QChar(ph)));
     p.end();
 
@@ -479,8 +523,15 @@ void TvqMainWindow::onStationsPerScreen()
 
     if (!ok)
         return;
-    tvq_core_set_stations_per_screen(m_core, v);
-    updateScrollRange();
+    {
+        const int vp = m_traces ? m_traces->height() : 0;
+        const int oldTh = tvq_core_track_height(m_core, vp);
+        const double topRow = oldTh > 0 ? (double)m_scrollY / (double)oldTh : 0.0;
+
+        tvq_core_set_stations_per_screen(m_core, v);
+        updateScrollRange();
+        applyScroll(qRound(topRow * (double)tvq_core_track_height(m_core, vp)));
+    }
     repaintAll();
 }
 
@@ -496,6 +547,15 @@ void TvqMainWindow::onTimeWindow()
     if (!ok)
         return;
     tvq_core_set_time_window_min(m_core, v);
+    repaintAll();
+}
+
+void TvqMainWindow::onToggleHideEmpty(bool on)
+{
+    if (!m_core)
+        return;
+    tvq_core_set_hide_empty(m_core, on ? 1 : 0);
+    updateScrollRange();
     repaintAll();
 }
 
@@ -613,6 +673,7 @@ void TvqMainWindow::onFilterOptions()
     const int nt = rHp->isChecked() ? 1 : rLp->isChecked() ? 2 : rBp->isChecked() ? 3 : 0;
     const int no = o2->isChecked() ? 2 : 4;
     tvq_core_set_filter(m_core, nt, sbF1->value(), sbF2->value(), no);
+    syncFilterLabel();
     repaintAll();
 }
 
@@ -629,9 +690,12 @@ void TvqMainWindow::onColour(int role)
 
     const double v[3] = { nc.redF(), nc.greenF(), nc.blueF() };
     applyColour(role, v);
-    /* El GTK volcaba el bloque copiable al log: misma salida aqui. */
-    if (!m_instrumented)
+    /* El GTK volcaba el bloque copiable al log y consola: misma salida aqui. */
+    if (!m_instrumented) {
         tvq_core_print_colour_config(m_core, stdout);
+        tvq_logf("csntvpQT: color %s -> %02X%02X%02X\n", kRoleName(role),
+                 nc.red(), nc.green(), nc.blue());
+    }
 }
 
 void TvqMainWindow::applyColour(int role, const double rgb[3])
@@ -659,6 +723,8 @@ void TvqMainWindow::onToggleDark(bool on)
     ewguiqt::set_dark_mode(*qApp, on);
     if (m_core)
         tvq_core_set_dark(m_core, on ? 1 : 0);
+    if (tvq_core_pick_phase(m_core) != '\0')
+        updatePickCursor();
     repaintAll();
 }
 

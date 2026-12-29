@@ -66,6 +66,31 @@ int main(void)
     T_CHECK(tvq_core_station_info(c, 1, &si) == 1 && strcmp(si.sta, "CCC") == 0,
             "orden: CCC segundo (compactado)");
 
+    /* Modo no destructivo: hide_empty oculta sin liberar buffers */
+    T_CHECK(tvq_core_reload_stations(c) == 0, "reload para probar hide_empty");
+    len = tvq_t_trace(buf, sizeof buf, "CCC", "HHZ", "XX", "--", "i4", 100.0,
+                      tvq_now_epoch() - 1.0, 100, samples);
+    (void)tvq_core_ingest_trace(c, buf, len);
+    tvq_core_set_stations_per_screen(c, 3);
+    tvq_core_set_hide_empty(c, 1);
+    T_CHECK(tvq_core_hide_empty(c) == 1, "hide_empty activado");
+    T_CHECK(tvq_core_nstations(c) == 3, "n_sta total intacto (3)");
+    T_CHECK(tvq_core_canvas_height(c, 300) == 100,
+            "canvas_height cuenta solo la estacion activa (1 * 100)");
+    {
+        int hrow = -1;
+        double ht = 0.0;
+        T_CHECK(tvq_core_hit(c, 200, 50, 400, 300, 0, &hrow, &ht) == 1 &&
+                    hrow == 2,
+                "hit en primera pista visible resuelve fila real 2 (CCC)");
+        T_CHECK(tvq_core_hit(c, 200, 150, 400, 300, 0, &hrow, &ht) == 0,
+                "debajo de la unica pista visible no hay hit");
+    }
+    tvq_core_set_hide_empty(c, 0);
+    T_CHECK(tvq_core_canvas_height(c, 300) == 300 &&
+                tvq_core_station_info(c, 2, &si) == 1 && si.rate > 99.9,
+            "desactivar hide_empty restaura las 3 conservando las ondas de CCC");
+
     tvq_core_free(c);
     tvq_config_free(cfg);
 

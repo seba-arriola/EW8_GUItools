@@ -202,12 +202,28 @@ static void drain_waves(TvqCore *c)
             break;
         /* GET_MISS / GET_NOTRACK SI traen mensaje (transport.c:844-865). */
         if (res == GET_OK || res == GET_MISS || res == GET_NOTRACK) {
+            if (res != GET_OK) {
+                double nw = tvq_now_epoch();
+                c->missed_waves++;
+                if (nw - c->last_ring_warn_wall >= 30.0) {
+                    c->last_ring_warn_wall = nw;
+                    tvq_logf("csntvpQT: aviso InRing res=%d (acumulados=%lu)\n",
+                             res, c->missed_waves);
+                }
+            }
             if (logo.type == c->type_trace)
                 (void)tvq_core_ingest_trace(c, msg, (int)len);
             n++;
             continue;
         }
         if (res == GET_TOOBIG) {
+            double nw = tvq_now_epoch();
+            c->toobig_waves++;
+            if (nw - c->last_ring_warn_wall >= 30.0) {
+                c->last_ring_warn_wall = nw;
+                tvq_logf("csntvpQT: mensaje demasiado grande en InRing (%ld B, acum=%lu)\n",
+                         len, c->toobig_waves);
+            }
             n++;
             continue;
         }
@@ -235,12 +251,15 @@ static void drain_picks(TvqCore *c)
         if (res == GET_NONE)
             break;
         if (res == GET_OK || res == GET_MISS || res == GET_NOTRACK) {
+            if (res != GET_OK)
+                c->missed_picks++;
             if (logo.type == c->type_pick)
                 (void)tvq_core_ingest_pick(c, msg, (int)len);
             n++;
             continue;
         }
         if (res == GET_TOOBIG) {
+            c->toobig_picks++;
             n++;
             continue;
         }
@@ -334,6 +353,8 @@ void tvq_core_set_hold(TvqCore *c, int on)
 
     c->hold = on;
     if (on) {
+        if (c->smooth_t <= 0.0)
+            c->smooth_t = tvq_now_epoch() - 2.0;
         c->hold_t = c->smooth_t;
     } else {
         c->zoom = 1.0;      /* paridad on_btn_hold_toggled: al soltar, zoom 1 */
@@ -394,7 +415,7 @@ void tvq_core_set_stations_per_screen(TvqCore *c, int n)
         return;
     c->stations_per_screen = n;
     c->env_ok = 0;
-    c->changed |= TVQ_CH_STATIONS;
+    c->changed |= TVQ_CH_STATIONS | TVQ_CH_TRACES;
 }
 
 int tvq_core_stations_per_screen(const TvqCore *c)
@@ -431,10 +452,14 @@ void tvq_core_set_filter(TvqCore *c, int type, double f1, double f2, int order)
         type = 0;
     if (order != 2 && order != 4)
         order = 4;
-    if (f1 < 0.0)
+    if (!isfinite(f1) || f1 < 0.0)
         f1 = 0.0;
-    if (f2 < 0.0)
+    if (!isfinite(f2) || f2 < 0.0)
         f2 = 0.0;
+    if ((type == 1 || type == 2) && f1 <= 0.0)
+        type = 0;
+    if (type == 3 && (f1 <= 0.0 || f2 <= 0.0 || f1 >= f2))
+        type = 0;
 
     c->filter_type = type;
     c->f1 = f1;
@@ -486,6 +511,99 @@ void tvq_core_get_colour(const TvqCore *c, int role, double rgb[3])
         rgb[i] = c->colour[role][i];
 }
 
+void tvq_core_get_effective_colour(const TvqCore *c, int role, double rgb[3])
+{
+    const double *bg;
+    const double *col;
+    int bg_is_white;
+
+    if (!c || !rgb || role < 0 || role >= TVQ_COLOUR_COUNT)
+        return;
+
+    col = c->colour[role];
+    for (int i = 0; i < 3; i++)
+        rgb[i] = col[i];
+
+    if (!c->dark_mode)
+        return;
+
+    bg = c->colour[TVQ_COLOUR_BG];
+    bg_is_white = (bg[0] > 0.95 && bg[1] > 0.95 && bg[2] > 0.95);
+
+    switch (role) {
+    case TVQ_COLOUR_BG:
+        if (bg_is_white) {
+            rgb[0] = 0.12;
+            rgb[1] = 0.12;
+            rgb[2] = 0.12;
+        }
+        break;
+    case TVQ_COLOUR_FONT:
+        if (col[0] < 0.2 && col[1] < 0.2 && col[2] < 0.2) {
+            rgb[0] = 0.90;
+            rgb[1] = 0.90;
+            rgb[2] = 0.90;
+        }
+        break;
+    case TVQ_COLOUR_SEP:
+        if (col[0] > 0.7 && col[1] > 0.7 && col[2] > 0.7) {
+            rgb[0] = 0.30;
+            rgb[1] = 0.30;
+            rgb[2] = 0.30;
+        }
+        break;
+    case TVQ_COLOUR_WAVE:
+        if (bg_is_white && col[0] < 0.2 && col[1] < 0.2 && col[2] < 0.2) {
+            rgb[0] = 0.85;
+            rgb[1] = 0.90;
+            rgb[2] = 0.95;
+        }
+        break;
+    case TVQ_COLOUR_P:
+    case TVQ_COLOUR_S:
+        if (bg_is_white && col[0] < 0.2 && col[1] < 0.2 && col[2] < 0.2) {
+            rgb[0] = 0.45;
+            rgb[1] = 0.78;
+            rgb[2] = 1.00;
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+int tvq_visible_stations(const TvqCore *c, int *rows, int max_rows)
+{
+    int count = 0;
+
+    if (!c || c->n_sta <= 0)
+        return 0;
+
+    for (int i = 0; i < c->n_sta; i++) {
+        if (c->hide_empty && !c->sta[i].has_data)
+            continue;
+        if (rows && count < max_rows)
+            rows[count] = i;
+        count++;
+    }
+    return count;
+}
+
+void tvq_core_set_hide_empty(TvqCore *c, int on)
+{
+    int v = on ? 1 : 0;
+
+    if (!c || c->hide_empty == v)
+        return;
+    c->hide_empty = v;
+    c->changed |= TVQ_CH_STATIONS | TVQ_CH_TRACES;
+}
+
+int tvq_core_hide_empty(const TvqCore *c)
+{
+    return c ? c->hide_empty : 0;
+}
+
 void tvq_core_set_colour(TvqCore *c, int role, const double rgb[3])
 {
     if (!c || !rgb || role < 0 || role >= TVQ_COLOUR_COUNT)
@@ -527,6 +645,7 @@ void tvq_core_print_colour_config(const TvqCore *c, FILE *out)
         if (bi > 255) bi = 255;
         fprintf(out, "  %-16s %02X%02X%02X\n", keys[r], ri, gi, bi);
     }
+    fflush(out);
 }
 
 /* ------------------------------------------------------------------------- */

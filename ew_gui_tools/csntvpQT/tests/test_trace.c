@@ -89,6 +89,97 @@ int main(void)
     /* --- mensajes invalidos --------------------------------------------- */
     T_CHECK(tvq_core_ingest_trace(c, buf, 10) == 0, "mensaje corto ignorado");
 
+    /* --- paquetes contiguos: NO pisa la ultima muestra con TVQ_GAP ------ */
+    for (int k = 0; k < 100; k++)
+        samples[k] = 2000 + k;
+    len = tvq_t_trace(buf, sizeof buf, "AAA", "HHZ", "XX", "--", "i4", 100.0,
+                      1040.0, 100, samples);
+    T_CHECK(tvq_core_ingest_trace(c, buf, len) == 1, "contiguo parte 1");
+    for (int k = 0; k < 100; k++)
+        samples[k] = 3000 + k;
+    len = tvq_t_trace(buf, sizeof buf, "AAA", "HHZ", "XX", "--", "i4", 100.0,
+                      1041.0, 100, samples);
+    T_CHECK(tvq_core_ingest_trace(c, buf, len) == 1, "contiguo parte 2");
+    T_CHECK(tvq_core_sample(c, 0, 104099LL, &v) == 1 && v == 2099,
+            "frontera contigua conserva la ultima muestra del paquete previo");
+    T_CHECK(tvq_core_sample(c, 0, 104100LL, &v) == 1 && v == 3000,
+            "frontera contigua escribe la primera muestra del siguiente");
+
+    /* --- aislamiento SCNL: otro LOC o NET no contamina la pista --------- */
+    for (int k = 0; k < 100; k++)
+        samples[k] = -500000;
+    len = tvq_t_trace(buf, sizeof buf, "AAA", "HHZ", "XX", "00", "i4", 100.0,
+                      1040.0, 100, samples);
+    T_CHECK(tvq_core_ingest_trace(c, buf, len) == 0,
+            "otro location code (00 vs --) se ignora");
+    len = tvq_t_trace(buf, sizeof buf, "AAA", "HHZ", "YY", "--", "i4", 100.0,
+                      1040.0, 100, samples);
+    T_CHECK(tvq_core_ingest_trace(c, buf, len) == 0,
+            "otra red (YY vs XX) se ignora");
+    T_CHECK(tvq_core_sample(c, 0, 104050LL, &v) == 1 && v == 2050,
+            "muestras originales intactas ante otro LOC/NET");
+
+    /* location nulo vacio "" equivale a "--" */
+    for (int k = 0; k < 10; k++)
+        samples[k] = 4400 + k;
+    len = tvq_t_trace(buf, sizeof buf, "AAA", "HHZ", "XX", "", "i4", 100.0,
+                      1050.0, 10, samples);
+    T_CHECK(tvq_core_ingest_trace(c, buf, len) == 1 &&
+                tvq_core_sample(c, 0, 105005LL, &v) == 1 && v == 4405,
+            "location vacio equivale a --");
+
+    /* --- micro-jitter de samprate (Blockette 100) a epoch actual -------- */
+    {
+        const double ep = 1798553443.0;
+        const long long base_idx = 179855344300LL;
+
+        for (int k = 0; k < 100; k++)
+            samples[k] = 500 + k;
+        len = tvq_t_trace(buf, sizeof buf, "AAA", "HHZ", "XX", "--", "i4",
+                          100.00001, ep, 100, samples);
+        T_CHECK(tvq_core_ingest_trace(c, buf, len) == 1, "paquete B100 +jitter");
+        for (int k = 0; k < 100; k++)
+            samples[k] = 600 + k;
+        len = tvq_t_trace(buf, sizeof buf, "AAA", "HHZ", "XX", "--", "i4",
+                          99.99999, ep + 1.0, 100, samples);
+        T_CHECK(tvq_core_ingest_trace(c, buf, len) == 1, "paquete B100 -jitter");
+        T_CHECK(tvq_core_sample(c, 0, base_idx + 99LL, &v) == 1 && v == 599 &&
+                    tvq_core_sample(c, 0, base_idx + 100LL, &v) == 1 && v == 600,
+                "micro-jitter de samprate no desplaza indices a epoch 1.8e9");
+    }
+
+    /* --- big-endian s4 via WaveMsg2MakeLocal ---------------------------- */
+    {
+        TRACE2_HEADER *bh;
+        uint32_t *bp;
+
+        for (int k = 0; k < 10; k++)
+            samples[k] = -12345 + k * 1000;
+        len = tvq_t_trace(buf, sizeof buf, "AAA", "HHZ", "XX", "--", "i4",
+                          100.0, 1060.0, 10, samples);
+        bh = (TRACE2_HEADER *)buf;
+        bh->version[0] = TRACE2_VERSION0;
+        bh->version[1] = TRACE2_VERSION1;
+        memcpy(bh->datatype, "s4", 3);
+        /* invertir header y payload a big-endian */
+        {
+            uint32_t u32;
+            uint64_t u64;
+            memcpy(&u32, &bh->pinno, 4); u32 = __builtin_bswap32(u32); memcpy(&bh->pinno, &u32, 4);
+            memcpy(&u32, &bh->nsamp, 4); u32 = __builtin_bswap32(u32); memcpy(&bh->nsamp, &u32, 4);
+            memcpy(&u64, &bh->starttime, 8); u64 = __builtin_bswap64(u64); memcpy(&bh->starttime, &u64, 8);
+            memcpy(&u64, &bh->endtime, 8); u64 = __builtin_bswap64(u64); memcpy(&bh->endtime, &u64, 8);
+            memcpy(&u64, &bh->samprate, 8); u64 = __builtin_bswap64(u64); memcpy(&bh->samprate, &u64, 8);
+        }
+        bp = (uint32_t *)(buf + sizeof(TRACE2_HEADER));
+        for (int k = 0; k < 10; k++)
+            bp[k] = __builtin_bswap32(bp[k]);
+        T_CHECK(tvq_core_ingest_trace(c, buf, len) == 1, "ingesta TRACE2 s4 big-endian");
+        T_CHECK(tvq_core_sample(c, 0, 106000LL, &v) == 1 && v == -12345 &&
+                    tvq_core_sample(c, 0, 106009LL, &v) == 1 && v == -3345,
+                "s4 big-endian decodificado sin spikes");
+    }
+
     tvq_core_free(c);
     tvq_config_free(cfg);
 

@@ -69,28 +69,30 @@ static void butter_design(EwFilterType type, double w0, double Q, EwBiquad *q)
     q->a2 = (1.0 - alpha) / a0;
 }
 
-/* Una seccion causal sobre int32 (estado reiniciado en cada gap). */
+/* Una seccion causal sobre int32 (estado sembrado al inicio de cada tramo
+ * valido para evitar spikes de respuesta al escalon DC tras un gap). */
 static void biquad_causal(int32_t *data, size_t n, const EwBiquad *q, int is_lp)
 {
-    double x1 = (double)data[0], x2 = (double)data[0];
+    double x1 = 0.0, x2 = 0.0;
     double y1 = 0.0, y2 = 0.0;
-
-    if (is_lp) {
-        y1 = (double)data[0];
-        y2 = (double)data[0];
-    }
+    int need_init = 1;
 
     for (size_t i = 0; i < n; i++) {
         if (data[i] == INT_MAX) {
-            x1 = x2 = 0.0;
-            y1 = y2 = 0.0;
+            need_init = 1;
             continue;
         }
         double x0 = (double)data[i];
+        if (need_init) {
+            x1 = x0;
+            x2 = x0;
+            y1 = is_lp ? x0 : 0.0;
+            y2 = is_lp ? x0 : 0.0;
+            need_init = 0;
+        }
         double y0 = q->b0*x0 + q->b1*x1 + q->b2*x2 - q->a1*y1 - q->a2*y2;
         if (!isfinite(y0)) {
-            x1 = x2 = 0.0;
-            y1 = y2 = 0.0;
+            need_init = 1;
             data[i] = 0;
             continue;
         }
@@ -317,14 +319,27 @@ void ewgui_filter_wood_anderson(int32_t *data, size_t n, double fs,
     b2 = b0;
     a1 = (-2.0 * a + 2.0 * c) / d;
     a2 = (a - b + c) / d;
+    int need_init = 1;
     for (size_t i = 0; i < n; i++) {
         double x0, y0;
-        if (data[i] == INT_MAX) {           /* gap: no envenenar el estado */
-            x1 = x2 = y1 = y2 = 0.0;
+        if (data[i] == INT_MAX) {           /* gap: sembrar el siguiente tramo */
+            need_init = 1;
             continue;
         }
         x0 = (double)data[i];
+        if (need_init) {
+            x1 = x0;
+            x2 = x0;
+            y1 = 0.0;
+            y2 = 0.0;
+            need_init = 0;
+        }
         y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        if (!isfinite(y0)) {
+            need_init = 1;
+            data[i] = 0;
+            continue;
+        }
         x2 = x1; x1 = x0;
         y2 = y1; y1 = y0;
         data[i] = clamp_i32(y0);

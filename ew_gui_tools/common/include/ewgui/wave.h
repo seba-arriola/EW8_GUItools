@@ -27,7 +27,7 @@ typedef struct {
 typedef struct {
     int32_t        *proc_buf;
     long            proc_cap;
-    long            proc_abs_start, proc_abs_end;
+    int64_t         proc_abs_start, proc_abs_end;
     int             proc_valid;
     int             proc_found_first;
     EwFilterParams  proc_params;

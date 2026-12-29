@@ -1,3 +1,7 @@
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,21 +39,20 @@ int csntvp_pick_parse(const char *msg, CsntvpPickMsg *out)
     if (sscanf(ts, "%4d%2d%2d%2d%2d%lf", &py, &pmo, &pd, &phh, &pmn, &psec) != 6)
         return 0;
 
-    struct tm pt = {0};
-    pt.tm_year = py - 1900;
-    pt.tm_mon  = pmo - 1;
-    pt.tm_mday = pd;
-    pt.tm_hour = phh;
-    pt.tm_min  = pmn;
-    pt.tm_sec  = (int)psec;
+    struct tm pt;
+    memset(&pt, 0, sizeof(pt));
+    pt.tm_year  = py - 1900;
+    pt.tm_mon   = pmo - 1;
+    pt.tm_mday  = pd;
+    pt.tm_hour  = phh;
+    pt.tm_min   = pmn;
+    pt.tm_sec   = (int)psec;
+    pt.tm_isdst = 0;
 
-    char *otz = getenv("TZ");
-    setenv("TZ", "GMT", 1);
-    tzset();
-    out->t = (double)mktime(&pt) + (psec - (int)psec);
-    if (otz) setenv("TZ", otz, 1);
-    else     unsetenv("TZ");
-    tzset();
+    time_t sec_utc = timegm(&pt);
+    if (sec_utc == (time_t)-1 && py < 1970)
+        return 0;
+    out->t = (double)sec_utc + (psec - (double)(int)psec);
 
     /* Tokens 11 (fase) y 12 (origen), opcionales. */
     char phase_tok[8] = "", origin_tok[8] = "";

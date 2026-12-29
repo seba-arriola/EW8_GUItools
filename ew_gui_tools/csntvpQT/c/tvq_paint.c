@@ -36,16 +36,20 @@ int tvq_core_track_height(const TvqCore *c, int viewport_h)
 
 int tvq_core_canvas_height(const TvqCore *c, int viewport_h)
 {
+    int n_vis;
+
     if (!c)
         return 0;
-    return c->n_sta * tvq_core_track_height(c, viewport_h);
+    n_vis = tvq_visible_stations(c, NULL, 0);
+    return n_vis * tvq_core_track_height(c, viewport_h);
 }
 
 int tvq_core_hit(TvqCore *c, double x, double y, int w, int h, int scroll_y,
                  int *row, double *t)
 {
-    int th, area_w;
-    int r;
+    int th, area_w, n_vis;
+    int vis_rows[TVQ_MAX_STATIONS];
+    int v_idx;
     double y_canvas;
     double t_left = 0.0, t_right = 0.0;
     double window_secs;
@@ -61,17 +65,21 @@ int tvq_core_hit(TvqCore *c, double x, double y, int w, int h, int scroll_y,
     if (area_w <= 0)
         return 0;
 
+    n_vis = tvq_visible_stations(c, vis_rows, TVQ_MAX_STATIONS);
+    if (n_vis <= 0)
+        return 0;
+
     th = tvq_core_track_height(c, h);
     y_canvas = y + (double)scroll_y;
-    r = (int)(y_canvas / (double)th);
-    if (r < 0 || r >= c->n_sta)
+    v_idx = (int)(y_canvas / (double)th);
+    if (v_idx < 0 || v_idx >= n_vis)
         return 0;
 
     tvq_core_view_range(c, &t_left, &t_right);
     window_secs = (double)c->time_window_min * 60.0;
 
     if (row)
-        *row = r;
+        *row = vis_rows[v_idx];
     if (t)
         *t = t_left + ((x - (double)TVQ_PANEL_WIDTH) / (double)area_w) * window_secs;
     return 1;
@@ -82,9 +90,10 @@ int tvq_paint_traces(TvqCore *c, unsigned char *bgra, int pw, int ph, int stride
 {
     cairo_surface_t *surf;
     cairo_t *cr;
-    const double *bg;
-    const double *fg;
-    const double *sep;
+    double eff_bg[3], eff_fg[3], eff_sep[3], eff_wave[3];
+    double bg_lum;
+    int vis_rows[TVQ_MAX_STATIONS];
+    int n_vis;
     int w, h, area_w, th;
     double t_left = 0.0, t_right = 0.0, window_secs, font;
 
@@ -107,20 +116,28 @@ int tvq_paint_traces(TvqCore *c, unsigned char *bgra, int pw, int ph, int stride
     cr = cairo_create(surf);
     cairo_scale(cr, scale, scale);
 
-    bg = c->colour[TVQ_COLOUR_BG];
+    tvq_core_get_effective_colour(c, TVQ_COLOUR_BG, eff_bg);
+    tvq_core_get_effective_colour(c, TVQ_COLOUR_FONT, eff_fg);
+    tvq_core_get_effective_colour(c, TVQ_COLOUR_SEP, eff_sep);
+    tvq_core_get_effective_colour(c, TVQ_COLOUR_WAVE, eff_wave);
+    bg_lum = 0.299 * eff_bg[0] + 0.587 * eff_bg[1] + 0.114 * eff_bg[2];
+
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    if (c->dark_mode && bg[0] > 0.95 && bg[1] > 0.95 && bg[2] > 0.95)
-        cairo_set_source_rgb(cr, 0.12, 0.12, 0.12);
-    else
-        cairo_set_source_rgb(cr, bg[0], bg[1], bg[2]);
+    cairo_set_source_rgb(cr, eff_bg[0], eff_bg[1], eff_bg[2]);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
-    /* Panel izquierdo (STA CHAN NET) como en el GTK. */
-    if (c->dark_mode)
-        cairo_set_source_rgb(cr, 0.15, 0.15, 0.15);
-    else
-        cairo_set_source_rgb(cr, 0.96, 0.96, 0.96);
+    /* Panel izquierdo (STA CHAN NET): acompana la luminancia de eff_bg para no
+     * perder contraste con fondos personalizados oscuros, dando 0.96 exacto en
+     * el blanco por defecto y 0.15 en Dark mode. */
+    if (bg_lum > 0.5) {
+        cairo_set_source_rgb(cr, eff_bg[0] * 0.96, eff_bg[1] * 0.96,
+                             eff_bg[2] * 0.96);
+    } else {
+        cairo_set_source_rgb(cr, fmin(1.0, eff_bg[0] + 0.03),
+                             fmin(1.0, eff_bg[1] + 0.03),
+                             fmin(1.0, eff_bg[2] + 0.03));
+    }
     cairo_rectangle(cr, 0, 0, TVQ_PANEL_WIDTH, h);
     cairo_fill(cr);
 
@@ -131,20 +148,16 @@ int tvq_paint_traces(TvqCore *c, unsigned char *bgra, int pw, int ph, int stride
         return 1;
     }
 
-    /* La envolvente depende del ancho en pixeles FISICOS: en HiDPI (1.5x/2x)
-     * calcula una columna por pixel fisico del lienzo para maxima nitidez. */
     {
         int env_w = tvq_env_width(c);
 
         tvq_env_update(c, env_w, 0);
     }
 
+    n_vis = tvq_visible_stations(c, vis_rows, TVQ_MAX_STATIONS);
     th = tvq_core_track_height(c, h);
     tvq_core_view_range(c, &t_left, &t_right);
     window_secs = (double)c->time_window_min * 60.0;
-
-    fg = c->colour[TVQ_COLOUR_FONT];
-    sep = c->colour[TVQ_COLOUR_SEP];
 
     font = (double)th * 0.7;
     if (font > 12.0)
@@ -152,11 +165,30 @@ int tvq_paint_traces(TvqCore *c, unsigned char *bgra, int pw, int ph, int stride
     if (font < 4.0)
         font = 4.0;
 
-    for (int i = 0; i < c->n_sta; i++) {
-        TvqStation *s = &c->sta[i];
-        double y_top = (double)i * (double)th - (double)scroll_y;
+    if (n_vis <= 0) {
+        const char *empty_msg = c->hide_empty && c->n_sta > 0
+            ? "No stations with data yet (Display -> Hide stations without data)"
+            : "No stations in view (Display -> Reload station list)";
+        cairo_text_extents_t mext;
+
+        if (bg_lum > 0.5)
+            cairo_set_source_rgb(cr, 0.45, 0.45, 0.45);
+        else
+            cairo_set_source_rgb(cr, 0.65, 0.65, 0.65);
+        cairo_select_font_face(cr, "Monospace", CAIRO_FONT_SLANT_NORMAL,
+                               CAIRO_FONT_WEIGHT_NORMAL);
+        cairo_set_font_size(cr, 12.0);
+        cairo_text_extents(cr, empty_msg, &mext);
+        cairo_move_to(cr,
+                      TVQ_PANEL_WIDTH + fmax(12.0, ((double)area_w - mext.width) * 0.5),
+                      (double)h * 0.5);
+        cairo_show_text(cr, empty_msg);
+    }
+
+    for (int v = 0; v < n_vis; v++) {
+        TvqStation *s = &c->sta[vis_rows[v]];
+        double y_top = (double)v * (double)th - (double)scroll_y;
         double y_center = y_top + (double)th / 2.0;
-        const double *wave = c->colour[TVQ_COLOUR_WAVE];
         char comp_net[48];
 
         if (y_top + (double)th <= 0.0)
@@ -164,37 +196,54 @@ int tvq_paint_traces(TvqCore *c, unsigned char *bgra, int pw, int ph, int stride
         if (y_top >= (double)h)
             break;
 
-        /* etiqueta: STA (negrita) + CHAN NET, recortada al panel izquierdo */
+        /* etiqueta: STA (negrita) + CHAN NET, auto-ajustada a TVQ_PANEL_WIDTH */
+        snprintf(comp_net, sizeof comp_net, "%s %s", s->chan, s->net);
         cairo_save(cr);
         cairo_rectangle(cr, 0.0, y_top, (double)TVQ_PANEL_WIDTH - 2.0, (double)th);
         cairo_clip(cr);
-        if (c->dark_mode && fg[0] < 0.2 && fg[1] < 0.2 && fg[2] < 0.2)
-            cairo_set_source_rgb(cr, 0.90, 0.90, 0.90);
-        else
-            cairo_set_source_rgb(cr, fg[0], fg[1], fg[2]);
-        cairo_select_font_face(cr, "Monospace", CAIRO_FONT_SLANT_NORMAL,
-                               CAIRO_FONT_WEIGHT_BOLD);
-        cairo_set_font_size(cr, font);
-        cairo_move_to(cr, 6, y_center + font * 0.35);
-        cairo_show_text(cr, s->sta);
-
+        cairo_set_source_rgb(cr, eff_fg[0], eff_fg[1], eff_fg[2]);
         {
-            cairo_text_extents_t ext;
+            double fit_font = font;
+            cairo_text_extents_t ext_sta, ext_cn;
 
-            cairo_text_extents(cr, s->sta, &ext);
+            cairo_select_font_face(cr, "Monospace", CAIRO_FONT_SLANT_NORMAL,
+                                   CAIRO_FONT_WEIGHT_BOLD);
+            cairo_set_font_size(cr, fit_font);
+            cairo_text_extents(cr, s->sta, &ext_sta);
+
             cairo_select_font_face(cr, "Monospace", CAIRO_FONT_SLANT_NORMAL,
                                    CAIRO_FONT_WEIGHT_NORMAL);
-            snprintf(comp_net, sizeof comp_net, "%s %s", s->chan, s->net);
-            cairo_move_to(cr, 6 + ext.x_advance + 6, y_center + font * 0.35);
+            cairo_set_font_size(cr, fit_font);
+            cairo_text_extents(cr, comp_net, &ext_cn);
+
+            {
+                double avail_txt = (double)TVQ_PANEL_WIDTH - 11.0;
+                double need_txt  = ext_sta.x_advance + ext_cn.x_advance;
+                if (need_txt > avail_txt && need_txt > 1.0) {
+                    fit_font *= avail_txt / need_txt;
+                    if (fit_font < 4.0)
+                        fit_font = 4.0;
+                }
+            }
+
+            cairo_select_font_face(cr, "Monospace", CAIRO_FONT_SLANT_NORMAL,
+                                   CAIRO_FONT_WEIGHT_BOLD);
+            cairo_set_font_size(cr, fit_font);
+            cairo_text_extents(cr, s->sta, &ext_sta);
+            cairo_move_to(cr, 4.0, y_center + fit_font * 0.35);
+            cairo_show_text(cr, s->sta);
+
+            cairo_select_font_face(cr, "Monospace", CAIRO_FONT_SLANT_NORMAL,
+                                   CAIRO_FONT_WEIGHT_NORMAL);
+            cairo_set_font_size(cr, fit_font);
+            cairo_move_to(cr, 4.0 + ext_sta.x_advance + 4.0,
+                          y_center + fit_font * 0.35);
             cairo_show_text(cr, comp_net);
         }
         cairo_restore(cr);
 
         /* separador */
-        if (c->dark_mode && sep[0] > 0.7 && sep[1] > 0.7 && sep[2] > 0.7)
-            cairo_set_source_rgb(cr, 0.30, 0.30, 0.30);
-        else
-            cairo_set_source_rgb(cr, sep[0], sep[1], sep[2]);
+        cairo_set_source_rgb(cr, eff_sep[0], eff_sep[1], eff_sep[2]);
         cairo_set_line_width(cr, 1.0);
         cairo_move_to(cr, TVQ_PANEL_WIDTH, y_top);
         cairo_line_to(cr, w, y_top);
@@ -214,19 +263,11 @@ int tvq_paint_traces(TvqCore *c, unsigned char *bgra, int pw, int ph, int stride
                     max_abs = 1.0;
                 auto_scale = ((double)th * 0.425) / max_abs;
                 auto_scale *= c->zoom;
-                /* `s->scale` (columna 5 del StaFile) NO entra aqui: el GTK lo
-                 * guarda en dScreenScale y no lo lee nunca (csntvp_data.c:209).
-                 * Multiplicarlo DESPUES de normalizar encoge la traza por ese
-                 * factor (0.005 => 200x => linea plana). Ver tests/test_norm.c. */
 
                 cairo_save(cr);
                 cairo_rectangle(cr, TVQ_PANEL_WIDTH, y_top, area_w, th);
                 cairo_clip(cr);
-                if (c->dark_mode && bg[0] > 0.95 && bg[1] > 0.95 && bg[2] > 0.95 &&
-                    wave[0] < 0.2 && wave[1] < 0.2 && wave[2] < 0.2)
-                    cairo_set_source_rgb(cr, 0.85, 0.90, 0.95);
-                else
-                    cairo_set_source_rgb(cr, wave[0], wave[1], wave[2]);
+                cairo_set_source_rgb(cr, eff_wave[0], eff_wave[1], eff_wave[2]);
                 cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
 
                 for (int px = 0; px < env_w; px++) {
@@ -250,48 +291,71 @@ int tvq_paint_traces(TvqCore *c, unsigned char *bgra, int pw, int ph, int stride
             }
         }
 
-        /* picadas */
+        /* picadas con halo de fondo legible y anti-solape de etiquetas */
+        cairo_save(cr);
+        cairo_rectangle(cr, TVQ_PANEL_WIDTH, y_top, area_w, th);
+        cairo_clip(cr);
         cairo_set_line_width(cr, 2.0);
         cairo_select_font_face(cr, "Monospace", CAIRO_FONT_SLANT_NORMAL,
                                CAIRO_FONT_WEIGHT_BOLD);
-        for (int k = 0; k < TVQ_MAX_PICKS_PER_STA; k++) {
-            const TvqPick *p = &s->picks[k];
-            double x_pos;
-            const double *pc;
+        cairo_set_font_size(cr, font);
+        {
+            double lane_right[2] = { -1e9, -1e9 };
 
-            if (p->in_use <= 0 || p->t <= 0.0)
-                continue;
-            if (p->t < t_left || p->t > t_right + TVQ_LOOKAHEAD_SECS)
-                continue;
+            for (int k = 0; k < TVQ_MAX_PICKS_PER_STA; k++) {
+                const TvqPick *p = &s->picks[k];
+                double x_pos, y_lbl;
+                double pc[3];
+                cairo_text_extents_t pext;
+                int lane = 0;
 
-            x_pos = TVQ_PANEL_WIDTH +
-                    ((p->t - t_left) / window_secs * (double)area_w);
-            if (x_pos <= (double)TVQ_PANEL_WIDTH || x_pos >= (double)w)
-                continue;
+                if (p->in_use <= 0 || p->t <= 0.0)
+                    continue;
+                if (p->t < t_left || p->t > t_right + TVQ_LOOKAHEAD_SECS)
+                    continue;
 
-            pc = (p->phase == 'S') ? c->colour[TVQ_COLOUR_S]
-                                   : c->colour[TVQ_COLOUR_P];
-            if (c->dark_mode && bg[0] > 0.95 && bg[1] > 0.95 && bg[2] > 0.95 &&
-                pc[0] < 0.2 && pc[1] < 0.2 && pc[2] < 0.2)
-                cairo_set_source_rgb(cr, 0.45, 0.78, 1.0);
-            else
+                x_pos = TVQ_PANEL_WIDTH +
+                        ((p->t - t_left) / window_secs * (double)area_w);
+                if (x_pos <= (double)TVQ_PANEL_WIDTH || x_pos >= (double)w)
+                    continue;
+
+                tvq_core_get_effective_colour(
+                    c, (p->phase == 'S') ? TVQ_COLOUR_S : TVQ_COLOUR_P, pc);
+
                 cairo_set_source_rgb(cr, pc[0], pc[1], pc[2]);
-            cairo_move_to(cr, x_pos, y_top);
-            cairo_line_to(cr, x_pos, y_top + (double)th);
-            cairo_stroke(cr);
-            cairo_move_to(cr, x_pos + 4, y_top + font + 2);
-            cairo_show_text(cr, p->label);
+                cairo_move_to(cr, x_pos, y_top);
+                cairo_line_to(cr, x_pos, y_top + (double)th);
+                cairo_stroke(cr);
+
+                cairo_text_extents(cr, p->label, &pext);
+                if (x_pos + 3.0 < lane_right[0] &&
+                    (double)th >= 2.0 * (font + 4.0) &&
+                    x_pos + 3.0 >= lane_right[1]) {
+                    lane = 1;
+                }
+                y_lbl = y_top + font + 2.0 + (double)lane * (font + 3.0);
+                lane_right[lane] = x_pos + 4.0 + pext.x_advance + 3.0;
+
+                /* Pastilla semitransparente para leer S(A) negra sobre traza negra */
+                cairo_set_source_rgba(cr, eff_bg[0], eff_bg[1], eff_bg[2], 0.82);
+                cairo_rectangle(cr, x_pos + 2.5, y_lbl - font,
+                                pext.x_advance + 3.0, font + 2.5);
+                cairo_fill(cr);
+
+                cairo_set_source_rgb(cr, pc[0], pc[1], pc[2]);
+                cairo_move_to(cr, x_pos + 4.0, y_lbl);
+                cairo_show_text(cr, p->label);
+            }
         }
+        cairo_restore(cr);
     }
 
-    /* Guia vertical del puntero (solo con fase armada): despues de las trazas
-     * y las picadas. Se dibuja en px LOGICOS porque cairo ya esta escalado por
-     * `scale`; el color es el mismo de csnhypodbpQT (bpq_traces.c:420-436). */
+    /* Guia vertical del puntero (solo con fase armada) */
     if (c->pick_phase != '\0' && c->guide_valid &&
         c->guide_x > (double)TVQ_PANEL_WIDTH && c->guide_x < (double)w) {
         const double dash[2] = { 2.0, 4.0 };
 
-        if (c->dark_mode)
+        if (bg_lum <= 0.5)
             cairo_set_source_rgb(cr, 0.65, 0.70, 0.85);
         else
             cairo_set_source_rgb(cr, 0.35, 0.35, 0.45);
@@ -304,7 +368,7 @@ int tvq_paint_traces(TvqCore *c, unsigned char *bgra, int pw, int ph, int stride
     }
 
     /* borde del panel */
-    if (c->dark_mode)
+    if (bg_lum <= 0.5)
         cairo_set_source_rgb(cr, 0.35, 0.35, 0.35);
     else
         cairo_set_source_rgb(cr, 0.7, 0.7, 0.7);
