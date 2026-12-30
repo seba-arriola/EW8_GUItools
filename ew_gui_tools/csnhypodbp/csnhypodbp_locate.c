@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -20,15 +21,32 @@
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
 /* ------------------------------------------------------------------ */
-static int read_file(const char *path, char *out, size_t outn)
+
+/* Borra recursivamente un directorio de trabajo temporal del motor Fortran/NLLoc. */
+static void rm_tree(const char *path)
 {
-    FILE *fp = fopen(path, "rb");
-    size_t n;
-    if (!fp) { if (outn) out[0] = '\0'; return -1; }
-    n = fread(out, 1, outn - 1, fp);
-    out[n] = '\0';
-    fclose(fp);
-    return 0;
+    DIR *d;
+    struct dirent *de;
+    struct stat st;
+
+    if (!path || !path[0]) return;
+    if (lstat(path, &st) != 0) return;
+    if (!S_ISDIR(st.st_mode)) {
+        (void)unlink(path);
+        return;
+    }
+    d = opendir(path);
+    if (d) {
+        while ((de = readdir(d)) != NULL) {
+            char sub[1024];
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                continue;
+            snprintf(sub, sizeof(sub), "%s/%s", path, de->d_name);
+            rm_tree(sub);
+        }
+        closedir(d);
+    }
+    (void)rmdir(path);
 }
 
 /* Crea el directorio (y sus padres) si no existe. 0 = existe o se creo. */
@@ -56,104 +74,205 @@ static int mkdir_p(const char *path)
     return 0;
 }
 
-/* Concatena todos los *.log de un directorio (los ARC DumpHypo viven ahi). */
-static int read_logs(const char *dir, char *out, size_t outn)
+/* Ejecuta `argv[0]` directamente (sin shell ni archivos en /tmp) alimentando
+ * `in_buf[0..in_len)` por stdin y capturando stdout + stderr por pipes, con
+ * timeout y cancelacion. Devuelve:
+ *   0 = OK, -1 = error local, -2 = cancelado, -3 = timeout, o exit code del hijo. */
+static int run_pipe(const char *cwd, char *const argv[],
+                    const void *in_buf, size_t in_len,
+                    char *out, size_t outn,
+                    char *err_out, size_t err_outn,
+                    int timeout_sec, volatile int *cancel,
+                    char *err, size_t errlen)
 {
-    char cmd[1024], path[1024];
-    FILE *fp;
-    size_t n = 0;
-    int i;
-    if (outn) out[0] = '\0';
-    for (i = 0; i < 64; i++) {
-        snprintf(path, sizeof(path), "%s/csnloc_%d.log", dir, i);
-        fp = fopen(path, "rb");
-        if (fp) {
-            n += fread(out + n, 1, outn - 1 - n, fp);
-            out[n] = '\0';
-            fclose(fp);
-        }
-    }
-    /* Fallback: cualquier .log del dir via shell (glob). */
-    if (n == 0) {
-        snprintf(cmd, sizeof(cmd), "cat '%s'/*.log 2>/dev/null", dir);
-        fp = popen(cmd, "r");
-        if (fp) { n = fread(out, 1, outn - 1, fp); out[n] = '\0'; pclose(fp); }
-    }
-    return (int)n;
-}
-
-/* Ejecuta `cmd` capturando stdout, con timeout y cancelacion.
- * Devuelve 0 = OK, -1 = error local, -2 = cancelado, -3 = timeout; en otro caso
- * el exit status normalizado del hijo. `err` recibe el motivo de -1/-2/-3.
- * El hijo corre en su propio grupo para poder matar tambien a sus descendientes
- * (nlloc_ring/hyp2000_ring lanzan el motor en un fork). */
-static int run_capture(const char *cmd, char *out, size_t outn,
-                       int timeout_sec, volatile int *cancel,
-                       char *err, size_t errlen)
-{
-    int fds[2];
+    int pin[2] = { -1, -1 }, pout[2] = { -1, -1 }, perr[2] = { -1, -1 };
     pid_t pid;
     int status = 0, timedout = 0, cancelled = 0;
-    size_t n = 0;
+    size_t in_pos = 0, nout = 0, nerr = 0;
+    int in_open = 1, out_open = 1, err_open = 1;
     time_t t0;
+    static volatile int sigpipe_ignored = 0;
 
     if (err && errlen) err[0] = '\0';
     if (out && outn) out[0] = '\0';
-    if (pipe(fds) != 0) {
-        if (err) snprintf(err, errlen, "pipe: %s", strerror(errno));
+    if (err_out && err_outn) err_out[0] = '\0';
+    if (!argv || !argv[0]) {
+        if (err) snprintf(err, errlen, "argv invalido");
         return -1;
     }
+    if (!sigpipe_ignored) {
+        signal(SIGPIPE, SIG_IGN);
+        sigpipe_ignored = 1;
+    }
+
+    if (pipe(pin) != 0 || pipe(pout) != 0 || pipe(perr) != 0) {
+        if (err) snprintf(err, errlen, "pipe: %s", strerror(errno));
+        if (pin[0] >= 0) { close(pin[0]); close(pin[1]); }
+        if (pout[0] >= 0) { close(pout[0]); close(pout[1]); }
+        if (perr[0] >= 0) { close(perr[0]); close(perr[1]); }
+        return -1;
+    }
+
     pid = fork();
     if (pid < 0) {
-        close(fds[0]); close(fds[1]);
         if (err) snprintf(err, errlen, "fork: %s", strerror(errno));
+        close(pin[0]); close(pin[1]);
+        close(pout[0]); close(pout[1]);
+        close(perr[0]); close(perr[1]);
         return -1;
     }
     if (pid == 0) {
         setpgid(0, 0);
-        close(fds[0]);
-        if (dup2(fds[1], STDOUT_FILENO) < 0) _exit(127);
-        close(fds[1]);
-        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        close(pin[1]);
+        close(pout[0]);
+        close(perr[0]);
+        if (dup2(pin[0], STDIN_FILENO) < 0 ||
+            dup2(pout[1], STDOUT_FILENO) < 0 ||
+            dup2(perr[1], STDERR_FILENO) < 0)
+            _exit(127);
+        close(pin[0]);
+        close(pout[1]);
+        close(perr[1]);
+        if (cwd && cwd[0] && chdir(cwd) != 0)
+            _exit(126);
+        execv(argv[0], argv);
         _exit(127);
     }
-    close(fds[1]);
-    fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL, 0) | O_NONBLOCK);
-    t0 = time(NULL);
-    for (;;) {
-        struct pollfd pfd;
-        char chunk[4096];
-        ssize_t r;
 
-        pfd.fd = fds[0];
-        pfd.events = POLLIN | POLLHUP;
-        pfd.revents = 0;
-        poll(&pfd, 1, 200);
-        r = read(fds[0], chunk, sizeof(chunk));
-        if (r > 0) {
-            if (out && outn && n < outn - 1) {
-                size_t cp = (size_t)r;
-                if (cp > outn - 1 - n) cp = outn - 1 - n;
-                memcpy(out + n, chunk, cp);
-                n += cp;
-                out[n] = '\0';
-            }
-        } else if (r == 0) {
-            break;                       /* EOF: el hijo cerro stdout */
+    close(pin[0]);
+    close(pout[1]);
+    close(perr[1]);
+    if (!in_buf || in_len == 0) {
+        close(pin[1]);
+        pin[1] = -1;
+        in_open = 0;
+    } else {
+        fcntl(pin[1], F_SETFL, fcntl(pin[1], F_GETFL, 0) | O_NONBLOCK);
+    }
+    fcntl(pout[0], F_SETFL, fcntl(pout[0], F_GETFL, 0) | O_NONBLOCK);
+    fcntl(perr[0], F_SETFL, fcntl(perr[0], F_GETFL, 0) | O_NONBLOCK);
+
+    t0 = time(NULL);
+    while (in_open || out_open || err_open) {
+        struct pollfd pfds[3];
+        int nf = 0, idx_in = -1, idx_out = -1, idx_err = -1;
+
+        if (in_open) {
+            idx_in = nf;
+            pfds[nf].fd = pin[1];
+            pfds[nf].events = POLLOUT;
+            pfds[nf].revents = 0;
+            nf++;
         }
+        if (out_open) {
+            idx_out = nf;
+            pfds[nf].fd = pout[0];
+            pfds[nf].events = POLLIN | POLLHUP;
+            pfds[nf].revents = 0;
+            nf++;
+        }
+        if (err_open) {
+            idx_err = nf;
+            pfds[nf].fd = perr[0];
+            pfds[nf].events = POLLIN | POLLHUP;
+            pfds[nf].revents = 0;
+            nf++;
+        }
+
+        if (nf > 0)
+            (void)poll(pfds, (nfds_t)nf, 100);
+
+        if (idx_in >= 0 && (pfds[idx_in].revents & (POLLOUT | POLLERR | POLLHUP))) {
+            ssize_t w = write(pin[1], (const uint8_t *)in_buf + in_pos,
+                              in_len - in_pos);
+            if (w > 0) {
+                in_pos += (size_t)w;
+                if (in_pos >= in_len) {
+                    close(pin[1]);
+                    pin[1] = -1;
+                    in_open = 0;
+                }
+            } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+                       errno != EINTR) {
+                close(pin[1]);
+                pin[1] = -1;
+                in_open = 0;
+            }
+        }
+        if (idx_out >= 0 && (pfds[idx_out].revents & (POLLIN | POLLHUP | POLLERR))) {
+            char chunk[8192];
+            for (;;) {
+                ssize_t r = read(pout[0], chunk, sizeof(chunk));
+                if (r > 0) {
+                    if (out && outn && nout < outn - 1) {
+                        size_t cp = (size_t)r;
+                        if (cp > outn - 1 - nout) cp = outn - 1 - nout;
+                        memcpy(out + nout, chunk, cp);
+                        nout += cp;
+                        out[nout] = '\0';
+                    }
+                } else if (r == 0) {
+                    close(pout[0]);
+                    pout[0] = -1;
+                    out_open = 0;
+                    break;
+                } else {
+                    if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                        close(pout[0]);
+                        pout[0] = -1;
+                        out_open = 0;
+                    }
+                    break;
+                }
+            }
+        }
+        if (idx_err >= 0 && (pfds[idx_err].revents & (POLLIN | POLLHUP | POLLERR))) {
+            char chunk[4096];
+            for (;;) {
+                ssize_t r = read(perr[0], chunk, sizeof(chunk));
+                if (r > 0) {
+                    if (err_out && err_outn && nerr < err_outn - 1) {
+                        size_t cp = (size_t)r;
+                        if (cp > err_outn - 1 - nerr) cp = err_outn - 1 - nerr;
+                        memcpy(err_out + nerr, chunk, cp);
+                        nerr += cp;
+                        err_out[nerr] = '\0';
+                    }
+                } else if (r == 0) {
+                    close(perr[0]);
+                    perr[0] = -1;
+                    err_open = 0;
+                    break;
+                } else {
+                    if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                        close(perr[0]);
+                        perr[0] = -1;
+                        err_open = 0;
+                    }
+                    break;
+                }
+            }
+        }
+
         if (cancel && *cancel) { cancelled = 1; break; }
         if (timeout_sec > 0 && (time(NULL) - t0) >= timeout_sec) {
             timedout = 1;
             break;
         }
     }
+
+    if (pin[1] >= 0) close(pin[1]);
+    if (pout[0] >= 0) close(pout[0]);
+    if (perr[0] >= 0) close(perr[0]);
+
     if (cancelled || timedout) {
         kill(-pid, SIGKILL);
         kill(pid, SIGKILL);
     }
     waitpid(pid, &status, 0);
-    close(fds[0]);
-    if (out && outn) out[n] = '\0';
+    if (out && outn) out[nout] = '\0';
+    if (err_out && err_outn) err_out[nerr] = '\0';
+
     if (cancelled) {
         if (err) snprintf(err, errlen, "cancelado");
         return -2;
@@ -256,28 +375,8 @@ int csnhypodbp_cfg_with_refiner_opts(const char *src, const char *dst,
     return csnhypodbp_cfg_copy(src, dst, n > 0 ? ovr : NULL, n);
 }
 
-/* Copia el .d de csnloc forzando DumpHypo 1 (el ARC se extrae del log) y, si
- * se pide, la profundidad fija de esta corrida. */
-static int write_csnloc_cfg(const char *src, const char *dst, double fix_depth_km)
-{
-    CsnhypodbpCfgOverride ovr[2];
-    char value[32];
-    int n = 0;
-
-    ovr[n].key = "DumpHypo";
-    ovr[n].value = "1";
-    n++;
-    if (fix_depth_km >= 0.0) {
-        snprintf(value, sizeof(value), "%.3f", fix_depth_km);
-        ovr[n].key = "FixedDepthKm";
-        ovr[n].value = value;
-        n++;
-    }
-    return csnhypodbp_cfg_copy(src, dst, ovr, n);
-}
-
-/* 1 = conservar el directorio temporal (picks.txt, event.arc, csnloc.err,
-   ref.err) para poder diagnosticar un `locate` que falla. */
+/* 1 = conservar el directorio temporal del motor Fortran/3rd-party (hyp2000 /
+   NLLoc) para poder diagnosticar un `locate` que falla. */
 static int g_keep_tmp = 0;
 
 void csnhypodbp_locate_keep_tmp(int on) { g_keep_tmp = on ? 1 : 0; }
@@ -652,62 +751,191 @@ static double json_num(const char *json, const char *key, int *found){
    solucion como esta y solo recalcula las magnitudes. `kind_mask` elige que
    magnitudes llevan ventana ajustada (bit 0=ML, 1=Mwp, 2=Mb, 3=Ms; 0xF = las
    cuatro). Devuelve 0 si OK. */
-/* Config temporal de csnmags: la del .d tal cual + `WindowOverridesFile` si hay
-   ventanas ajustadas a mano. El cwd sera EW_PARAMS, asi que las rutas relativas
-   del .d siguen resolviendo (csnmags no hace chdir). */
-static int mag_cfg_with_overrides(const char *src, const char *dst, const char *ovr_path)
-{
-    FILE *in, *out;
-    char line[2048];
-
-    if (!src || !dst) return -1;
-    in = fopen(src, "r");
-    if (!in) return -1;
-    out = fopen(dst, "w");
-    if (!out) { fclose(in); return -1; }
-    while (fgets(line, sizeof(line), in)) fputs(line, out);
-    if (ovr_path && ovr_path[0]) {
-        fprintf(out, "\n# anadido por csnhypodbp (GUI): ventanas ajustadas a mano\n");
-        fprintf(out, "WindowOverridesFile %s\n", ovr_path);
-    }
-    fclose(out);
-    fclose(in);
-    return 0;
-}
-
-/* Filas de ventana que van al motor: solo las magnitudes de la mascara (bit
-   0=ML..3=Ms). Devuelve cuantas quedaron. */
-static int mag_ovr_filtered(const CsnhypodbpMagOvrRow *in, int nin, unsigned kind_mask,
+/* Primera linea con contenido de un buffer de stderr (para el mensaje de error). */
+static int mag_ovr_filtered(const CsnhypodbpMagOvrRow *in, int nin,
+                            unsigned kind_mask,
                             CsnhypodbpMagOvrRow *out, int max)
 {
     int i, n = 0;
 
-    if (!in || !out || max <= 0) return 0;
-    if (kind_mask == 0u) kind_mask = (1u << CSNHYPODBP_MAGMARKS_KIND) - 1u;
+    if (!in || nin <= 0 || !out || max <= 0) return 0;
     for (i = 0; i < nin && n < max; i++) {
         if (in[i].kind < 0 || in[i].kind >= CSNHYPODBP_MAGMARKS_KIND) continue;
-        if (!(kind_mask & (1u << in[i].kind))) continue;
+        if (kind_mask != 0u && !(kind_mask & (1u << in[i].kind))) continue;
         out[n++] = in[i];
     }
     return n;
 }
 
-/* Primera linea con contenido de `path` (para meterla en el mensaje de error). */
-static void first_line(const char *path, char *out, size_t outn)
+static void first_line_str(const char *txt, char *out, size_t outn)
 {
-    FILE *fp;
+    const char *p = txt;
 
     if (out && outn) out[0] = '\0';
-    if (!path || !out || outn == 0) return;
-    fp = fopen(path, "r");
-    if (!fp) return;
-    while (fgets(out, (int)outn, fp)) {
-        size_t l = strlen(out);
-        while (l > 0 && (out[l - 1] == '\n' || out[l - 1] == '\r')) out[--l] = '\0';
-        if (l > 0) break;
-        out[0] = '\0';
+    if (!txt || !out || outn == 0) return;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t l = eol ? (size_t)(eol - p) : strlen(p);
+        while (l > 0 && (p[l - 1] == '\r' || p[l - 1] == ' ')) l--;
+        if (l > 0) {
+            if (l >= outn) l = outn - 1;
+            memcpy(out, p, l);
+            out[l] = '\0';
+            return;
+        }
+        if (!eol) break;
+        p = eol + 1;
     }
-    fclose(fp);
+}
+
+/* Formatea las picadas TYPE_PICK_SCNL en un buffer en memoria (sin picks.txt). */
+static char *format_picks_mem(int type, int mod, int inst,
+                              const CsnhypodbpSolution *base,
+                              const CsnhypodbpManualPick *mp, int nmp,
+                              size_t *len_out)
+{
+    int total = (base ? base->npicks : 0) + (nmp > 0 ? nmp : 0);
+    size_t cap = (size_t)(total > 0 ? total : 1) * 160 + 64;
+    char *buf = (char *)malloc(cap);
+    size_t off = 0;
+    unsigned char seq = 0;
+    char ts[32];
+    int i;
+
+    if (!buf) return NULL;
+    buf[0] = '\0';
+    if (base) {
+        for (i = 0; i < base->npicks; i++) {
+            const CsnhypodbpPick *pk = &base->picks[i];
+            int w;
+            fmt_pick_time(ts, sizeof(ts), pk->t_pick);
+            w = snprintf(buf + off, cap - off,
+                         "%d %d %d %d %s.%s.%s.%s ?0 %s 0 0 0 %c %c\n",
+                         type, mod, inst, seq++, pk->sta, pk->chan,
+                         pk->net[0] ? pk->net : "--", pk->loc[0] ? pk->loc : "--",
+                         ts, pk->phase, pk->manual ? 'M' : 'A');
+            if (w > 0 && (size_t)w < cap - off) off += (size_t)w;
+        }
+    }
+    for (i = 0; i < nmp; i++) {
+        const char *mnet = "--", *mloc = "--";
+        int k, w;
+        for (k = 0; base && k < base->npicks; k++) {
+            if (strcmp(base->picks[k].sta, mp[i].sta) == 0) {
+                if (base->picks[k].net[0]) mnet = base->picks[k].net;
+                if (base->picks[k].loc[0]) mloc = base->picks[k].loc;
+                break;
+            }
+        }
+        fmt_pick_time(ts, sizeof(ts), mp[i].t);
+        w = snprintf(buf + off, cap - off,
+                     "%d %d %d %d %s.%s.%s.%s ?0 %s 0 0 0 %c M\n",
+                     type, mod, inst, seq++, mp[i].sta, mp[i].chan, mnet, mloc,
+                     ts, mp[i].phase);
+        if (w > 0 && (size_t)w < cap - off) off += (size_t)w;
+    }
+    if (len_out) *len_out = off;
+    return buf;
+}
+
+/* Construye en memoria el payload completo (OVR + HYPO + TRACES binarios) para
+ * `csnmags --pipe`, sin escribir ningun archivo temporal en /tmp. */
+static uint8_t *build_mag_pipe_payload(const CsnhypodbpSolution *sol,
+                                       const CsnhypodbpTrace *trace, int ntr,
+                                       const CsnhypodbpMagOvrRow *ovr, int novr,
+                                       size_t *total_out)
+{
+    size_t trace_bytes = 0, text_cap, off = 0, total_cap;
+    uint8_t *buf;
+    int i, k, w;
+
+    if (!sol) return NULL;
+    for (i = 0; i < ntr; i++) {
+        if (trace[i].nsamp <= 0 || !trace[i].samples || trace[i].rate <= 0.0)
+            continue;
+        trace_bytes += sizeof(TRACE2_HEADER) +
+                       (size_t)trace[i].nsamp * sizeof(int32_t);
+    }
+
+    text_cap = (size_t)(novr > 0 ? novr : 0) * 96 +
+               (size_t)(sol->npicks > 0 ? sol->npicks : 1) * 160 + 1024;
+    total_cap = text_cap + trace_bytes;
+    buf = (uint8_t *)malloc(total_cap);
+    if (!buf) return NULL;
+
+    for (i = 0; i < novr; i++) {
+        w = snprintf((char *)buf + off, text_cap - off,
+                     "OVR %s %d %.6f %.6f\n",
+                     ovr[i].sta, ovr[i].kind, ovr[i].t0, ovr[i].t1);
+        if (w > 0 && (size_t)w < text_cap - off) off += (size_t)w;
+    }
+
+    w = snprintf((char *)buf + off, text_cap - off,
+                 "HYPO {\"event\":\"%010d\",\"id\":%d,\"version\":%u,\"t0\":%.3f,"
+                 "\"lat\":%.4f,\"lon\":%.4f,\"depth_km\":%.1f,\"nphases\":%d,"
+                 "\"rms_sec\":%.3f,\"phases\":[",
+                 sol->qid, sol->qid, sol->version, sol->otime,
+                 sol->lat, sol->lon, sol->depth, sol->nph, sol->rms);
+    if (w > 0 && (size_t)w < text_cap - off) off += (size_t)w;
+
+    for (i = 0; i < sol->npicks; i++) {
+        const CsnhypodbpPick *pk = &sol->picks[i];
+        char net[16] = "", loc[16] = "", chan[16] = "";
+
+        snprintf(net, sizeof(net), "%s", pk->net);
+        snprintf(loc, sizeof(loc), "%s", pk->loc);
+        snprintf(chan, sizeof(chan), "%s", pk->chan);
+        for (k = 0; k < ntr; k++) {
+            if (strcmp(trace[k].sta, pk->sta) != 0) continue;
+            if (chan[0] && strcmp(trace[k].chan, chan) != 0) continue;
+            if (!chan[0]) snprintf(chan, sizeof(chan), "%s", trace[k].chan);
+            if (!net[0] || strcmp(net, "--") == 0)
+                snprintf(net, sizeof(net), "%s", trace[k].net);
+            if (!loc[0] || strcmp(loc, "--") == 0)
+                snprintf(loc, sizeof(loc), "%s", trace[k].loc);
+            break;
+        }
+        if (!net[0]) snprintf(net, sizeof(net), "%s", "--");
+        if (!loc[0]) snprintf(loc, sizeof(loc), "%s", "--");
+        w = snprintf((char *)buf + off, text_cap - off,
+                     "%s{\"sta\":\"%s\",\"net\":\"%s\",\"chan\":\"%s\","
+                     "\"loc\":\"%s\",\"phase\":\"%c\",\"t_epoch\":%.3f}",
+                     i ? "," : "", pk->sta, net, chan, loc,
+                     pk->phase, pk->t_pick);
+        if (w > 0 && (size_t)w < text_cap - off) off += (size_t)w;
+    }
+
+    w = snprintf((char *)buf + off, text_cap - off,
+                 "]}\nTRACES %llu\n", (unsigned long long)trace_bytes);
+    if (w > 0 && (size_t)w < text_cap - off) off += (size_t)w;
+
+    for (i = 0; i < ntr; i++) {
+        TRACE2_HEADER h;
+        int32_t *dst;
+        long s;
+        if (trace[i].nsamp <= 0 || !trace[i].samples || trace[i].rate <= 0.0)
+            continue;
+        memset(&h, 0, sizeof(h));
+        h.nsamp     = (int)trace[i].nsamp;
+        h.starttime = trace[i].oldest;
+        h.endtime   = trace[i].oldest + (double)(trace[i].nsamp - 1) / trace[i].rate;
+        h.samprate  = trace[i].rate;
+        snprintf(h.sta, sizeof(h.sta), "%s", trace[i].sta);
+        snprintf(h.net, sizeof(h.net), "%s", trace[i].net);
+        snprintf(h.chan, sizeof(h.chan), "%s", trace[i].chan);
+        snprintf(h.loc, sizeof(h.loc), "%s", trace[i].loc);
+        h.version[0] = '2'; h.version[1] = '0';
+        h.datatype[0] = 'i'; h.datatype[1] = '4'; h.datatype[2] = '\0';
+        memcpy(buf + off, &h, sizeof(h));
+        off += sizeof(h);
+        dst = (int32_t *)(buf + off);
+        for (s = 0; s < trace[i].nsamp; s++)
+            dst[s] = (trace[i].samples[s] == INT32_MAX) ? 0 : trace[i].samples[s];
+        off += (size_t)trace[i].nsamp * sizeof(int32_t);
+    }
+
+    if (total_out) *total_out = off;
+    return buf;
 }
 
 int csnhypodbp_mag_result_ok(const CsnhypodbpMagOut *mag, unsigned kind_mask)
@@ -721,16 +949,23 @@ int csnhypodbp_mag_result_ok(const CsnhypodbpMagOut *mag, unsigned kind_mask)
     return 0;
 }
 
-int csnhypodbp_mag_run(const char *ew_params, const char *ew_home, const char *ew_version,
-                       const char *tmp_root,
-                       const CsnhypodbpSolution *base,
-                       const CsnhypodbpTrace *trace, int ntr,
-                       const CsnhypodbpMagOvrRow *ovr, int novr, unsigned kind_mask,
-                       CsnhypodbpMagOut *mag, char *err, size_t errlen)
+int csnhypodbp_mag_run_ex(const char *ew_params, const char *ew_home,
+                          const char *ew_version, const char *mag_cfg_file,
+                          const int gate_on[4], const double gate_min[4],
+                          const double gate_max[4],
+                          const CsnhypodbpSolution *base,
+                          const CsnhypodbpTrace *trace, int ntr,
+                          const CsnhypodbpMagOvrRow *ovr, int novr,
+                          unsigned kind_mask,
+                          CsnhypodbpMagOut *mag, char *err, size_t errlen)
 {
-    char tmp[512], hypos[600], tracef[600], magf[600], ovrf[600], magsd[600], src[600];
-    char mags_bin[512], cmd[8192], buf[262144], erp[600];
-    int rc = -1, novr_used = 0;
+    CsnhypodbpMagOvrRow rows[CSNHYPODBP_MAGMARKS_MAX];
+    char mags_bin[512], cfg_path[600], out_buf[262144], err_buf[4096], runerr[256];
+    char gkind[4][8], gmin[4][32], gmax[4][32];
+    char *argv[24];
+    int argc = 0, novr_used = 0, k, rc;
+    size_t pay_len = 0;
+    uint8_t *payload;
 
     if (err && errlen) err[0] = '\0';
     if (mag) memset(mag, 0, sizeof(*mag));
@@ -738,8 +973,6 @@ int csnhypodbp_mag_run(const char *ew_params, const char *ew_home, const char *e
         if (err) snprintf(err, errlen, "no hay trazas para calcular magnitudes");
         return -1;
     }
-    /* Sin picadas no hay ventana que anclar: csnmags devolveria todo vacio y la
-       barra se quedaria sin valores (mejor decirlo y no marcar candidata). */
     if (base->npicks <= 0) {
         if (err) snprintf(err, errlen, "sin picadas para el calculo (revisa la tabla "
                                        "de Ondas y los filtros A/M/Teo)");
@@ -750,76 +983,87 @@ int csnhypodbp_mag_run(const char *ew_params, const char *ew_home, const char *e
         return -1;
     }
 
-    snprintf(tmp, sizeof(tmp), "%s/csnhypodbp_mag_XXXXXX",
-             (tmp_root && tmp_root[0]) ? tmp_root : "/tmp");
-    if (!mkdtemp(tmp)) { if (err) snprintf(err, errlen, "mkdtemp fallo en %s", tmp); return -1; }
-    snprintf(hypos, sizeof(hypos), "%s/hypos.jsonl", tmp);
-    snprintf(tracef, sizeof(tracef), "%s/event.traces", tmp);
-    snprintf(magf,  sizeof(magf),  "%s/mags.json", tmp);
-    snprintf(ovrf,  sizeof(ovrf),  "%s/winovr.txt", tmp);
-    snprintf(magsd, sizeof(magsd), "%s/csnmags.d", tmp);
-    snprintf(src,   sizeof(src),   "%s/csnmags.d", ew_params);
     snprintf(mags_bin, sizeof(mags_bin), "%s/%s/bin/csnmags",
              ew_home ? ew_home : "", ew_version ? ew_version : "");
+    if (mag_cfg_file && mag_cfg_file[0]) {
+        if (mag_cfg_file[0] == '/')
+            snprintf(cfg_path, sizeof(cfg_path), "%s", mag_cfg_file);
+        else
+            snprintf(cfg_path, sizeof(cfg_path), "%s/%s", ew_params, mag_cfg_file);
+    } else {
+        snprintf(cfg_path, sizeof(cfg_path), "%s/csnmags.d", ew_params);
+    }
 
-    csnhypodbp_hypos_write(hypos, base, trace, ntr);
-    csnhypodbp_trace_write(tracef, trace, ntr);
+    novr_used = mag_ovr_filtered(ovr, novr, kind_mask, rows,
+                                 CSNHYPODBP_MAGMARKS_MAX);
+    payload = build_mag_pipe_payload(base, trace, ntr, rows, novr_used,
+                                     &pay_len);
+    if (!payload) {
+        if (err) snprintf(err, errlen, "sin memoria para payload de csnmags");
+        return -1;
+    }
 
-    /* Ventanas ajustadas: solo las magnitudes de la mascara. */
-    {
-        CsnhypodbpMagOvrRow rows[CSNHYPODBP_MAGMARKS_MAX];
-
-        novr_used = mag_ovr_filtered(ovr, novr, kind_mask, rows, CSNHYPODBP_MAGMARKS_MAX);
-        if (csnhypodbp_mag_ovr_write(ovrf, rows, novr_used) < 0) {
-            if (err) snprintf(err, errlen, "no escribo el archivo de ventanas <%s>", ovrf);
-            goto done;
+    argv[argc++] = mags_bin;
+    argv[argc++] = cfg_path;
+    argv[argc++] = "--pipe";
+    if (gate_on && gate_min && gate_max) {
+        for (k = 0; k < 4; k++) {
+            if (!gate_on[k]) continue;
+            snprintf(gkind[k], sizeof(gkind[k]), "%d", k);
+            snprintf(gmin[k], sizeof(gmin[k]), "%.4f", gate_min[k]);
+            snprintf(gmax[k], sizeof(gmax[k]), "%.4f", gate_max[k]);
+            argv[argc++] = "--gate";
+            argv[argc++] = gkind[k];
+            argv[argc++] = gmin[k];
+            argv[argc++] = gmax[k];
         }
     }
+    argv[argc] = NULL;
 
-    /* Config temporal: la del .d tal cual + la clave de ventanas ajustadas. */
-    if (mag_cfg_with_overrides(src, magsd, novr_used > 0 ? ovrf : NULL) != 0) {
-        if (err) snprintf(err, errlen, "no escribo la config temporal <%s>", magsd);
-        goto done;
-    }
+    rc = run_pipe(ew_params, argv, payload, pay_len,
+                  out_buf, sizeof(out_buf), err_buf, sizeof(err_buf),
+                  0, NULL, runerr, sizeof(runerr));
+    free(payload);
 
-    snprintf(cmd, sizeof(cmd),
-             "cd '%s' && '%s' '%s' '%s' '%s' --out '%s' 2>'%s/mags.err'",
-             ew_params, mags_bin, magsd, hypos, tracef, magf, tmp);
-    run_capture(cmd, NULL, 0, 0, NULL, NULL, 0);
-    snprintf(erp, sizeof(erp), "%s/mags.err", tmp);
-    if (read_file(magf, buf, sizeof(buf)) == 0) {
-        csnhypodbp_mag_parse(buf, mag);
-        if (csnhypodbp_mag_result_ok(mag, kind_mask)) {
-            rc = 0;
-        } else if (err) {
+    if (rc == 0 && out_buf[0]) {
+        csnhypodbp_mag_parse(out_buf, mag);
+        if (csnhypodbp_mag_result_ok(mag, kind_mask))
+            return 0;
+        if (err) {
             char e1[160];
-
-            first_line(erp, e1, sizeof(e1));
+            first_line_str(err_buf, e1, sizeof(e1));
             snprintf(err, errlen, "csnmags no calculo las magnitudes pedidas%s%s",
                      e1[0] ? ": " : "", e1);
         }
-    } else if (err) {
+        return -1;
+    }
+    if (err) {
         char e1[160];
-
-        first_line(erp, e1, sizeof(e1));
-        snprintf(err, errlen, "csnmags no dejo resultado%s%s (ver %s/mags.err)",
-                 e1[0] ? ": " : "", e1, tmp);
+        first_line_str(err_buf, e1, sizeof(e1));
+        snprintf(err, errlen, "csnmags fallo (rc=%d)%s%s",
+                 rc, e1[0] ? ": " : "", e1[0] ? e1 : runerr);
     }
+    return -1;
+}
 
-done:
-    if (!g_keep_tmp) {
-        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmp);
-        system(cmd);
-    } else if (err && errlen > 0 && rc != 0) {
-        size_t l = strlen(err);
-        if (l < errlen - 1) snprintf(err + l, errlen - l, " [tmp=%s]", tmp);
-    }
-    return rc;
+int csnhypodbp_mag_run(const char *ew_params, const char *ew_home, const char *ew_version,
+                       const char *tmp_root,
+                       const CsnhypodbpSolution *base,
+                       const CsnhypodbpTrace *trace, int ntr,
+                       const CsnhypodbpMagOvrRow *ovr, int novr, unsigned kind_mask,
+                       CsnhypodbpMagOut *mag, char *err, size_t errlen)
+{
+    (void)tmp_root;
+    return csnhypodbp_mag_run_ex(ew_params, ew_home, ew_version, NULL,
+                                 NULL, NULL, NULL,
+                                 base, trace, ntr, ovr, novr, kind_mask,
+                                 mag, err, errlen);
 }
 
 int csnhypodbp_mag_parse(const char *json, CsnhypodbpMagOut *mag)
 {
     struct { const char *name; char *dst; } m[4];
+    const char *st, *end;
     int i;
     if (!json || !mag) return -1;
     memset(mag, 0, sizeof(*mag));
@@ -835,6 +1079,43 @@ int csnhypodbp_mag_parse(const char *json, CsnhypodbpMagOut *mag)
         snprintf(nkey, sizeof(nkey), "n%s", m[i].name);
         nsta = (int)json_num(json, nkey, NULL);
         snprintf(m[i].dst, CSNHYPODBP_MAG_MAX, "%.1f-%d", v, nsta);
+    }
+
+    end = json + strlen(json);
+    st = strstr(json, "\"stations\"");
+    if (st) {
+        const char *p = strchr(st, '[');
+        while (p && p < end && mag->nsta_readings < CSNHYPODBP_MAG_STA_MAX) {
+            const char *ob = memchr(p, '{', (size_t)(end - p));
+            const char *nx, *oe;
+            char kstr[8], sta[16], net[16], chan[16], loc[16], astr[32], mstr[32];
+
+            if (!ob) break;
+            nx = memchr(p, ']', (size_t)(end - p));
+            if (nx && nx < ob) break;
+            oe = memchr(ob, '}', (size_t)(end - ob));
+            if (!oe || (nx && nx < oe)) break;
+
+            if (json_get(ob, oe, "kind", kstr, sizeof(kstr)) &&
+                json_get(ob, oe, "sta",  sta,  sizeof(sta))  &&
+                json_get(ob, oe, "mag",  mstr, sizeof(mstr))) {
+                CsnhypodbpMagStaReading *sr =
+                    &mag->sta_readings[mag->nsta_readings++];
+                memset(sr, 0, sizeof(*sr));
+                sr->kind = atoi(kstr);
+                snprintf(sr->sta, sizeof(sr->sta), "%s", sta);
+                if (json_get(ob, oe, "net", net, sizeof(net)))
+                    snprintf(sr->net, sizeof(sr->net), "%s", net);
+                if (json_get(ob, oe, "chan", chan, sizeof(chan)))
+                    snprintf(sr->chan, sizeof(sr->chan), "%s", chan);
+                if (json_get(ob, oe, "loc", loc, sizeof(loc)))
+                    snprintf(sr->loc, sizeof(sr->loc), "%s", loc);
+                if (json_get(ob, oe, "amp", astr, sizeof(astr)))
+                    sr->amp = strtod(astr, NULL);
+                sr->mag = strtod(mstr, NULL);
+            }
+            p = oe + 1;
+        }
     }
     return 0;
 }
@@ -980,50 +1261,6 @@ int csnhypodbp_manual_state_load(const char *path, CsnhypodbpSolution *out,
     return n;
 }
 
-/* Siembra la cabecera del ARC que recibe el refinador con la solucion BASE
- * (la elegida por el usuario): sin esto, el reajuste interno de csnloc puede
- * mover el epicentro (p.ej. a -56) y NLLoc busca en una banda/grilla que no
- * contiene el evento. Tambien conserva qid/version/manual del evento elegido,
- * para que el candidato refinado siga perteneciendo a esa solucion. */
-static void arc_seed_base(char *arc, const CsnhypodbpSolution *base)
-{
-    int latd, latm, lond, lonm, dep;
-
-    if (!arc || !base) return;
-    if (!(isfinite(base->lat) && isfinite(base->lon) && isfinite(base->depth))) return;
-    if (fabs(base->lat) > 90.0 || fabs(base->lon) > 180.0) return;
-
-    latd = (int)fabs(base->lat);
-    latm = (int)((fabs(base->lat) - latd) * 6000.0 + 0.5);
-    lond = (int)fabs(base->lon);
-    lonm = (int)((fabs(base->lon) - lond) * 6000.0 + 0.5);
-    dep  = (int)(base->depth * 100.0 + 0.5);
-    if (dep > 99999) dep = 99999;
-
-    /* La linea 1 del ARC es de ancho fijo y NO lleva NUL: snprintf escribe el
-       terminador dentro de la linea y el refinador la ve truncada ("header del
-       ARC ilegible"). Se formatea aparte y se copia el ancho exacto. */
-    {
-        char b[32];
-
-        snprintf(b, sizeof(b), "%02d", latd);  memcpy(arc + 16, b, 2);
-        arc[18] = base->lat < 0.0 ? 'S' : 'N';
-        snprintf(b, sizeof(b), "%04d", latm);  memcpy(arc + 19, b, 4);
-        snprintf(b, sizeof(b), "%03d", lond);  memcpy(arc + 23, b, 3);
-        arc[26] = base->lon < 0.0 ? 'W' : 'E';
-        snprintf(b, sizeof(b), "%04d", lonm);  memcpy(arc + 27, b, 4);
-        snprintf(b, sizeof(b), "%05d", dep);   memcpy(arc + 31, b, 5);
-        if (base->qid > 0) {
-            snprintf(b, sizeof(b), "%010d", base->qid);
-            memcpy(arc + EWGUI_ARC_QID_OFF, b, EWGUI_ARC_QID_LEN);
-            snprintf(b, sizeof(b), "%04u", base->version);
-            memcpy(arc + EWGUI_ARC_QVER_OFF, b, EWGUI_ARC_QVER_LEN);
-        }
-    }
-    arc[EWGUI_ARC_MANUAL_OFF] = base->manual ? EWGUI_ARC_MANUAL_CHAR
-                                             : EWGUI_ARC_AUTO_CHAR;
-}
-
 /* ------------------------------------------------------------------ */
 /* Orquestador                                                         */
 /* ------------------------------------------------------------------ */
@@ -1036,6 +1273,247 @@ void csnhypodbp_locate_identity(const CsnhypodbpSolution *base,
     if (!base) return;
     if (out->qid <= 0) out->qid = base->qid;
     if (out->version == 0) out->version = base->version;
+}
+
+int csnhypodbp_locate_run_ex(const CsnhypodbpLocator *list, int nlist,
+                             const char *selected,
+                             const char *ew_params, const char *ew_home,
+                             const char *ew_version, const char *mag_cfg_file,
+                             const int gate_on[4], const double gate_min[4],
+                             const double gate_max[4],
+                             const CsnhypodbpSolution *base,
+                             const CsnhypodbpManualPick *mp, int nmp,
+                             const CsnhypodbpTrace *trace, int ntr,
+                             const CsnhypodbpMagOvrRow *ovr, int novr,
+                             unsigned kind_mask, double fix_depth_km,
+                             int timeout_sec,
+                             CsnhypodbpLocateStageFn on_stage, void *stage_ud,
+                             volatile int *cancel,
+                             CsnhypodbpSolution *out, CsnhypodbpMagOut *mag,
+                             char *err, size_t errlen)
+{
+    char workdir[600] = "", workdir_abs[600] = "";
+    char buf[524288], errbuf[4096], fix_str[32], runerr[256];
+    const CsnhypodbpLocator *csn, *sel;
+    char csn_bin[512], csn_cfg[512], sel_bin[512], sel_cfg[512];
+    int rc, have_workdir = 0, direct = 0;
+    char *arcp;
+
+    if (err && errlen) err[0] = '\0';
+    if (!out || !base) {
+        if (err) snprintf(err, errlen, "argumentos invalidos");
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    if (mag) memset(mag, 0, sizeof(*mag));
+
+    csn = find_locator(list, nlist, "csnloc");
+    sel = find_locator(list, nlist, selected);
+    if (!csn) csn = sel;
+    if (!sel) sel = csn;
+    if (!csn) {
+        if (err) snprintf(err, errlen, "no hay localizadores configurados");
+        return -1;
+    }
+
+    csnhypodbp_locator_resolve(csn, ew_home, ew_version, ew_params,
+                               csn_bin, sizeof(csn_bin), csn_cfg, sizeof(csn_cfg));
+    csnhypodbp_locator_resolve(sel, ew_home, ew_version, ew_params,
+                               sel_bin, sizeof(sel_bin), sel_cfg, sizeof(sel_cfg));
+    direct = (strcmp(sel->name, "csnloc") != 0);
+
+    /* WorkDir aislado SOLO para los motores externos de terceros
+       (Fortran HYPOINVERSE arcIn/arcOut y NonLinLoc obs.nll/OutRoot). */
+    if (direct) {
+        const char *wb;
+
+        snprintf(workdir_abs, sizeof(workdir_abs), "%s/../%s_run_XXXXXX",
+                 ew_params ? ew_params : ".", sel->name);
+        if (!mkdtemp(workdir_abs)) {
+            if (err) snprintf(err, errlen, "no creo el WorkDir de %s", sel->name);
+            goto fail;
+        }
+        have_workdir = 1;
+        wb = strrchr(workdir_abs, '/');
+        wb = wb ? wb + 1 : workdir_abs;
+        snprintf(workdir, sizeof(workdir), "../%s", wb);
+        if (strcmp(sel->name, "nlloc_ring") == 0) {
+            char locdir[700];
+            snprintf(locdir, sizeof(locdir), "%s/loc", workdir_abs);
+            if (mkdir_p(locdir) != 0) {
+                if (err) snprintf(err, errlen, "no creo el OutRoot de %s", sel->name);
+                goto fail;
+            }
+        }
+    }
+
+    {
+        int i, malos = 0;
+        for (i = 0; i < base->npicks; i++) {
+            if (!base->picks[i].sta[0] || !base->picks[i].chan[0] ||
+                !base->picks[i].net[0])
+                malos++;
+        }
+        if (malos) {
+            if (err)
+                snprintf(err, errlen,
+                         "%d de %d picadas sin canal o sin red: el ARC de la solucion base los perdio",
+                         malos, base->npicks);
+            goto fail;
+        }
+    }
+
+    if (direct) {
+        CsnhypodbpSolution seed = *base;
+        seed.nph = seed.npicks;
+        seed.rms = 0.0;
+        seed.gap = 0;
+        if (csnhypodbp_arc_build(&seed, seed.manual, buf, sizeof(buf)) != 0) {
+            if (err) snprintf(err, errlen, "no construyo el ARC desde la solucion");
+            goto fail;
+        }
+    } else {
+        /* csnloc offline por pipes (stdin -> stdout JSONL+ARC, cero archivos en /tmp) */
+        size_t plen = 0;
+        char *picks_mem = format_picks_mem(8, 0, 0, base, mp, nmp, &plen);
+        char *argv_csn[10];
+        int ac = 0;
+
+        if (!picks_mem) {
+            if (err) snprintf(err, errlen, "sin memoria para picadas");
+            goto fail;
+        }
+        argv_csn[ac++] = csn_bin;
+        argv_csn[ac++] = csn_cfg;
+        argv_csn[ac++] = "-";
+        argv_csn[ac++] = "--no-log";
+        argv_csn[ac++] = "--emit-arc";
+        if (fix_depth_km >= 0.0) {
+            snprintf(fix_str, sizeof(fix_str), "%.3f", fix_depth_km);
+            argv_csn[ac++] = "--fixed-depth";
+            argv_csn[ac++] = fix_str;
+        }
+        argv_csn[ac] = NULL;
+
+        rc = run_pipe(ew_params, argv_csn, picks_mem, plen,
+                      buf, sizeof(buf), errbuf, sizeof(errbuf),
+                      timeout_sec, cancel, runerr, sizeof(runerr));
+        free(picks_mem);
+        if (rc == -2 || rc == -3) {
+            if (err) snprintf(err, errlen, "csnloc offline: %s", runerr);
+            goto fail;
+        }
+        if (rc != 0) {
+            if (err) snprintf(err, errlen, "csnloc offline fallo: %s",
+                              errbuf[0] ? errbuf : runerr);
+            goto fail;
+        }
+        {
+            char arc_extracted[65536];
+            if (csnhypodbp_arc_extract(buf, arc_extracted,
+                                       sizeof(arc_extracted)) != 0) {
+                if (err) snprintf(err, errlen, "csnloc no emitio ARC");
+                goto fail;
+            }
+            if (csnhypodbp_parse_solution(arc_extracted, strlen(arc_extracted),
+                                          0, out) != 0) {
+                if (err) snprintf(err, errlen, "no parseo el ARC de csnloc");
+                goto fail;
+            }
+            csnhypodbp_sol_apply_jsonl(out, buf);
+            snprintf(buf, sizeof(buf), "%s", arc_extracted);
+        }
+        csnhypodbp_locate_identity(base, sel, out);
+        if (base->qid > 0) {
+            out->qid = base->qid;
+            out->version = base->version;
+        }
+        if (on_stage) on_stage(out, stage_ud);
+    }
+
+    /* Refinador por pipes (stdin ARC -> stdout ARC, sin event.arc ni <ref>.d temporal) */
+    if (direct) {
+        char *argv_ref[12];
+        char ref_out[65536];
+        int ac = 0;
+
+        argv_ref[ac++] = sel_bin;
+        argv_ref[ac++] = sel_cfg;
+        argv_ref[ac++] = "-";
+        argv_ref[ac++] = "--no-log";
+        if (have_workdir) {
+            argv_ref[ac++] = "--workdir";
+            argv_ref[ac++] = workdir;
+        }
+        if (fix_depth_km >= 0.0) {
+            snprintf(fix_str, sizeof(fix_str), "%.3f", fix_depth_km);
+            argv_ref[ac++] = "--fixed-depth";
+            argv_ref[ac++] = fix_str;
+        }
+        argv_ref[ac] = NULL;
+
+        rc = run_pipe(ew_params, argv_ref, buf, strlen(buf),
+                      ref_out, sizeof(ref_out), errbuf, sizeof(errbuf),
+                      timeout_sec, cancel, runerr, sizeof(runerr));
+        if (rc == -2 || rc == -3) {
+            if (err) snprintf(err, errlen, "%s: %s", sel->name, runerr);
+            goto fail;
+        }
+        if (rc != 0) {
+            if (err) snprintf(err, errlen, "%s fallo: %s", sel->name,
+                              errbuf[0] ? errbuf : runerr);
+            goto fail;
+        }
+        arcp = csnhypodbp_arc_skip_preamble(ref_out);
+        if (!arcp || csnhypodbp_parse_solution(arcp, strlen(arcp), 0, out) != 0) {
+            if (err) {
+                size_t l = 0;
+                snprintf(err, errlen, "%s: ARC invalido (stdout %.120s%s)",
+                         sel->name, ref_out, strlen(ref_out) > 120 ? "..." : "");
+                l = strlen(err);
+                if (errbuf[0] && l + 3 < errlen)
+                    snprintf(err + l, errlen - l, "; stderr: %.180s", errbuf);
+            }
+            goto fail;
+        }
+        csnhypodbp_locate_identity(base, sel, out);
+    }
+
+    /* Magnitud por pipes en memoria (`csnmags --pipe`, cero archivos en /tmp) */
+    if (ntr > 0 && trace && mag) {
+        CsnhypodbpSolution magsol = *out;
+        int i, n = 0;
+        magsol.npicks = 0;
+        for (i = 0; i < base->npicks && n < CSNHYPODBP_MAX_PICKS; i++) {
+            if (base->picks[i].phase != 'P') continue;
+            magsol.picks[n++] = base->picks[i];
+        }
+        magsol.npicks = n;
+        magsol.nph = n;
+        if (n > 0) {
+            (void)csnhypodbp_mag_run_ex(ew_params, ew_home, ew_version,
+                                        mag_cfg_file,
+                                        gate_on, gate_min, gate_max,
+                                        &magsol, trace, ntr, ovr, novr,
+                                        kind_mask, mag, NULL, 0);
+        }
+    }
+
+    if (!g_keep_tmp && have_workdir)
+        rm_tree(workdir_abs);
+    return 0;
+
+fail:
+    if (g_keep_tmp) {
+        if (err && errlen > 0 && have_workdir) {
+            size_t l = strlen(err);
+            if (l < errlen - 1)
+                snprintf(err + l, errlen - l, " [workdir=%s]", workdir_abs);
+        }
+    } else if (have_workdir) {
+        rm_tree(workdir_abs);
+    }
+    return -1;
 }
 
 int csnhypodbp_locate_run(const CsnhypodbpLocator *list, int nlist, const char *selected,
@@ -1051,283 +1529,13 @@ int csnhypodbp_locate_run(const CsnhypodbpLocator *list, int nlist, const char *
                           CsnhypodbpSolution *out, CsnhypodbpMagOut *mag,
                           char *err, size_t errlen)
 {
-    char tmp[512], picks[600], csnlocd[600], arcf[600], hypos[600], tracef[600], magf[600];
-    char ovrf[600], magsd[600], src[600], ref_cfg[600];
-    char workdir[600], workdir_abs[600];
-    char cmd[8192], buf[262144], logbuf[524288], errbuf[4096], errpath[600];
-    char jsonl[65536], runerr[256];
-    const CsnhypodbpLocator *csn, *sel;
-    char csn_bin[512], csn_cfg[512], sel_bin[512], sel_cfg[512], mags_bin[512];
-    int rc, have_workdir = 0, direct = 0;
-    char *arcp;
-
-    if (err && errlen) err[0] = '\0';
-    if (!out || !base) { if (err) snprintf(err, errlen, "argumentos invalidos"); return -1; }
-    memset(out, 0, sizeof(*out));
-    if (mag) memset(mag, 0, sizeof(*mag));
-
-    snprintf(tmp, sizeof(tmp), "%s/csnhypodbp_loc_XXXXXX", (tmp_root && tmp_root[0]) ? tmp_root : "/tmp");
-    if (!mkdtemp(tmp)) { if (err) snprintf(err, errlen, "mkdtemp fallo en %s", tmp); return -1; }
-    snprintf(picks,  sizeof(picks),  "%s/picks.txt", tmp);
-    snprintf(csnlocd,sizeof(csnlocd),"%s/csnloc.d", tmp);
-    snprintf(arcf,   sizeof(arcf),   "%s/event.arc", tmp);
-    snprintf(hypos,  sizeof(hypos),  "%s/hypos.jsonl", tmp);
-    snprintf(tracef,  sizeof(tracef),  "%s/event.traces", tmp);
-    snprintf(magf,   sizeof(magf),   "%s/mags.json", tmp);
-
-    csn = find_locator(list, nlist, "csnloc");
-    sel = find_locator(list, nlist, selected);
-    if (!csn) csn = sel;
-    if (!sel) sel = csn;
-    if (!csn) { if (err) snprintf(err, errlen, "no hay localizadores configurados"); return -1; }
-
-    csnhypodbp_locator_resolve(csn, ew_home, ew_version, ew_params,
-                               csn_bin, sizeof(csn_bin), csn_cfg, sizeof(csn_cfg));
-    csnhypodbp_locator_resolve(sel, ew_home, ew_version, ew_params,
-                               sel_bin, sizeof(sel_bin), sel_cfg, sizeof(sel_cfg));
-    direct = (strcmp(sel->name, "csnloc") != 0);
-    snprintf(mags_bin, sizeof(mags_bin), "%s/%s/bin/csnmags",
-             ew_home ? ew_home : "", ew_version ? ew_version : "");
-
-    /* WorkDir propio del refinador. Va como HERMANO de `params` para que las
-       rutas relativas del .hyp (`../params/...`) sigan resolviendo, pero sin
-       compartir `obs.nll`/`nll_ring.in`/`arcIn` con el demonio del mismo nombre
-       (el modo offline y el daemon usan nombres fijos dentro de WorkDir). */
-    if (strcmp(sel->name, "csnloc") != 0) {
-        const char *wb;
-
-        snprintf(workdir_abs, sizeof(workdir_abs), "%s/../%s_run_XXXXXX",
-                 ew_params ? ew_params : ".", sel->name);
-        if (!mkdtemp(workdir_abs)) {
-            if (err) snprintf(err, errlen, "no creo el WorkDir de %s", sel->name);
-            goto fail;
-        }
-        have_workdir = 1;
-        wb = strrchr(workdir_abs, '/');
-        wb = wb ? wb + 1 : workdir_abs;
-        snprintf(workdir, sizeof(workdir), "../%s", wb);
-        /* `nlloc_ring.d` usa `OutRoot loc/ev`: el `loc/` debe existir en el
-           WorkDir o NLLoc no escribe el `.sum.grid0.loc.arc` y el refinador
-           devuelve "ARC de salida vacio". El WorkDir del demonio ya lo tiene. */
-        if (strcmp(sel->name, "nlloc_ring") == 0) {
-            char locdir[700];
-
-            snprintf(locdir, sizeof(locdir), "%s/loc", workdir_abs);
-            if (mkdir_p(locdir) != 0) {
-                if (err) snprintf(err, errlen, "no creo el OutRoot de %s", sel->name);
-                goto fail;
-            }
-        }
-    }
-
-    if (direct) {
-        CsnhypodbpSolution seed = *base;
-        int i, malos = 0;
-
-        for (i = 0; i < base->npicks; i++)
-            if (!base->picks[i].sta[0] || !base->picks[i].chan[0] ||
-                !base->picks[i].net[0]) malos++;
-        if (malos) {
-            if (err) snprintf(err, errlen,
-                              "%d de %d picadas sin canal o sin red: el ARC de la solucion base los perdio",
-                              malos, base->npicks);
-            goto fail;
-        }
-        seed.nph = seed.npicks;
-        seed.rms = 0.0;
-        seed.gap = 0;
-        if (csnhypodbp_arc_build(&seed, seed.manual, buf, sizeof(buf)) != 0) {
-            if (err) snprintf(err, errlen, "no construyo el ARC desde la solucion");
-            goto fail;
-        }
-        goto have_arc;
-    }
-
-    /* 1) picks (con SCNL completo: sin canal NI red HYPOINVERSE rechaza TODAS
-       las fases por STA+NET+COMP3+LOC y el OBS de NLLoc queda con 13 campos) */
-    {
-        int i, malos = 0;
-        for (i = 0; i < base->npicks; i++) {
-            if (!base->picks[i].sta[0] || !base->picks[i].chan[0] ||
-                !base->picks[i].net[0]) malos++;
-        }
-        if (malos) {
-            if (err) snprintf(err, errlen,
-                              "%d de %d picadas sin canal o sin red: el ARC de la solucion base los perdio",
-                              malos, base->npicks);
-            goto fail;
-        }
-    }
-    csnhypodbp_picks_write(picks, 8, 0, 0, base, mp, nmp);
-
-    /* 2) temp csnloc.d con DumpHypo 1 (+ FixedDepthKm) + 3) csnloc offline */
-    if (write_csnloc_cfg(csn_cfg, csnlocd, fix_depth_km) != 0) {
-        if (err) snprintf(err, errlen, "no leo config de csnloc <%s>", csn_cfg);
-        return -1;
-    }
-    snprintf(cmd, sizeof(cmd),
-             "cd '%s' && EW_LOG='%s' '%s' '%s' '%s' 2>'%s/csnloc.err'",
-             ew_params, tmp, csn_bin, csnlocd, picks, tmp);
-    rc = run_capture(cmd, buf, sizeof(buf), timeout_sec, cancel,
-                     runerr, sizeof(runerr));
-    if (rc == -2 || rc == -3) {
-        if (err) snprintf(err, errlen, "csnloc offline: %s", runerr);
-        goto fail;
-    }
-    if (rc != 0) {
-        snprintf(errpath, sizeof(errpath), "%s/csnloc.err", tmp);
-        read_file(errpath, errbuf, sizeof(errbuf));
-        if (err) snprintf(err, errlen, "csnloc offline fallo: %s", errbuf);
-        goto fail;
-    }
-    /* El stdout de csnloc es su JSONL (residual por fase); el ARC del log no
-       lo trae. Se guarda antes de reutilizar `buf` para el ARC. */
-    snprintf(jsonl, sizeof(jsonl), "%s", buf);
-
-    /* ARC del log */
-    read_logs(tmp, logbuf, sizeof(logbuf));
-    if (csnhypodbp_arc_extract(logbuf, buf, sizeof(buf)) != 0) {
-        if (err) snprintf(err, errlen, "csnloc no emitio ARC (revisa DumpHypo/grids)");
-        goto fail;
-    }
-    if (csnhypodbp_parse_solution(buf, strlen(buf), 0, out) != 0) {
-        if (err) snprintf(err, errlen, "no parseo el ARC de csnloc");
-        goto fail;
-    }
-    /* Residuales de csnloc: solo su JSONL los trae (el ARC va en blanco). */
-    csnhypodbp_sol_apply_jsonl(out, jsonl);
-    /* El candidato sigue perteneciendo al evento elegido, no al qid local que
-       inventa csnloc offline al reasociar las picadas. El `mod` viaja en el
-       logo del anillo, no en el ARC: se fija desde el localizador elegido. */
-    csnhypodbp_locate_identity(base, sel, out);
-    if (base->qid > 0) {
-        out->qid = base->qid;
-        out->version = base->version;
-    }
-
-    /* Candidato provisional para la UI: csnloc ya termino; el refinador sigue. */
-    if (on_stage) on_stage(out, stage_ud);
-
-have_arc:
-    /* 4) refinador (si el elegido no es csnloc) */
-    if (strcmp(sel->name, "csnloc") != 0) {
-        FILE *af;
-
-        /* cfg SIEMPRE temporal: WorkDir propio (siempre) + FixedDepthKm (si se
-           pidio). El WorkDir del .d original queda para el demonio. */
-        snprintf(ref_cfg, sizeof(ref_cfg), "%s/%s.d", tmp, sel->name);
-        if (csnhypodbp_cfg_with_refiner_opts(sel_cfg, ref_cfg,
-                                            have_workdir ? workdir : NULL,
-                                            fix_depth_km) != 0) {
-            if (err) snprintf(err, errlen, "no leo config de %s <%s>", sel->name, sel_cfg);
-            goto fail;
-        }
-
-        /* csnloc: el refinador arranca desde la solucion elegida y conserva
-         * las fases asociadas. Directo: el ARC ya se construyo con la solucion
-         * actual y todas las picadas; no se re-siembra. */
-        if (!direct) arc_seed_base(buf, base);
-        af = fopen(arcf, "w");
-        if (!af) { if (err) snprintf(err, errlen, "no escribo el ARC"); goto fail; }
-        fputs(buf, af); fclose(af);
-        snprintf(cmd, sizeof(cmd),
-                 "cd '%s' && EW_LOG='%s' '%s' '%s' '%s' 2>'%s/ref.err'",
-                 ew_params, tmp, sel_bin, ref_cfg, arcf, tmp);
-        rc = run_capture(cmd, buf, sizeof(buf), timeout_sec, cancel,
-                         runerr, sizeof(runerr));
-        if (rc == -2 || rc == -3) {
-            if (err) snprintf(err, errlen, "%s: %s", sel->name, runerr);
-            goto fail;
-        }
-        if (rc != 0) {
-            snprintf(errpath, sizeof(errpath), "%s/ref.err", tmp);
-            read_file(errpath, errbuf, sizeof(errbuf));
-            if (err) snprintf(err, errlen, "%s fallo: %s", sel->name, errbuf);
-            goto fail;
-        }
-        /* Algunos refinadores escriben su chachara antes del ARC en stdout. */
-        arcp = csnhypodbp_arc_skip_preamble(buf);
-        if (!arcp || csnhypodbp_parse_solution(arcp, strlen(arcp), 0, out) != 0) {
-            snprintf(errpath, sizeof(errpath), "%s/ref.err", tmp);
-            read_file(errpath, errbuf, sizeof(errbuf));
-            if (err) {
-                size_t l = 0;
-
-                snprintf(err, errlen, "%s: ARC invalido (stdout %.120s%s)",
-                         sel->name, buf,
-                         strlen(buf) > 120 ? "..." : "");
-                l = strlen(err);
-                if (errbuf[0] && l + 3 < errlen)
-                    snprintf(err + l, errlen - l, "; stderr: %.180s", errbuf);
-            }
-            goto fail;
-        }
-        /* El refinador puede devolver qid/version=0: la candidata sigue siendo
-         * del evento elegido. El mod es el resuelto para el refinador. */
-        csnhypodbp_locate_identity(base, sel, out);
-    }
-
-    /* 5) magnitud offline (hypos + trace -> csnmags), con las ventanas ajustadas a
-       mano por estacion si las hay: es la misma ruta que usa `calculate`. */
-    if (ntr > 0 && trace) {
-        CsnhypodbpMagOvrRow rows[CSNHYPODBP_MAGMARKS_MAX];
-        int nrows = 0;
-
-        /* Magnitudes: origen refinado + P efectivas elegidas en la tabla
-           (incluye manuales y teoricas). No se usan las S ni out->picks: la
-           ventana de csnmags se ancla en la fase y solo la P define el ancla. */
-        csnhypodbp_hypos_write_mag(hypos, out, base, trace, ntr);
-        csnhypodbp_trace_write(tracef, trace, ntr);
-        snprintf(ovrf,  sizeof(ovrf),  "%s/winovr.txt", tmp);
-        snprintf(magsd, sizeof(magsd), "%s/csnmags.d", tmp);
-        snprintf(src,   sizeof(src),   "%s/csnmags.d", ew_params);
-        if (ovr && novr > 0) {
-            nrows = mag_ovr_filtered(ovr, novr, kind_mask, rows, CSNHYPODBP_MAGMARKS_MAX);
-            if (csnhypodbp_mag_ovr_write(ovrf, rows, nrows) < 0) nrows = 0;
-        }
-        if (mag_cfg_with_overrides(src, magsd, nrows > 0 ? ovrf : NULL) == 0) {
-            snprintf(cmd, sizeof(cmd),
-                     "cd '%s' && '%s' '%s' '%s' '%s' --out '%s' 2>'%s/mags.err'",
-                     ew_params, mags_bin, magsd, hypos, tracef, magf, tmp);
-        } else {
-            snprintf(cmd, sizeof(cmd),
-                     "cd '%s' && '%s' '%s/csnmags.d' '%s' '%s' --out '%s' 2>'%s/mags.err'",
-                     ew_params, mags_bin, ew_params, hypos, tracef, magf, tmp);
-        }
-        /* Sin el timeout del refinador: Ms puede necesitar su ventana completa
-           (MagFetchSeconds) y no debe morir por LocatorTimeoutSec. */
-        run_capture(cmd, NULL, 0, 0, NULL, runerr, sizeof(runerr));
-        if (read_file(magf, buf, sizeof(buf)) == 0)
-            csnhypodbp_mag_parse(buf, mag);
-    }
-
-    if (!g_keep_tmp) {
-        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmp);
-        system(cmd);
-        if (have_workdir) {
-            snprintf(cmd, sizeof(cmd), "rm -rf '%s'", workdir_abs);
-            system(cmd);
-        }
-    }
-    return 0;
-
-fail:
-    if (g_keep_tmp) {
-        /* Las rutas viajan en el mensaje: la GUI las loguea con logit. */
-        if (err && errlen > 0) {
-            size_t l = strlen(err);
-            if (l < errlen - 1) snprintf(err + l, errlen - l, " [tmp=%s]", tmp);
-            l = strlen(err);
-            if (have_workdir && l < errlen - 1)
-                snprintf(err + l, errlen - l, " [workdir=%s]", workdir_abs);
-        }
-    } else {
-        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmp);
-        system(cmd);
-        if (have_workdir) {
-            snprintf(cmd, sizeof(cmd), "rm -rf '%s'", workdir_abs);
-            system(cmd);
-        }
-    }
-    return -1;
+    (void)tmp_root;
+    return csnhypodbp_locate_run_ex(list, nlist, selected,
+                                    ew_params, ew_home, ew_version, NULL,
+                                    NULL, NULL, NULL,
+                                    base, mp, nmp, trace, ntr,
+                                    ovr, novr, kind_mask,
+                                    fix_depth_km, timeout_sec,
+                                    on_stage, stage_ud, cancel,
+                                    out, mag, err, errlen);
 }

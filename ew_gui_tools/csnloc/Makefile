@@ -14,7 +14,7 @@ LIBS = -lm -lpthread
 
 OBJS = csnloc.o pick_scln.o pick_buffer.o stations.o ttmodel.o grid.o \
        gridset.o backprojection.o dbscan.o refine.o hypo_out.o \
-       event_registry.o state.o \
+       event_registry.o \
        ../csnhypodbp/csnhypodbp_locator.o
 
 ../csnhypodbp/csnhypodbp_locator.o: ../csnhypodbp/csnhypodbp_locator.c \
@@ -64,10 +64,10 @@ TESTS = test/test_pick_parse test/test_repick test/test_tt \
         test/test_two_events test/test_grid_parse test/test_gridset_load \
         test/test_precompute_equiv test/test_grid_activation \
         test/test_nested_dedup test/test_event_version test/test_phase_prune \
-        test/test_event_ttl test/test_state_recover test/test_event_id \
+        test/test_event_ttl test/test_event_id \
         test/test_renucleate test/test_refine_depth test/test_pick_s \
         test/test_repick_phase test/test_pick_origin test/test_event_manual \
-        test/test_state_manual test/test_grid_force_depth test/test_trigger_gate \
+        test/test_grid_force_depth test/test_trigger_gate \
         test/test_emit_gate test/test_live_refine
 
 test: $(TESTS)
@@ -106,7 +106,6 @@ check: $(TESTS) ttpred iasp91.tbl iasp91.hed
 	@echo "=== test_event_version ===";    ./test/test_event_version
 	@echo "=== test_phase_prune ===";      ./test/test_phase_prune
 	@echo "=== test_event_ttl ===";        ./test/test_event_ttl
-	@echo "=== test_state_recover ===";    ./test/test_state_recover
 	@echo "=== test_event_id ===";         ./test/test_event_id
 	@echo "=== test_renucleate ===";       ./test/test_renucleate
 	@echo "=== test_trigger_gate ===";     ./test/test_trigger_gate
@@ -117,7 +116,6 @@ check: $(TESTS) ttpred iasp91.tbl iasp91.hed
 	@echo "=== test_repick_phase ===";     ./test/test_repick_phase
 	@echo "=== test_pick_origin ===";      ./test/test_pick_origin
 	@echo "=== test_event_manual ===";     ./test/test_event_manual
-	@echo "=== test_state_manual ===";     ./test/test_state_manual
 	@echo "TODOS LOS TESTS OK"
 
 test/test_pick_parse: test/test_pick_parse.c pick_scln.o
@@ -232,14 +230,8 @@ test/test_phase_prune: test/test_phase_prune.c $(EVREG_DEPS)
 test/test_event_ttl: test/test_event_ttl.c $(EVREG_DEPS)
 	$(CC) $(CFLAGS) -o $@ test/test_event_ttl.c $(EVREG_DEPS) $(LIBS)
 
-test/test_state_recover: test/test_state_recover.c state.o $(EVREG_DEPS)
-	$(CC) $(CFLAGS) -o $@ test/test_state_recover.c state.o $(EVREG_DEPS) $(LIBS)
-
 test/test_event_manual: test/test_event_manual.c $(EVREG_DEPS)
 	$(CC) $(CFLAGS) -o $@ test/test_event_manual.c $(EVREG_DEPS) $(LIBS)
-
-test/test_state_manual: test/test_state_manual.c state.o $(EVREG_DEPS)
-	$(CC) $(CFLAGS) -o $@ test/test_state_manual.c state.o $(EVREG_DEPS) $(LIBS)
 
 test/test_event_id: test/test_event_id.c
 	$(CC) $(CFLAGS) -o $@ test/test_event_id.c $(LIBS)
@@ -263,7 +255,7 @@ asan-csnloc:
 	      -I../csnhypodbp -D_LINUX -D_REENTRANT \
 	      -o csnloc_asan csnloc.c pick_scln.c pick_buffer.c stations.c \
 	      ttmodel.c grid.c gridset.c backprojection.c dbscan.c refine.c \
-	      hypo_out.c event_registry.c state.c taulib_csnloc.c \
+	      hypo_out.c event_registry.c taulib_csnloc.c \
 	      ../csnhypodbp/csnhypodbp_locator.c $(EWLIBS) $(LIBS)
 	cd $(EW_PARAMS) && ASAN_OPTIONS=detect_leaks=0 $(CURDIR)/csnloc_asan csnloc.d $(PICKS)
 

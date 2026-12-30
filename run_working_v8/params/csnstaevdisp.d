@@ -1,10 +1,9 @@
-# Configuracion de csnstaevdisp (Visor de Estaciones y Eventos)
+# Configuracion de csnstaevdisp (Visor de Estaciones y Eventos; BD en hypodb.d)
 MyModuleId      MOD_STAEVDISP
 RingName        HYPO_RING
 HeartBeatInt    30
 LogFile         1
 StaFile         estaciones_107.txt
-DbEnvFile       db.env
 MapImageFile    world_map.jpg
 StationSize     15
 

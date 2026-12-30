@@ -19,15 +19,24 @@ EwOverlay *crv_overlays_load(const CrvConfig *cfg, FILE *err);
 /* --- Base hipocentral (crv_db.c) ----------------------------------------- */
 
 typedef struct {
-    EwGuiDb *db;
-    int      ok;
-    char     error[256];   /* "" si todo bien */
+    EwGuiDb      *db;
+    EwGuiDbConfig dc;
+    int           have_cfg;
+    int           ok;
+    int           listening;
+    char          watermark[64];
+    time_t        last_wm_check;
+    char          last_event_id[64];
+    char          error[256];   /* "" si todo bien */
 } CrvDb;
 
 int  crv_db_open(CrvDb *d, const char *envfile);
 void crv_db_close(CrvDb *d);
 /* Llena `snap` con la solucion mas reciente de la BD. 1 = puso datos. */
 int  crv_db_seed(CrvDb *d, int hours, CrvSnapshot *snap);
+/* Sincroniza en vivo desde PostgreSQL (LISTEN/NOTIFY + watermark 2 s +
+ * reconexion). Devuelve flags CRV_CHANGED_*. */
+int  crv_db_poll_and_sync(CrvDb *d, int hours, time_t now, CrvSnapshot *snap);
 
 /* --- Dibujo (crv_map.c) -------------------------------------------------- */
 

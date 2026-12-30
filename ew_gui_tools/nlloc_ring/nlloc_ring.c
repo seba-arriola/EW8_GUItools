@@ -87,6 +87,7 @@ static int    EngineTimeoutSec     = 120;
 static double ObsSigmaP            = 0.10;
 static double ObsSigmaS            = 0.20;
 static int    g_offline_mode       = 0;
+static int    g_offline_stdin      = 0;
 static time_t g_last_beat          = 0;
 static long   g_last_dt_ms         = 0;
 static StationList LiveStations;
@@ -912,7 +913,7 @@ static int locate_arc(const char *arc_in, int in_len, char *arc_out, int *out_le
         return -1;
     }
 
-    if (g_offline_mode) {
+    if (g_offline_stdin) {
         int pid_i = (int)getpid();
         snprintf(obs, sizeof(obs), "obs.%d.nll", pid_i);
         snprintf(ctl, sizeof(ctl), "nll_ring.%d.in", pid_i);
@@ -926,7 +927,7 @@ static int locate_arc(const char *arc_in, int in_len, char *arc_out, int *out_le
 
     nph = write_obs(arc_in, in_len, obs);
     if (nph <= 0 || (MinPhases > 0 && nph < MinPhases)) {
-        if (g_offline_mode) remove(obs);
+        if (g_offline_stdin) remove(obs);
         if (nph <= 0)
             ARC_WHY("0 fases utiles en el ARC");
         else
@@ -938,7 +939,7 @@ static int locate_arc(const char *arc_in, int in_len, char *arc_out, int *out_le
     if (build_control(tmpl, ctl, obs, ttroot, outroot_eff, lat, lon, z,
                       why, whyn) != 0) {
         logit("et", "nlloc_ring: %s\n", (why && why[0]) ? why : "error en plantilla");
-        if (g_offline_mode) { remove(obs); remove(ctl); }
+        if (g_offline_stdin) { remove(obs); remove(ctl); }
         return -1;
     }
 
@@ -954,7 +955,7 @@ static int locate_arc(const char *arc_in, int in_len, char *arc_out, int *out_le
         pid_t pid = fork();
         int   wstatus = 0;
         if (pid < 0) {
-            if (g_offline_mode) { remove(obs); remove(ctl); }
+            if (g_offline_stdin) { remove(obs); remove(ctl); }
             ARC_WHY("fork fallo");
             logit("et", "nlloc_ring: fork fallo\n");
             return -1;
@@ -973,7 +974,7 @@ static int locate_arc(const char *arc_in, int in_len, char *arc_out, int *out_le
             if (w == pid) break;
             if (w < 0) {
                 if (errno == EINTR) continue;
-                if (g_offline_mode) { remove(obs); remove(ctl); remove(arcname); }
+                if (g_offline_stdin) { remove(obs); remove(ctl); remove(arcname); }
                 ARC_WHY("waitpid fallo");
                 logit("et", "nlloc_ring: waitpid fallo\n");
                 return -1;
@@ -987,7 +988,7 @@ static int locate_arc(const char *arc_in, int in_len, char *arc_out, int *out_le
                 monotonic_ms() - t0_ms > (long)EngineTimeoutSec * 1000L) {
                 kill(pid, SIGKILL);
                 (void)waitpid(pid, &wstatus, 0);
-                if (g_offline_mode) { remove(obs); remove(ctl); remove(arcname); }
+                if (g_offline_stdin) { remove(obs); remove(ctl); remove(arcname); }
                 ARC_WHY("timeout del motor (%d s)", EngineTimeoutSec);
                 logit("et", "nlloc_ring: timeout de NLLoc (%d s); evento descartado\n",
                       EngineTimeoutSec);
@@ -998,7 +999,7 @@ static int locate_arc(const char *arc_in, int in_len, char *arc_out, int *out_le
         g_last_dt_ms = monotonic_ms() - t0_ms;
 
         if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
-            if (g_offline_mode) { remove(obs); remove(ctl); remove(arcname); }
+            if (g_offline_stdin) { remove(obs); remove(ctl); remove(arcname); }
             if (WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 3) {
                 ARC_WHY("NLLoc marco la solucion como ABORTED/REJECTED");
                 if (Debug >= 1)
@@ -1019,7 +1020,7 @@ static int locate_arc(const char *arc_in, int in_len, char *arc_out, int *out_le
 
     fp = fopen(arcname, "r");
     if (!fp) {
-        if (g_offline_mode) { remove(obs); remove(ctl); }
+        if (g_offline_stdin) { remove(obs); remove(ctl); }
         ARC_WHY("NLLoc no escribio el ARC de salida <%s>", arcname);
         if (Debug >= 1) logit("t", "nlloc_ring: sin ARC de salida <%s>\n", arcname);
         return -1;
@@ -1027,13 +1028,13 @@ static int locate_arc(const char *arc_in, int in_len, char *arc_out, int *out_le
     nllarc = (char *)malloc(MAX_ARC);
     if (!nllarc) {
         fclose(fp);
-        if (g_offline_mode) { remove(obs); remove(ctl); remove(arcname); }
+        if (g_offline_stdin) { remove(obs); remove(ctl); remove(arcname); }
         ARC_WHY("sin memoria");
         return -1;
     }
     n = fread(nllarc, 1, MAX_ARC - 1, fp);
     fclose(fp);
-    if (g_offline_mode) {
+    if (g_offline_stdin) {
         remove(obs);
         remove(ctl);
         remove(arcname);
@@ -1253,8 +1254,26 @@ int main(int argc, char **argv)
     unsigned char msg[MAX_MSG];
     pid_t        MyPid = getpid();
 
-    if (argc < 2 || argc > 3) { fprintf(stderr, "Uso: nlloc_ring <config.d> [arcfile]\n"); return 1; }
+    if (argc < 2) {
+        fprintf(stderr, "Uso: nlloc_ring <config.d> [arcfile|- [--workdir <dir>] [--fixed-depth <km>] [--no-log]]\n");
+        return 1;
+    }
     if (read_config(argv[1]) != 0) return 1;
+    if (argc >= 3) {
+        int ai;
+        for (ai = 3; ai < argc; ai++) {
+            if (strcmp(argv[ai], "--workdir") == 0 && ai + 1 < argc) {
+                snprintf(WorkDir, sizeof(WorkDir), "%s", argv[++ai]);
+            } else if (strcmp(argv[ai], "--fixed-depth") == 0 && ai + 1 < argc) {
+                FixedDepthKm = atof(argv[++ai]);
+            } else if (strcmp(argv[ai], "--no-log") == 0) {
+                LogFile = 0;
+            } else {
+                fprintf(stderr, "nlloc_ring: opcion offline desconocida <%s>\n", argv[ai]);
+                return 1;
+            }
+        }
+    }
     {
         CsnhypodbpLocator locs[8];
         int n = 0;
@@ -1305,15 +1324,21 @@ int main(int argc, char **argv)
 
     logit_init(argv[1], 0, 256, LogFile);
 
-    /* Modo offline: nlloc_ring <config.d> <arcfile> -> ARC refinado a stdout. */
-    if (argc == 3) {
-        FILE *fp = fopen(argv[2], "r");
+    /* Modo offline: nlloc_ring <config.d> <arcfile|-> -> ARC refinado a stdout. */
+    if (argc >= 3) {
+        int   is_stdin = (strcmp(argv[2], "-") == 0);
+        FILE *fp = is_stdin ? stdin : fopen(argv[2], "r");
         char  in[MAX_ARC], out[MAX_ARC], why[512] = "";
-        int   n, on = 0;
+        int   n = 0, on = 0;
         if (!fp) { fprintf(stderr, "nlloc_ring: no se pudo abrir %s\n", argv[2]); return 1; }
         g_offline_mode = 1;
-        n = (int)fread(in, 1, sizeof(in) - 1, fp);
-        fclose(fp);
+        g_offline_stdin = is_stdin;
+        while (n < (int)sizeof(in) - 1) {
+            size_t r = fread(in + n, 1, sizeof(in) - 1 - (size_t)n, fp);
+            if (r == 0) break;
+            n += (int)r;
+        }
+        if (!is_stdin) fclose(fp);
         in[n] = '\0';
         if (locate_arc(in, n, out, &on, why, sizeof(why)) == 0 && on > 0) {
             on = arc_rewrite_id(out, on, in, n);

@@ -102,9 +102,5 @@ PublishRing      1
 PublishPhases    PS
 PublishMaxWeight 3
 
-PickOutFile   ../pickml/eqt.jsonl
-PicksOutFile  ../pickml/eqt.picks.txt
-RunMetaFile   ../pickml/eqt.meta.json
-
 PReportChan   Z
 SReportChan   N

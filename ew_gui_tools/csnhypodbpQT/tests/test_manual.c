@@ -88,70 +88,44 @@ int main(void)
     CK(bpq_manual_set("", "HHZ", 'P', 1.0) == -1);
     CK(bpq_manual_count() == 2);
 
-    /* --- 3. persistencia --------------------------------------------------- */
-    CK(bpq_manual_save(path, "933600024:0:1") == 0);
-    bpq_manual_clear();
+    /* --- 3. overlay en RAM por evento (sin archivos .picks en disco) ------- */
+    bpq_manual_reset_all();
+    CK(bpq_manual_select_event("933600024:1700000000.000000") == 0);
+    CK(bpq_manual_set("PB16", "HHZ", 'S', 1003.25) == 0);
+    CK(bpq_manual_set("PB12", "HHZ", 'P', 1001.50) == 0);
+    CK(bpq_manual_count() == 2);
+
+    /* Cambiar a otro evento guarda el borrador anterior en RAM y arranca vacio. */
+    CK(bpq_manual_select_event("111:1700000500.000000") == 0);
     CK(bpq_manual_count() == 0);
-    CK(bpq_manual_load(path, "933600024:0:1") == 1);
+    CK(bpq_manual_set("PB01", "HHZ", 'P', 2005.50) == 0);
+    CK(bpq_manual_count() == 1);
+
+    /* Volver al primer evento restaura sus 2 picadas intactas desde RAM. */
+    CK(bpq_manual_select_event("933600024:1700000000.000000") == 1);
     CK(bpq_manual_count() == 2);
     {
         int n = bpq_manual_list(v, CSNHYPODBP_MANUAL_MAX);
         const CsnhypodbpManualPick *s = find(v, n, "PB16", 'S');
 
         CK(s != NULL);
-        CK(s && fabs(s->t - 1003.25) < 1e-5);   /* 6 decimales en el archivo */
+        CK(s && fabs(s->t - 1003.25) < 1e-6);
         CK(s && strcmp(s->chan, "HHZ") == 0);
     }
 
-    /* Otro evento: el load devuelve -1 y NO toca la lista; el llamador limpia
-     * al cambiar de evento (asi una recarga por cambio de solucion no borra). */
-    CK(bpq_manual_load(path, "111:0:1") == -1);
+    /* Claves invalidas (-2) no alteran la lista activa. */
+    CK(bpq_manual_select_event(NULL) == -2);
     CK(bpq_manual_count() == 2);
-    /* Sin clave: argumentos invalidos (-2) y la lista queda intacta. */
-    CK(bpq_manual_load(path, NULL) == -2);
-    CK(bpq_manual_count() == 2);
-    CK(bpq_manual_load(path, "") == -2);
+    CK(bpq_manual_select_event("") == -2);
     CK(bpq_manual_count() == 2);
 
-    /* Archivo ausente: overlay vacio y 0 (no es error). */
-    bpq_manual_clear();
-    CK(bpq_manual_load("/tmp/bpq_no_existe_12345.txt", "k") == 0);
+    /* Confirmar descarta solo el borrador del evento confirmado. */
+    bpq_manual_drop_event("933600024:1700000000.000000");
     CK(bpq_manual_count() == 0);
-
-    /* Lineas basura y fase invalida se ignoran. */
-    {
-        FILE *f = fopen(path, "w");
-
-        CK(f != NULL);
-        if (f) {
-            fprintf(f, "# csnhypodbpQT manual picks v2 K1\n");
-            fprintf(f, "basura\n");
-            fprintf(f, "PB01 HHZ X 5.0\n");
-            fprintf(f, "PB01 HHZ P 7.5\n");
-            fclose(f);
-        }
-        CK(bpq_manual_load(path, "K1") == 1);
-        CK(bpq_manual_count() == 1);
-        {
-            int n = bpq_manual_list(v, CSNHYPODBP_MANUAL_MAX);
-
-            CK(find(v, n, "PB01", 'P') != NULL);
-        }
-    }
-    /* Formato v1 (sin clave en el encabezado): se acepta. */
-    {
-        FILE *f = fopen(path, "w");
-
-        CK(f != NULL);
-        if (f) {
-            fprintf(f, "# csnhypodbpQT manual picks v1\n");
-            fprintf(f, "PB02 HHZ S 9.5\n");
-            fclose(f);
-        }
-        CK(bpq_manual_load(path, "cualquiera") == 1);
-        CK(bpq_manual_count() == 1);
-    }
-    bpq_manual_clear();
+    CK(bpq_manual_select_event("111:1700000500.000000") == 1);
+    CK(bpq_manual_count() == 1);
+    bpq_manual_reset_all();
+    CK(bpq_manual_count() == 0);
 
     /* --- 4. zoom/paneo de las trazas --------------------------------------- */
     {

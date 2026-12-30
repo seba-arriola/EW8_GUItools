@@ -289,9 +289,22 @@ hace **`csnloc`** localmente.
     `locator`, que sólo aporta `live_usage`/`time_recalc_live`/`N_retry`);
     `magnitude.calculation_method` copia el `algorithm` del mensaje (`CSNNet` automática, `CSNMan`
     ajustada a mano). `TYPE_MAGNITUDE` → `magnitude` + `station_magnitude` (por estación).
-    Credenciales en `run_working_v8/params/db.env` (`DbEnvFile`). Mapeo campo a campo (ida y vuelta)
-    y contrato de orden de las tablas: `docs/DATA-MAPPING.md`; lo que falta decidir:
-    `docs/DATA-MAPPING-PENDIENTES.md`. Ver también `docs/HYPODB.md` y `db/README.md`.
+    Credenciales y política de escritura centralizadas en **`run_working_v8/params/hypodb.d`**
+    (`DbHost`, `DbPort`, `DbName`, `DbUser`, `DbPassword`, `IngestLocalSolutions 1|0`), compartidas
+    por todos los módulos vía `ewguidb_config_load` (`common`) sin requerir `DbEnvFile` en otros
+    `.d` (con precedencia de `DB_*` / `INGEST_LOCAL_SOLUTIONS` en el entorno). Con
+    `IngestLocalSolutions 1` (servidor principal) `hypodb_ingest` escribe todas las soluciones y
+    magnitudes automáticas locales y emite `NOTIFY ew_hypodb_events`; con `IngestLocalSolutions 0`
+    (estaciones de trabajo de analistas) no se envían soluciones automáticas locales a PostgreSQL y
+    solo se leen eventos desde la BD y se escriben directamente las soluciones confirmadas a mano
+    con **`Confirm`** desde `csnhypodbpQT` (`bpq_db_confirm`). Las GUIs Qt6 (`csnhypodbpQT`,
+    `csnrvQT`, `csnstaevdispQT`) leen y sincronizan eventos/orígenes/magnitudes exclusivamente
+    desde PostgreSQL (`LISTEN/NOTIFY` + marca MD5 + reconexión TCP), eliminando archivos de estado
+    en texto (`csnloc.events`, `.picks`) y archivos temporales `/tmp` entre la GUI y
+    `csnloc`/`csnmags`/wrappers de refinamiento (comunicados por pipes y trazas en memoria).
+    Mapeo campo a campo (ida y vuelta) y contrato de orden de las tablas: `docs/DATA-MAPPING.md`;
+    lo que falta decidir: `docs/DATA-MAPPING-PENDIENTES.md`. Ver también `docs/HYPODB.md` y
+    `db/README.md`.
   - `csnloc/`: módulo nativo (C) **asociador**. Entrada `PICK_RING` (`TYPE_PICK_SCNL`), salida `HYPO_RING` (`TYPE_HYP2000ARC`): emite **una sola** primera solución por evento y no versiona; los locators con `live_usage=1` son los que recalculan con todos los picks. La identidad de evento usa un **ancla congelada** (`t0/lat/lon` de la primera detección) y es el mismo evento si cae en `EventMatchTimeSec`/`EventMatchDistKm` (o una ventana que crece con `EventMatchVelocityKmS`) **o** si comparte `EventMatchSharedPicks` picadas (`3`, criterio de `scevent`: el ancla preliminar puede estar a 200 km y ser el mismo sismo); `MinPPhases`, `MaxAssocDistKm` y `MaxGapDeg` (`360`, medido sobre la BD: el RMS no empeora hasta ahí y la red es lineal) son las puertas del gatillo (0 = off). La emisión se **retiene** hasta que la solución es publicable (`MinEmitPhases` `5` = 1 grado de libertad) y una corrección solo se emite con `EmitImproveMinPicks` fases más y el mismo `qid`. Config `csnloc.d` con **grillas anidadas** (global/regional/local, cada una en un archivo `.grid`; ver `csnloc/README.md`); tests con `make check` (unitarios, incluye grillas y `test_trigger_gate`) y `make check-offline` (modo offline determinista). Además del modo anillo admite un **modo offline** `csnloc <csnloc.d> <picksfile>` (reloj virtual, un JSON por evento). Ver `csnloc/README.md`.
   - `pickS/`: picker nativo (C) de **onda S**. Lee ondas `TYPE_TRACEBUF2` de
     `SLINK_RING` (horizontales `HH?`/`BH?`) y picks P de `LEGACY_PICK_RING`, y

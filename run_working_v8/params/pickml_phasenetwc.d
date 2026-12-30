@@ -69,9 +69,5 @@ PublishRing      1
 PublishPhases    PS
 PublishMaxWeight 0
 
-PickOutFile   ../pickml/phasenetwc.jsonl
-PicksOutFile  ../pickml/phasenetwc.picks.txt
-RunMetaFile   ../pickml/phasenetwc.meta.json
-
 PReportChan   Z
 SReportChan   N

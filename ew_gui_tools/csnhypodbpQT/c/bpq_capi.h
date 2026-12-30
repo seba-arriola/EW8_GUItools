@@ -597,37 +597,29 @@ int bpq_stations_chan_rows(const BpqStations *c, const char *sta,
 
 /* --- overlay de picadas manuales (el clic sobre la traza) ----------------- *
  *
- * Igual que en la GTK: el clic NO publica al anillo. La picada queda en un
- * overlay local que se ve al instante en la traza y en la tabla (origen M), y
- * recien se publica a PICK_RING al pulsar `Confirm`. Asi el operador ajusta el
- * picking sin que `csnloc` asocie picadas a medio hacer. */
+ * El clic NO publica al anillo ni escribe archivos de texto en disco. La picada
+ * queda en un overlay en memoria por evento (`<qid>:<otime>`) que se ve al
+ * instante en la traza y en la tabla (origen M); cambiar de Origin dentro del
+ * mismo evento o visitar otro evento en la misma sesion conserva el borrador en
+ * RAM. Al pulsar `Confirm`, las picadas se persisten en PostgreSQL (`pick`) y
+ * se publican a PICK_RING, limpiando el borrador del evento. */
 int  bpq_manual_set(const char *sta, const char *chan, char phase, double t);
 int  bpq_manual_remove(const char *sta, char phase);   /* 1 si habia */
 void bpq_manual_clear(void);
 int  bpq_manual_count(void);
 int  bpq_manual_list(CsnhypodbpManualPick *out, int max);
-/* Persistencia del overlay (texto), POR EVENTO (`<qid>:<otime>`), no por
- * solucion: cambiar de Origin dentro del mismo evento no debe borrar las
- * picadas manuales. El formato viejo `<qid>:<mod>:<version>` se acepta si el
- * qid coincide (migracion); un archivo de otro evento se ignora entero. */
-int  bpq_manual_key_matches(const char *file_key, const char *event_key);
 
-/* Ruta del archivo de un evento: "<base>.<qid>_<otime>" (":" y "/" -> "_").
- * `base` es el archivo legado (p. ej. .../csnhypodbp_manual.events.picks). */
-int  bpq_manual_path_for_event(const char *base, const char *event_key,
-                               char *out, size_t n);
+/* Compara claves de evento (`<qid>:<otime>` o formato viejo `<qid>:<mod>:<ver>`). */
+int  bpq_manual_key_matches(const char *slot_key, const char *event_key);
 
-/* save: 0 = guardado; -2 = clave vacia (NO escribe); -1 = error de E/S. */
-int  bpq_manual_save(const char *path, const char *event_key);
+/* Selecciona el evento activo del overlay en RAM: guarda el borrador del evento
+ * anterior en memoria y restaura el de `event_key` (si existia en la sesion).
+ * Devuelve: 1 = restaurado con picadas; 0 = vacio; -2 = clave invalida. */
+int  bpq_manual_select_event(const char *event_key);
 
-/* load: 1 = cargado (un archivo del evento vacio limpia la lista); 0 =
- * archivo AUSENTE; -1 = la clave es de otro evento (la lista queda INTACTA);
- * -2 = argumentos invalidos. Nunca limpia por una clave que no coincide: el
- * llamador limpia al cambiar de evento. */
-int  bpq_manual_load(const char *path, const char *event_key);
-/* Variante estricta para el respaldo legado compartido: exige cabecera v2
- * coincidente para que un archivo v1 sin clave no contamine otros eventos. */
-int  bpq_manual_load_legacy(const char *path, const char *event_key);
+/* Borra el borrador en RAM de `event_key` (usado al Confirmar) o todos (tests). */
+void bpq_manual_drop_event(const char *event_key);
+void bpq_manual_reset_all(void);
 
 /* --- ventana de las trazas con el raton ----------------------------------- *
  * `w` = ancho del canvas en pixeles de dispositivo. La ventana se acota a
@@ -1161,17 +1153,45 @@ int bpq_events_feed_arc_event(BpqEvents *e, const CsnhypodbpSolution *sol,
 void bpq_events_clear(BpqEvents *e);
 /* Intercambia en O(1) el contenido de dos stores (worker de BD -> GUI). */
 void bpq_events_swap(BpqEvents *dst, BpqEvents *src);
+/* Conserva en `dst` las picadas diferidas ya descargadas en `old` por origin_id. */
+void bpq_events_preserve_picks(BpqEvents *dst, const BpqEvents *old);
+/* Devuelve el `event_id` de PostgreSQL asociado a `ev` ("" si es solo RAM). */
+const char *bpq_events_event_id(const BpqEvents *e, const BpqEvent *ev);
 /* Carga diferida de picadas sobre una solucion existente del store. 0 OK. */
 int  bpq_events_set_sol_picks(BpqEvents *e, const BpqEvent *ev, int j,
                               const CsnhypodbpPick *picks, int npicks);
 
-/* Historial / busqueda en la base hipocentral (PostgreSQL, comun). */
+/* Historial / busqueda / confirmacion en la base hipocentral (PostgreSQL). */
 
-/* Abre con DbEnvFile; NULL solo si no hay memoria (si la BD no responde el
- * objeto es valido con `err` y las cargas devuelven 0). */
+/* Abre con DbEnvFile (por defecto hypodb.d); NULL solo si no hay memoria. */
 BpqDb *bpq_db_open(const BpqConfig *cfg, char *err, size_t errn);
 void   bpq_db_close(BpqDb *db);
 int    bpq_db_available(const BpqDb *db);
+int    bpq_db_configured(const BpqDb *db);
+
+/* Persiste una solucion confirmada manualmente directo en PostgreSQL (`event`,
+ * `origin` `<eid>:<mod>:<ver>` `MANUAL`, `pick`, `magnitude` `CSNMan`,
+ * `station_magnitude`, `preferred_*` y `NOTIFY ew_hypodb_events`). 0 OK. */
+int    bpq_db_confirm(BpqDb *db, const BpqConfig *cfg,
+                      const char *known_event_id,
+                      const CsnhypodbpSolution *sol,
+                      const char *loc_algorithm,
+                      const char *vmodel,
+                      const CsnhypodbpMagOut *mag,
+                      int pref_mag_slot,
+                      char *event_id_out, size_t eid_n,
+                      char *origin_id_out, size_t oid_n,
+                      char *err, size_t errn);
+
+/* Fija la magnitud preferida del evento al tipo `pref_mag_slot` (0=ML..4=Mww)
+ * sobre `origin_id` si existe en PostgreSQL, y emite NOTIFY. 0 OK. */
+int    bpq_db_set_preferred_mag(BpqDb *db, const char *event_id,
+                                const char *origin_id, int pref_mag_slot);
+
+/* Sincronizacion en vivo (hilo de BpqDbWorker): LISTEN/NOTIFY sin bloqueo +
+ * marca MD5 de respaldo cada 2 s + reconexion automatica.
+ * Devuelve 1 si hubo cambios en las ultimas `hours` h; 0 si no. */
+int    bpq_db_poll_changes(BpqDb *db, int hours, double now_epoch);
 
 /* Vuelca al store los origenes de las ultimas `hours` horas (historial vivo). */
 int    bpq_db_load_recent(BpqDb *db, const BpqConfig *cfg, BpqEvents *store,

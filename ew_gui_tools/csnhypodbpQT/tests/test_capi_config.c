@@ -75,7 +75,7 @@ static void test_missing_required(void)
     remove(path);
 }
 
-/* --state-dir debe reescribir las tres rutas de runtime y nada mas. */
+/* --state-dir debe reescribir el directorio runtime de Mww y nada mas. */
 static void test_state_dir(const char *td)
 {
     const char *dir = "/tmp/bpq_state_dir";
@@ -85,8 +85,6 @@ static void test_state_dir(const char *td)
     CHECK(c != NULL);
     if (!c) return;
 
-    CHECK_STR(c->state_file, "/tmp/bpq_state_dir/csnloc.events");
-    CHECK_STR(c->manual_state_file, "/tmp/bpq_state_dir/csnhypodbp_manual.events");
     CHECK_STR(c->mww_workdir, "/tmp/bpq_state_dir/mww");
     CHECK_STR(bpq_config_state_dir(c), dir);
     /* lo que NO debe cambiar */
@@ -178,10 +176,10 @@ int main(int argc, char **argv)
     CHECK(c->heartbeat_s == 30);
     CHECK(c->logfile == 1);
 
-    /* picking / locate */
+    /* picking / locate (sin archivos de texto de estado) */
     CHECK_STR(c->tau_model, "iasp91");
     CHECK_STR(c->sta_file, "estaciones_107.txt");
-    CHECK_STR(c->state_file, "csnloc.events");
+    CHECK_STR(c->state_file, "");
     CHECK_DBL(c->pick_capture_window_s, 600.0, 1e-9);
     CHECK_DBL(c->max_dist_km, 500.0, 1e-9);
     CHECK_DBL(c->mag_fetch_s, 700.0, 1e-9);
@@ -190,7 +188,7 @@ int main(int argc, char **argv)
     CHECK(c->wave_cache_mb == 64);
     CHECK(c->theo_model == 1);
     CHECK_DBL(c->theo_max_delta_km, 500.0, 1e-9);
-    CHECK_STR(c->manual_state_file, "../csnhypodbp/csnhypodbp_manual.events");
+    CHECK_STR(c->manual_state_file, "");
 
     /* agrupamiento */
     CHECK_DBL(c->group_pick_tol_s, 0.1, 1e-9);
@@ -211,7 +209,7 @@ int main(int argc, char **argv)
 
     /* BD / store / busqueda / SDS */
     CHECK_STR(c->store_root, "../wstore");
-    CHECK_STR(c->db_env_file, "db.env");
+    CHECK_STR(c->db_env_file, "hypodb.d");
     CHECK(c->db_history_hours == 24);
     CHECK(c->fetch_threads == 4);
     CHECK(c->search_max_events == 1000);

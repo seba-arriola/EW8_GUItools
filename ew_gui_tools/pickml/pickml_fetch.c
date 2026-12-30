@@ -57,7 +57,7 @@ typedef struct {
 static void cfg_defaults(FetchCfg *c)
 {
     memset(c, 0, sizeof(*c));
-    strcpy(c->DbEnvFile, "db.env");
+    strcpy(c->DbEnvFile, "hypodb.d");
     c->OnlyManual  = 1;
     c->MaxStations = 0;
     c->PadPreSec   = 60.0;
@@ -106,30 +106,50 @@ static int cfg_load(const char *file, FetchCfg *c, char *err, size_t errn)
     return PM_OK;
 }
 
-/* Lee KEY=VALUE de db.env (comillas opcionales, # comentarios). */
-static void env_get(const char *file, const char *key, char *out, size_t n)
+/* Lee clave desde variable de entorno, formato .d (`DbHost ...`) o .env (`DB_HOST=...`). */
+static void env_get(const char *file, const char *key_env, const char *key_d,
+                    char *out, size_t n)
 {
     FILE *f;
     char  line[512];
+    const char *ev = key_env ? getenv(key_env) : NULL;
+    size_t le = key_env ? strlen(key_env) : 0;
+    size_t ld = key_d ? strlen(key_d) : 0;
 
     out[0] = '\0';
+    if (ev && *ev) {
+        snprintf(out, n, "%s", ev);
+        return;
+    }
     f = fopen(file, "r");
     if (!f) return;
     while (fgets(line, sizeof(line), f)) {
-        char *p = line, *eq, *v, *e;
+        char *p = line, *v = NULL, *e;
         while (*p == ' ' || *p == '\t') p++;
-        if (*p == '#' || !*p) continue;
-        eq = strchr(p, '=');
-        if (!eq) continue;
-        *eq = '\0';
-        e = eq - 1;
-        while (e >= p && (*e == ' ' || *e == '\t')) *e-- = '\0';
-        if (strcmp(p, key) != 0) continue;
-        v = eq + 1;
-        while (*v == ' ' || *v == '\t' || *v == '"' || *v == '\'') v++;
+        if (*p == '#' || !*p || *p == '\n' || *p == '\r') continue;
+        if (le > 0 && strncmp(p, key_env, le) == 0 &&
+            (p[le] == '=' || p[le] == ' ' || p[le] == '\t')) {
+            char *eq = strchr(p + le, '=');
+            v = eq ? (eq + 1) : (p + le + 1);
+        } else if (ld > 0 && strncmp(p, key_d, ld) == 0 &&
+                   (p[ld] == ' ' || p[ld] == '\t' || p[ld] == '=')) {
+            v = p + ld;
+            while (*v == ' ' || *v == '\t') v++;
+            if (*v == '=') v++;
+        }
+        if (!v) continue;
+        while (*v == ' ' || *v == '\t') v++;
+        if (*v == '"' || *v == '\'') {
+            char q = *v++;
+            char *qe = strchr(v, q);
+            if (qe) *qe = '\0';
+        } else {
+            char *c = strchr(v, '#');
+            if (c) *c = '\0';
+        }
         e = v + strlen(v) - 1;
-        while (e >= v && (*e == '\n' || *e == '\r' || *e == '"' || *e == '\'' ||
-                          *e == ' ' || *e == '\t')) *e-- = '\0';
+        while (e >= v && (*e == '\n' || *e == '\r' || *e == ' ' || *e == '\t'))
+            *e-- = '\0';
         snprintf(out, n, "%s", v);
         break;
     }
@@ -383,11 +403,11 @@ int main(int argc, char **argv)
     }
 
     /* ---- BD ---- */
-    env_get(cfg.DbEnvFile, "DB_HOST", host, sizeof(host));
-    env_get(cfg.DbEnvFile, "DB_PORT", port, sizeof(port));
-    env_get(cfg.DbEnvFile, "DB_NAME", dbn, sizeof(dbn));
-    env_get(cfg.DbEnvFile, "DB_USER", user, sizeof(user));
-    env_get(cfg.DbEnvFile, "DB_PASSWORD", pass, sizeof(pass));
+    env_get(cfg.DbEnvFile, "DB_HOST", "DbHost", host, sizeof(host));
+    env_get(cfg.DbEnvFile, "DB_PORT", "DbPort", port, sizeof(port));
+    env_get(cfg.DbEnvFile, "DB_NAME", "DbName", dbn, sizeof(dbn));
+    env_get(cfg.DbEnvFile, "DB_USER", "DbUser", user, sizeof(user));
+    env_get(cfg.DbEnvFile, "DB_PASSWORD", "DbPassword", pass, sizeof(pass));
     if (!host[0] || !dbn[0]) {
         fprintf(stderr, "pickml_fetch: %s no define DB_HOST/DB_NAME\n", cfg.DbEnvFile);
         return 2;

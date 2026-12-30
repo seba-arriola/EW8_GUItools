@@ -835,12 +835,24 @@ int bpq_mww_save(BpqDb *db, const CsnhypodbpSolution *sol, int mod,
     }
     d = (EwGuiDb *)ewdb;
 
-    /* Identidad del origin: si la solucion viene de una fila de *Origins* (p. ej.
-     * una iteracion `<event>:<mod>:<version>:I` o una confirmada), el mecanismo
-     * se cuelga de ESA fila. Solo se crea la fila viva `<event>:<mod>` cuando es
-     * una solucion nueva (candidata del locate), igual que la GTK. */
+    /* Identidad del origin: si la solucion ya trae un `origin_id` valido (p. ej.
+     * una solucion confirmada `<event>:<mod>:<version>` o una iteracion `:I`),
+     * se reutiliza su `event_id` y su `origin_id`. */
+    {
+        char oev[64] = "";
+        int omod = 0, oconf = 0;
+        unsigned over = 0;
+
+        if (sol->origin_id[0] &&
+            ewgui_origin_id_parse(sol->origin_id, oev, sizeof(oev), &omod,
+                                  &over, &oconf) == 0 &&
+            oev[0] != '\0') {
+            copy_str(eid, sizeof(eid), oev);
+        }
+    }
     snprintf(qid, sizeof(qid), "%d", sol->qid);
-    if (!reuse_event(d, qid, sol->otime, eid, sizeof(eid)) || eid[0] == '\0') {
+    if (!eid[0] &&
+        (!reuse_event(d, qid, sol->otime, eid, sizeof(eid)) || eid[0] == '\0')) {
         if (ewgui_event_id(eid, sizeof(eid), qid, sol->otime) != 0) {
             if (msg && n) snprintf(msg, n, "id de evento demasiado largo");
             return 0;
@@ -927,6 +939,7 @@ int bpq_mww_save(BpqDb *db, const CsnhypodbpSolution *sol, int mod,
         if (msg && n) snprintf(msg, n, "%s", ewguidb_last_error(d));
         return 0;
     }
+    (void)ewguidb_notify_event(d, eid);
 
     if (msg && n)
         snprintf(msg, n, "Mww %.2f + tensor (WPHASE) en %s", m->res.out.mw, oid);

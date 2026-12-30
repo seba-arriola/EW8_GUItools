@@ -8,11 +8,15 @@
  * Usa libpq y el esquema de `db/schema.sql` (event/origin/pick/magnitude/
  * station_magnitude/tensor).
  *
- * Credenciales: archivo tipo .env con DB_HOST/DB_PORT/DB_NAME/DB_USER/
- * DB_PASSWORD; las variables de entorno tienen precedencia (ver
- * ewgui_config_load). Las fechas se manejan como texto ISO-8601 en UTC
+ * Configuración centralizada en `hypodb.d` (claves `DbHost`, `DbPort`,
+ * `DbName`, `DbUser`, `DbPassword`, `IngestLocalSolutions`), con soporte
+ * compatible para formato `KEY=VALUE` y precedencia de variables de entorno
+ * (`DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`,
+ * `INGEST_LOCAL_SOLUTIONS`). Las fechas se manejan como texto ISO-8601 en UTC
  * ("YYYY-MM-DD HH:MM:SS.sss+00").
  */
+
+#define EWGUIDB_NOTIFY_CHANNEL "ew_hypodb_events"
 
 /* --- Configuración -------------------------------------------------------- */
 
@@ -22,15 +26,20 @@ typedef struct {
     char name[64];
     char user[64];
     char password[128];
+    int  ingest_local_solutions; /* 1 = escribe soluciones auto locales; 0 = solo lectura + Confirm manual */
 } EwGuiDbConfig;
 
 /*
- * Carga credenciales desde `envfile` (líneas KEY=VALUE; `#` comentarios;
- * comillas simples/dobles opcionales). Para cada clave, una variable de
- * entorno con el mismo nombre tiene precedencia.
+ * Carga credenciales y política de escritura desde `cfgfile` (formato `.d` de
+ * EarthWorm `DbHost ...` o formato `.env` `DB_HOST=...`; `#` comentarios;
+ * comillas simples/dobles opcionales). Si `cfgfile` es NULL, vacío o `"1"`,
+ * resuelve `$EW_PARAMS/hypodb.d` (o `./hypodb.d` si `EW_PARAMS` no está
+ * definido). Para cada clave, la variable de entorno homónima (`DB_*`,
+ * `INGEST_LOCAL_SOLUTIONS`) tiene precedencia.
  * Devuelve 0 si OK; -1 si falta alguna clave obligatoria o hay error.
  */
-int ewguidb_config_load(const char *envfile, EwGuiDbConfig *out);
+int ewguidb_config_load(const char *cfgfile, EwGuiDbConfig *out);
+int ewguidb_config_load_default(EwGuiDbConfig *out);
 
 /* --- Conexión ------------------------------------------------------------- */
 
@@ -51,6 +60,27 @@ const char *ewguidb_last_error(const EwGuiDb *db);
 
 /* Ejecuta SQL sin parámetros (uso administrativo/tests). 0 si OK, -1 si error. */
 int ewguidb_exec(EwGuiDb *db, const char *sql);
+
+/* --- Sincronización en vivo (LISTEN / NOTIFY + marca de cambio) ----------- */
+
+/* Emite NOTIFY ew_hypodb_events con `event_id` (opcional). 0 si OK, -1 error. */
+int ewguidb_notify_event(EwGuiDb *db, const char *event_id);
+
+/* Suscribe esta conexión a `LISTEN ew_hypodb_events` (se restaura sola tras
+ * reconexión en ewguidb_ping_or_reset). 0 si OK, -1 si error. */
+int ewguidb_listen_events(EwGuiDb *db);
+
+/* Drena notificaciones pendientes sin bloquear:
+ *   >0 = llegaron notificaciones (o la conexión acaba de reconectarse),
+ *    0 = sin novedades,
+ *   -1 = conexión caída / error. */
+int ewguidb_poll_notifications(EwGuiDb *db);
+
+/* Resumen compacto (MD5 hex) del estado reciente (`hours` h) en PostgreSQL
+ * (eventos, preferidas, orígenes, magnitudes y tensores) para polling liviano
+ * de respaldo sin recargar filas si no hubo cambios. 0 si OK, -1 si error. */
+int ewguidb_query_watermark(EwGuiDb *db, int hours,
+                            char *token_out, size_t token_sz);
 
 /* --- Filas ---------------------------------------------------------------- */
 

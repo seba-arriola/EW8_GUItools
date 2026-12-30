@@ -33,10 +33,6 @@ tracesPerScreen 1
 # key     nombre_binario  archivo_config  live_usage  time_recalc_live  N_retry
 locator   hyp2000_ring    hyp2000_ring.d  1           30                5
 locator   nlloc_ring      nlloc_ring.d    1           90                2
-# Estado propio de la GUI (soluciones manuales de locate+confirm): relativo a
-# $EW_PARAMS y dentro de SU carpeta — runtime, no versionado
-# (run_working_v8/csnhypodbpqt/); el modulo la crea si falta.
-ManualStateFile ../csnhypodbpqt/csnhypodbp_manual.events
 LocatorTimeoutSec 600                      # timeout (s) por localizador offline (NLLoc es lento)
 PrefetchNeighbors 2                        # estaciones vecinas a precargar
 
@@ -98,9 +94,9 @@ StaLta          t 0.5 10.0 3.0 1.5
 #sColorTheo     B3E0B3   # S teorica    (default: sColor aclarado 70%)
 
 # Fuente de ondas: el store indexado (wstore_ingest -> StoreRoot) para lo
-# reciente y el archivo SDS para lo antiguo (ver Sds* abajo).
+# reciente y el archivo SDS para lo antiguo (ver Sds* abajo). La conexion a
+# PostgreSQL se lee de hypodb.d (configuracion unica).
 StoreRoot       ../wstore
-DbEnvFile       db.env
 
 # Busqueda hipocentral (pestaña Eventos): tope de eventos a entregar.
 SearchMaxEvents  1000
@@ -114,7 +110,6 @@ SdsFallbackHours  168
 
 # Archivo de estaciones a graficar (Podemos usar el mismo de csntvp)
 StaFile         estaciones_107.txt         # Archivo de estaciones con formato: Estacion Canal Red Loc Escala
-StateFile       csnloc.events             # Estado de eventos de csnloc (solo recuperacion al arrancar)
 # Estaciones sin forma de onda disponible: 1 = ocultas al arrancar, 0 = visibles.
 # Este valor solo fija el estado INICIAL de la sesion: el item "Hide stations
 # without data" del menu lo alterna (con su casilla) y nunca reescribe el .d.

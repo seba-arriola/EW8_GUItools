@@ -444,9 +444,14 @@ ck "clic en la cuneta no desarma"      '^input pick phase=P placed=0 armed=1 man
 run_input BPQ_INPUT_TARGET=waves BPQ_INPUT_KEY=P,Esc
 ck "Esc desarma la picada"             '^input keyseq=P,Esc target=waves armed=0'
 
-# --- 12b. persistencia entre procesos: la picada es del EVENTO --------------
+# --- 12b. sin persistencia en disco: un proceso nuevo arranca limpio --------
 run_dump picking
-ck "manual: la picada persiste por evento" '^manual key=[^ ]+ count=1 '
+ck "manual: sin archivos .picks entre procesos" '^manual key=[^ ]+ count=0 path=-$'
+if ls "$state"/*.picks* "$state"/*.events* >/dev/null 2>&1; then
+    bad "manual: se crearon archivos .picks/.events en disco ($state)"
+else
+    ok "manual: cero archivos .picks/.events en disco"
+fi
 
 # --- 13. cache de ondas y prefetch de vecinas -----------------------------
 run_dump_wc

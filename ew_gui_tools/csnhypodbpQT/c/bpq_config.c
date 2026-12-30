@@ -135,11 +135,10 @@ static void config_defaults(BpqConfig *c)
     static const double green[3] = { 0.0, 0.6, 0.0 };   /* sColor: verde */
 
     memset(c, 0, sizeof(*c));
+    set_str(c->db_env_file,     sizeof(c->db_env_file),     "hypodb.d");
     set_str(c->mag_config_file, sizeof(c->mag_config_file), "csnmags.d");
     set_str(c->mww_config_file, sizeof(c->mww_config_file), "csnwphase.d");
     set_str(c->mww_workdir,     sizeof(c->mww_workdir),     "/tmp/csnhypodbp_mww");
-    set_str(c->manual_state_file, sizeof(c->manual_state_file),
-            "csnhypodbp_manual.events");
     /* Modelo de tiempos de viaje de la P teorica (default de la GTK). */
     set_str(c->tau_model, sizeof(c->tau_model), "iasp91");
     c->db_history_hours        = 24;
@@ -194,14 +193,12 @@ static void config_defaults(BpqConfig *c)
     csnhypodbp_magcfg_defaults(&c->magcfg);
 }
 
-/* Aplica el override --state-dir sobre las tres rutas de runtime. */
+/* Aplica el override --state-dir sobre el directorio de trabajo runtime de Mww.
+ * StateFile/ManualStateFile fueron retirados (persistencia exclusivamente en PostgreSQL). */
 static void apply_state_dir(BpqConfig *c, const char *dir)
 {
     if (!dir || !dir[0]) return;
     set_str(c->state_dir, sizeof(c->state_dir), dir);
-    snprintf(c->state_file, sizeof(c->state_file), "%s/csnloc.events", dir);
-    snprintf(c->manual_state_file, sizeof(c->manual_state_file),
-             "%s/csnhypodbp_manual.events", dir);
     snprintf(c->mww_workdir, sizeof(c->mww_workdir), "%s/mww", dir);
 }
 
@@ -209,7 +206,7 @@ BpqConfig *bpq_config_load(const char *path, const char *state_dir_or_null,
                            char *err, size_t errn)
 {
     BpqConfig *c;
-    int  ncommand = 7, i, nmiss = 0;
+    int  ncommand = 6, i, nmiss = 0;
     char init[8] = {0};
     char *com, *str;
 
@@ -254,8 +251,8 @@ BpqConfig *bpq_config_load(const char *path, const char *state_dir_or_null,
             init[5] = 1;
         }
         else if (k_its("StateFile")) {
+            /* Clave retirada (se acepta e ignora por compatibilidad). */
             str = k_str(); if (str) set_str(c->state_file, sizeof(c->state_file), str);
-            init[6] = 1;
         }
         else if (k_its("InRingRaw"))  { str = k_str(); if (str) set_str(c->in_ring_raw,  sizeof(c->in_ring_raw),  str); }
         else if (k_its("InRingPick")) { str = k_str(); if (str) set_str(c->in_ring_pick, sizeof(c->in_ring_pick), str); }
@@ -536,9 +533,9 @@ BpqConfig *bpq_config_load(const char *path, const char *state_dir_or_null,
     apply_state_dir(c, state_dir_or_null);
 
     if (nmiss > 0) {
-        static const char *const req[7] = {
+        static const char *const req[6] = {
             "MyModuleId", "InRing", "OutRing", "HeartBeatInt", "LogFile",
-            "StaFile", "StateFile"
+            "StaFile"
         };
         char miss[256] = "";
         size_t off = 0;

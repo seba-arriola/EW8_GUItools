@@ -67,7 +67,7 @@ SevMainWindow::SevMainWindow(SevConfig *cfg, SevCore *core, QWidget *parent)
 
     if (m_core) {
         m_dataTimer = new QTimer(this);
-        m_dataTimer->setInterval(2000);   /* csnstaevdisp.c:871 */
+        m_dataTimer->setInterval(500);    /* LISTEN/NOTIFY sin bloqueo + watermark 2 s */
         connect(m_dataTimer, &QTimer::timeout, this,
                 &SevMainWindow::onTickData);
         m_dataTimer->start();

@@ -16,6 +16,12 @@ void         hypodb_state_free(HypodbState *st);
 /* Conecta la BD al estado (opcional; sin ella el estado solo agrupa). */
 void hypodb_state_set_db(HypodbState *st, EwGuiDb *db);
 
+/* Activa (1 = servidor) o desactiva (0 = estacion de trabajo) la escritura
+ * en PostgreSQL de soluciones/magnitudes automaticas determinadas localmente.
+ * Las confirmaciones manuales siempre se permiten. */
+void hypodb_state_set_ingest_local(HypodbState *st, int enable);
+int  hypodb_state_ingest_local(const HypodbState *st);
+
 /*
  * Núcleo PURO: decide el event_id de una solución (crea grupo si hace falta).
  * No toca la BD. Devuelve 0 si OK.

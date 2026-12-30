@@ -16,7 +16,7 @@ char InRingRawName[MAX_STR];   /* 2.º anillo de entrada (csnloc crudo, opcional
 char OutRingName[MAX_STR];
 char InRingPickName[MAX_STR];  /* anillo de picks a leer (TYPE_PICK_SCNL) */
 char ConfRingName[MAX_STR];    /* anillo de confirmaciones (ARC confirmado) */
-char DbEnvFile[MAX_STR];       /* credenciales PostgreSQL (historial) */
+char DbEnvFile[MAX_STR]     = "hypodb.d";  /* config PostgreSQL centralizada */
 char MagConfigFile[MAX_STR] = "csnmags.d";  /* .d de csnmags: defaults de magnitud */
 char MwwConfigFile[MAX_STR] = "csnwphase.d";          /* .d de csnwphase (panel Mww) */
 char MwwWorkDir[MAX_STR]    = "/tmp/csnhypodbp_mww";  /* run dirs de las corridas Mww */
@@ -316,7 +316,7 @@ static void read_pick_color(const char *key, const char *str,
  * LECTURA DE CONFIG Y CONEXION EW
  * -------------------------------------------------------------------- */
 int ReadConfig(char *configfile) {
-    int ncommand = 7, nmiss = 0, i; char init[8] = {0}; char *com, *str;
+    int ncommand = 6, nmiss = 0, i; char init[8] = {0}; char *com, *str;
     csnhypodbp_filtercfg_defaults(&g_filtercfg);
     if (!k_open(configfile)) { fprintf(stderr, "Error abriendo archivo config <%s>\n", configfile); return -1; }
     while (k_rd()) {
@@ -327,7 +327,7 @@ int ReadConfig(char *configfile) {
         else if (k_its("HeartBeatInt")) { HeartBeatInt = k_int(); init[3] = 1; } 
         else if (k_its("LogFile")) { LogFile = k_int(); init[4] = 1; } 
         else if (k_its("StaFile")) { str = k_str(); if (str) strcpy(StaFile, str); init[5] = 1; } 
-        else if (k_its("StateFile")) { str = k_str(); if (str) strcpy(StateFile, str); init[6] = 1; }
+        else if (k_its("StateFile")) { str = k_str(); if (str) strcpy(StateFile, str); }
         else if (k_its("InRingRaw")) { str = k_str(); if (str) strcpy(InRingRawName, str); }
         else if (k_its("InRingPick")) { str = k_str(); if (str) strcpy(InRingPickName, str); }
         else if (k_its("ConfRing")) { str = k_str(); if (str) strcpy(ConfRingName, str); }
@@ -2490,9 +2490,7 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
             logit("e", "csnhypodbp: %d locator(es) sin MyModuleId resuelto; "
                        "revisa csnhypodbpqt.d y earthworm.d\n", nfail);
     }
-    cargar_sismos_iniciales(tree_global);
     cargar_sismos_db();
-    csnhypodbp_load_manual_state();
     csnhypodbp_sta_sel_reset();
     rebuild_station_list();
     gtk_window_present(GTK_WINDOW(window_global));

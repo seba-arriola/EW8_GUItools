@@ -16,8 +16,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "bpq_capi.h"
+#include "ewgui/db.h"
+
+extern void *bpq_db_ewguidb(BpqDb *d);
 
 static int g_fail = 0;
 static int g_checks = 0;
@@ -167,10 +171,21 @@ int main(void)
     /* --- 4. contra la base real (si esta) --- */
     {
         BpqConfig cfg;
-        BpqDb *db;
+        BpqDb *db, *listener;
         BpqEvents *store;
         char err[512] = "";
-        const char *env = "../../run_working_v8/params/db.env";
+        const char *env = getenv("EWGUI_DB_TEST_ENV");
+        FILE *probe_f;
+
+        if (!env || !*env) {
+            probe_f = fopen("../../run_working_v8/params/db.env", "r");
+            if (probe_f) {
+                fclose(probe_f);
+                env = "../../run_working_v8/params/db.env";
+            } else {
+                env = "../../run_working_v8/params/hypodb.d";
+            }
+        }
 
         memset(&cfg, 0, sizeof(cfg));
         snprintf(cfg.db_env_file, sizeof(cfg.db_env_file), "%s", env);
@@ -186,19 +201,16 @@ int main(void)
             printf("SKIP: base no disponible (%s)\n", err);
             bpq_db_close(db);
         } else {
-            /* Ultimas 24 h: es el mismo rango que carga el historial, asi que hay
-             * eventos (un rango fijo puede caer en un hueco). */
             double t1 = (double)time(NULL);
             double t0 = t1 - 24 * 3600.0;
             int ne;
 
+            CK(bpq_db_configured(db) == 1);
             store = bpq_events_new(&cfg);
             CK(store != NULL);
             ne = bpq_db_search(db, &cfg, store, t0, t1, 40, err, sizeof(err));
-            CK(ne >= 0);                       /* no peta ni con 0 resultados */
+            CK(ne >= 0);
             CK(bpq_events_count(store) >= 0);
-            /* La vista no puede mostrar mas eventos que el tope pedido: el
-             * store se dimensiona con ese `Max events` (bpq_events_reserve). */
             CK(bpq_events_count(store) <= 40);
             if (ne > 0) {
                 const BpqEvent *ev = bpq_events_at(store, 0);
@@ -208,10 +220,8 @@ int main(void)
 
                 CK(ev != NULL);
                 CK(bpq_event_nsols(ev) >= 1);
-                /* La primera solucion tiene sus picadas y su tiempo de origen. */
                 CK(bpq_event_sol(ev, 0) != NULL);
                 CK(bpq_event_sol(ev, 0)->otime > 0.0);
-                /* Y las magnitudes del historial llegan a las celdas "valor-nst". */
                 for (col = 0; col < ncols; col++) {
                     cell[0] = '\0';
                     bpq_event_cell(ev, col, cell, sizeof(cell));
@@ -223,7 +233,101 @@ int main(void)
                 printf("NOTA: el rango de prueba no devolvio eventos\n");
             }
 
-            /* Y el store se puede vaciar para reemplazar la vista. */
+            /* Round-trip: Confirm directo en PostgreSQL + LISTEN/NOTIFY +
+             * station_magnitude + lectura en BpqEvents. */
+            listener = bpq_db_open(&cfg, err, sizeof(err));
+            CK(listener != NULL && bpq_db_available(listener));
+            if (listener && bpq_db_available(listener)) {
+                CsnhypodbpSolution csol;
+                CsnhypodbpMagOut cmag;
+                CsnhypodbpMagIn stas[8];
+                char ceid[64] = "", coid[64] = "", cerr[512] = "";
+                double now_ep = (double)time(NULL);
+
+                /* Sembrar LISTEN en la segunda conexion antes del Confirm. */
+                (void)bpq_db_poll_changes(listener, 24, now_ep);
+
+                memset(&csol, 0, sizeof(csol));
+                csol.qid = 999997;
+                csol.mod = 163;
+                csol.version = 2;
+                csol.confirmed = 1;
+                csol.manual = 1;
+                csol.otime = now_ep - 60.0;
+                csol.lat = -33.45;
+                csol.lon = -70.66;
+                csol.depth = 25.0;
+                csol.rms = 0.22;
+                csol.gap = 120;
+                csol.nph = 2;
+                csol.npicks = 2;
+                snprintf(csol.picks[0].sta, sizeof(csol.picks[0].sta), "GO01");
+                snprintf(csol.picks[0].net, sizeof(csol.picks[0].net), "C1");
+                snprintf(csol.picks[0].chan, sizeof(csol.picks[0].chan), "HHZ");
+                snprintf(csol.picks[0].loc, sizeof(csol.picks[0].loc), "--");
+                csol.picks[0].phase = 'P';
+                csol.picks[0].t_pick = csol.otime + 5.1;
+                csol.picks[0].residual = -0.05;
+                csol.picks[0].manual = 1;
+                snprintf(csol.picks[1].sta, sizeof(csol.picks[1].sta), "GO02");
+                snprintf(csol.picks[1].net, sizeof(csol.picks[1].net), "C1");
+                snprintf(csol.picks[1].chan, sizeof(csol.picks[1].chan), "HHN");
+                snprintf(csol.picks[1].loc, sizeof(csol.picks[1].loc), "--");
+                csol.picks[1].phase = 'S';
+                csol.picks[1].t_pick = csol.otime + 9.4;
+                csol.picks[1].residual = 0.08;
+                csol.picks[1].manual = 0;
+
+                memset(&cmag, 0, sizeof(cmag));
+                snprintf(cmag.ml, sizeof(cmag.ml), "4.6-2");
+                cmag.nsta_readings = 2;
+                cmag.sta_readings[0].kind = 0;
+                snprintf(cmag.sta_readings[0].sta, 16, "GO01");
+                snprintf(cmag.sta_readings[0].net, 16, "C1");
+                snprintf(cmag.sta_readings[0].chan, 16, "HHN");
+                snprintf(cmag.sta_readings[0].loc, 16, "--");
+                cmag.sta_readings[0].amp = 10.5;
+                cmag.sta_readings[0].mag = 4.55;
+                cmag.sta_readings[1].kind = 0;
+                snprintf(cmag.sta_readings[1].sta, 16, "GO02");
+                snprintf(cmag.sta_readings[1].net, 16, "C1");
+                snprintf(cmag.sta_readings[1].chan, 16, "HHE");
+                snprintf(cmag.sta_readings[1].loc, 16, "--");
+                cmag.sta_readings[1].amp = 11.2;
+                cmag.sta_readings[1].mag = 4.65;
+
+                CK(bpq_db_confirm(db, &cfg, NULL, &csol, "hyp2000_ring",
+                                  "CHILE_POTIN", &cmag, 0,
+                                  ceid, sizeof(ceid), coid, sizeof(coid),
+                                  cerr, sizeof(cerr)) == 0);
+                CK(strncmp(ceid, "E999997-", 8) == 0);
+                CK(strstr(coid, ":163:2") != NULL);
+
+                /* La segunda conexion debe recibir el NOTIFY sin esperar los 2 s
+                 * del watermark (breve espera de red loopback TCP). */
+                {
+                    int got_notify = 0, tries;
+                    for (tries = 0; tries < 20 && !got_notify; tries++) {
+                        if (bpq_db_poll_changes(listener, 24, now_ep + 0.1) == 1) {
+                            got_notify = 1;
+                            break;
+                        }
+                        usleep(10000);
+                    }
+                    CK(got_notify == 1);
+                }
+                CK(bpq_db_mag_stations(listener, coid, 0, stas, 8) == 2);
+
+                /* Limpieza del evento sintetico de test. */
+                if (ceid[0] && bpq_db_ewguidb(db)) {
+                    char sql[160];
+                    snprintf(sql, sizeof(sql),
+                             "DELETE FROM event WHERE event_id='%s'", ceid);
+                    (void)ewguidb_exec((EwGuiDb *)bpq_db_ewguidb(db), sql);
+                }
+            }
+            if (listener) bpq_db_close(listener);
+
             bpq_events_clear(store);
             CK(bpq_events_count(store) == 0);
             bpq_events_free(store);

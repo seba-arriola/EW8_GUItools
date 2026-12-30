@@ -304,7 +304,6 @@ typedef struct {
     unsigned long id_base;         /* base de IDs de la sesion (epoch)      */
     unsigned long seq;             /* contador de eventos de la sesion     */
     EventRegistry events;          /* eventos activos (versionado)         */
-    char          state_path[CSLOC_STR]; /* archivo de estado (recuperacion) */
 
     unsigned char MyInstId;
     unsigned char MyModId;
@@ -317,9 +316,10 @@ typedef struct {
     pid_t         MyPid;
     int           Terminate;
 
-    /* Modo offline (validacion): lee picks de un fichero con reloj virtual
-       y emite un JSON por evento en vez de escribir al HYPO_RING. */
+    /* Modo offline (validacion): lee picks de un fichero o stdin ("-") con
+       reloj virtual y emite un JSON por evento en vez de escribir al HYPO_RING. */
     int           Offline;
+    int           OfflineEmitArc;
     FILE         *OfflineOut;
 } CSLocCtx;
 
@@ -460,10 +460,6 @@ int  EventRegistry_Upsert(EventRegistry *r, const HypoCandidate *c,
 int  EventRegistry_GetById(const EventRegistry *r, unsigned long id,
                            HypoCandidate *cand_out, Pick *picks_out,
                            int max_picks);
-
-/* state.c */
-int  State_Save(const char *path, const EventRegistry *r);
-int  State_Load(const char *path, EventRegistry *r);
 
 /* hypo_out.c */
 int  FormatHYP2000ARC(const HypoCandidate *h, const StationList *st,

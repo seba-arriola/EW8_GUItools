@@ -29,6 +29,8 @@
 struct SevCore {
     const SevConfig *cfg;       /* prestada */
     SevDb *db;
+    int    db_retry_enabled;    /* 1 tras sev_core_open_db con cfg valida */
+    time_t last_db_retry;
     char   db_error[256];       /* "" si todo bien */
 
     SevStation sta[SEV_MAX_STATIONS];
@@ -76,9 +78,13 @@ void sev_core_free(SevCore *c)
 int sev_core_open_db(SevCore *c)
 {
     char err[256] = {0};
+    EwGuiDbConfig tmp;
 
     if (!c)
         return -1;
+    c->db_retry_enabled =
+        (c->cfg && c->cfg->db_env_file[0] &&
+         ewguidb_config_load(c->cfg->db_env_file, &tmp) == 0) ? 1 : 0;
     c->db = sev_db_open(c->cfg, err, sizeof err);
     if (!c->db) {
         snprintf(c->db_error, sizeof(c->db_error), "%s", err);
@@ -135,6 +141,16 @@ int sev_core_refresh(SevCore *c)
     if (!c)
         return -1;
     c->nev = 0;
+    if (!c->db && c->db_retry_enabled) {
+        time_t now = time(NULL);
+        if (c->last_db_retry <= 0 || (now - c->last_db_retry) >= 2) {
+            char err[256] = {0};
+            c->last_db_retry = now;
+            c->db = sev_db_open(c->cfg, err, sizeof(err));
+            if (c->db)
+                c->db_error[0] = '\0';
+        }
+    }
     if (!c->db)
         return 0;   /* paridad: sin BD, lista vacia y sin error */
 

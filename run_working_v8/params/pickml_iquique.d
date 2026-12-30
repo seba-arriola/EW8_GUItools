@@ -108,9 +108,5 @@ PublishRing      1
 PublishPhases    S
 PublishMaxWeight 3
 
-PickOutFile   ../pickml/iquique.jsonl
-PicksOutFile  ../pickml/iquique.picks.txt
-RunMetaFile   ../pickml/iquique.meta.json
-
 PReportChan   Z
 SReportChan   N

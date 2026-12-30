@@ -17,7 +17,8 @@
  * (hypos.jsonl + trace -> csnmags offline). Todo por subproceso (popen).
  */
 
-#define CSNHYPODBP_MAG_MAX 32
+#define CSNHYPODBP_MAG_MAX      32
+#define CSNHYPODBP_MAG_STA_MAX 256
 
 typedef struct {
     char          sta[16], net[16], chan[16], loc[16];
@@ -27,10 +28,22 @@ typedef struct {
 } CsnhypodbpTrace;
 
 typedef struct {
+    int    kind;              /* 0=ML, 1=Mwp, 2=Mb, 3=Ms */
+    char   sta[16];
+    char   net[16];
+    char   chan[16];
+    char   loc[16];
+    double amp;
+    double mag;
+} CsnhypodbpMagStaReading;
+
+typedef struct {
     char ml[CSNHYPODBP_MAG_MAX];
     char mwp[CSNHYPODBP_MAG_MAX];
     char mb[CSNHYPODBP_MAG_MAX];
     char ms[CSNHYPODBP_MAG_MAX];
+    int  nsta_readings;
+    CsnhypodbpMagStaReading sta_readings[CSNHYPODBP_MAG_STA_MAX];
 } CsnhypodbpMagOut;
 
 /* Archivo de picadas TYPE_PICK_SCNL (solucion base + overlay manual). */
@@ -86,6 +99,17 @@ int csnhypodbp_mag_run(const char *ew_params, const char *ew_home, const char *e
                        const CsnhypodbpTrace *trace, int ntr,
                        const CsnhypodbpMagOvrRow *ovr, int novr, unsigned kind_mask,
                        CsnhypodbpMagOut *mag, char *err, size_t errlen);
+
+/* Variante sin archivos temporales con MagConfigFile y puertas en memoria. */
+int csnhypodbp_mag_run_ex(const char *ew_params, const char *ew_home,
+                          const char *ew_version, const char *mag_cfg_file,
+                          const int gate_on[4], const double gate_min[4],
+                          const double gate_max[4],
+                          const CsnhypodbpSolution *base,
+                          const CsnhypodbpTrace *trace, int ntr,
+                          const CsnhypodbpMagOvrRow *ovr, int novr,
+                          unsigned kind_mask,
+                          CsnhypodbpMagOut *mag, char *err, size_t errlen);
 
 /* 1 si alguna de las magnitudes de la mascara (bit 0=ML..3=Ms; 0 = las cuatro)
  * vino con valor. Una corrida que no calculo nada no debe entrar como candidata
@@ -155,5 +179,24 @@ void csnhypodbp_locate_identity(const CsnhypodbpSolution *base,
                           volatile int *cancel,
                           CsnhypodbpSolution *out, CsnhypodbpMagOut *mag,
                           char *err, size_t errlen);
+
+/* Variante completa por pipes (cero archivos temporales en /tmp para csnloc,
+ * csnmags y la comunicacion de ARCs/picks con los refinadores). */
+int csnhypodbp_locate_run_ex(const CsnhypodbpLocator *list, int nlist,
+                             const char *selected,
+                             const char *ew_params, const char *ew_home,
+                             const char *ew_version, const char *mag_cfg_file,
+                             const int gate_on[4], const double gate_min[4],
+                             const double gate_max[4],
+                             const CsnhypodbpSolution *base,
+                             const CsnhypodbpManualPick *mp, int nmp,
+                             const CsnhypodbpTrace *trace, int ntr,
+                             const CsnhypodbpMagOvrRow *ovr, int novr,
+                             unsigned kind_mask, double fix_depth_km,
+                             int timeout_sec,
+                             CsnhypodbpLocateStageFn on_stage, void *stage_ud,
+                             volatile int *cancel,
+                             CsnhypodbpSolution *out, CsnhypodbpMagOut *mag,
+                             char *err, size_t errlen);
 
 #endif /* CSNHYPODBP_LOCATE_H */

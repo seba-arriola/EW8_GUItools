@@ -59,25 +59,24 @@ static int jfind_num(const char *hay, const char *key, double *out)
     return 1;
 }
 
-int mag_hypos_next(MagHypo *out)
+int mag_hypos_parse_line(const char *line, MagHypo *out)
 {
-    char *ph;
+    const char *ph;
     double v;
 
-    if (!g_f) return -1;
-    if (!fgets(g_line, sizeof(g_line), g_f)) return 0;
-
+    if (!line || !out) return -1;
     memset(out, 0, sizeof(*out));
 
-    if (jfind_num(g_line, "id", &v)) snprintf(out->event_id, sizeof(out->event_id), "%.0f", v);
-    else if (jfind_num(g_line, "event", &v)) snprintf(out->event_id, sizeof(out->event_id), "%.0f", v);
+    if (jfind_num(line, "id", &v)) snprintf(out->event_id, sizeof(out->event_id), "%.0f", v);
+    else if (jfind_num(line, "event", &v)) snprintf(out->event_id, sizeof(out->event_id), "%.0f", v);
+    else jfind_str(line, "event", out->event_id, sizeof(out->event_id));
 
-    if (jfind_num(g_line, "t0", &out->t0)) {}
-    jfind_num(g_line, "lat", &out->lat);
-    jfind_num(g_line, "lon", &out->lon);
-    jfind_num(g_line, "depth_km", &out->depth_km);
+    (void)jfind_num(line, "t0", &out->t0);
+    jfind_num(line, "lat", &out->lat);
+    jfind_num(line, "lon", &out->lon);
+    jfind_num(line, "depth_km", &out->depth_km);
 
-    ph = strstr(g_line, "\"phases\"");
+    ph = strstr(line, "\"phases\"");
     if (ph) {
         const char *p = ph;
         while ((p = strchr(p, '{')) != NULL) {
@@ -102,4 +101,11 @@ int mag_hypos_next(MagHypo *out)
         }
     }
     return 1;
+}
+
+int mag_hypos_next(MagHypo *out)
+{
+    if (!g_f) return -1;
+    if (!fgets(g_line, sizeof(g_line), g_f)) return 0;
+    return mag_hypos_parse_line(g_line, out);
 }

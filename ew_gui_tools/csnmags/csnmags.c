@@ -1014,6 +1014,143 @@ static void offline_run(MagCtx *c, const char *hypofile, const char *trace, FILE
     mag_hypos_close();
 }
 
+static void pipe_json_field(FILE *out, const char *name, int has, double val, int nsta)
+{
+    if (has && isfinite(val) && val >= -2.0 && val <= 10.0)
+        fprintf(out, "\"%s\":%.2f,\"n%s\":%d,", name, val, name, nsta);
+    else
+        fprintf(out, "\"%s\":null,\"n%s\":0,", name, name);
+}
+
+/* Modo --pipe: recibe OVR + HYPO + TRACES por stdin (sin archivos temporales)
+ * y emite en stdout una linea JSON con resumen y lecturas por estacion. */
+static int pipe_run(MagCtx *c)
+{
+    static const char *const kNames[MT_N] = { "ML", "Mwp", "Mb", "Ms" };
+    char line[65536];
+    MagHypo h;
+    int have_hypo = 0;
+    uint8_t *tbuf = NULL;
+    size_t tlen = 0;
+    MagStaPhase sp[MAG_MAX_STA];
+    int nsp = 0, p, s, type, first_sta = 1;
+    MagEvent *ev;
+
+    g_win_ovr_n = 0;
+    memset(&h, 0, sizeof(h));
+
+    while (fgets(line, sizeof(line), stdin)) {
+        if (strncmp(line, "OVR ", 4) == 0) {
+            char sta[32];
+            int kind;
+            double t0, t1;
+            if (sscanf(line + 4, "%31s %d %lf %lf", sta, &kind, &t0, &t1) == 4 &&
+                kind >= MT_ML && kind <= MT_MS &&
+                g_win_ovr_n < (int)(sizeof(g_win_ovr) / sizeof(g_win_ovr[0]))) {
+                snprintf(g_win_ovr[g_win_ovr_n].sta, sizeof(g_win_ovr[0].sta),
+                         "%s", sta);
+                g_win_ovr[g_win_ovr_n].kind = kind;
+                g_win_ovr[g_win_ovr_n].t0 = t0;
+                g_win_ovr[g_win_ovr_n].t1 = t1;
+                g_win_ovr_n++;
+            }
+        } else if (strncmp(line, "HYPO ", 5) == 0) {
+            if (mag_hypos_parse_line(line + 5, &h) == 1)
+                have_hypo = 1;
+        } else if (strncmp(line, "TRACES ", 7) == 0) {
+            unsigned long long nb = 0;
+            size_t got = 0;
+            if (sscanf(line + 7, "%llu", &nb) != 1 || nb > 512ULL * 1024ULL * 1024ULL) {
+                fprintf(stderr, "csnmags --pipe: tamano TRACES invalido\n");
+                return 1;
+            }
+            tlen = (size_t)nb;
+            if (tlen > 0) {
+                tbuf = (uint8_t *)malloc(tlen);
+                if (!tbuf) {
+                    fprintf(stderr, "csnmags --pipe: sin memoria para %zu bytes\n", tlen);
+                    return 1;
+                }
+                while (got < tlen) {
+                    size_t r = fread(tbuf + got, 1, tlen - got, stdin);
+                    if (r == 0) break;
+                    got += r;
+                }
+                if (got < tlen) {
+                    free(tbuf);
+                    fprintf(stderr, "csnmags --pipe: stream TRACES truncado (%zu/%zu)\n",
+                            got, tlen);
+                    return 1;
+                }
+            }
+            break;
+        }
+    }
+
+    if (!have_hypo) {
+        free(tbuf);
+        fprintf(stderr, "csnmags --pipe: falta linea HYPO\n");
+        return 1;
+    }
+    if (wave_open_mem(&c->wave, &c->cfg, tbuf, tlen) != 0) {
+        free(tbuf);
+        fprintf(stderr, "csnmags --pipe: fallo indexando trazas en memoria\n");
+        return 1;
+    }
+
+    ev = event_get(c, h.event_id[0] ? h.event_id : "0");
+    event_reset_mags(ev);
+    ev->t0 = h.t0;
+    ev->lat = h.lat;
+    ev->lon = h.lon;
+    ev->depth = h.depth_km;
+
+    for (p = 0; p < h.nphases; p++) {
+        int sidx = mag_sta_find(&c->stas, h.ph[p].sta, h.ph[p].net,
+                                h.ph[p].chan, h.ph[p].loc);
+        if (sidx < 0) continue;
+        sta_phases_add(sp, &nsp, MAG_MAX_STA, sidx, h.ph[p].loc,
+                       h.ph[p].phase[0], h.ph[p].t_epoch);
+    }
+    for (s = 0; s < nsp; s++) {
+        for (type = 0; type < MT_N; type++)
+            process_station_type(c, ev, &c->stas.st[sp[s].sidx], type, &sp[s]);
+    }
+    for (type = 0; type < MT_N; type++)
+        event_update_net(ev, type, &c->cfg);
+    mwpd_check_event(c, ev, sp, nsp);
+
+    fprintf(stdout, "{\"event\":\"%s\",\"t0\":%.3f,\"lat\":%.4f,\"lon\":%.4f,\"depth_km\":%.1f,",
+            ev->event_id, ev->t0, ev->lat, ev->lon, ev->depth);
+    pipe_json_field(stdout, "ML",  ev->calc[MT_ML],  ev->net[MT_ML],  ev->used[MT_ML]);
+    pipe_json_field(stdout, "Mwp", ev->calc[MT_MWP], ev->net[MT_MWP], ev->used[MT_MWP]);
+    pipe_json_field(stdout, "Mb",  ev->calc[MT_MB],  ev->net[MT_MB],  ev->used[MT_MB]);
+    pipe_json_field(stdout, "Ms",  ev->calc[MT_MS],  ev->net[MT_MS],  ev->used[MT_MS]);
+    fprintf(stdout, "\"stations\":[");
+    for (type = 0; type < MT_N; type++) {
+        int k;
+        if (!ev->calc[type]) continue;
+        for (k = 0; k < ev->nsta[type]; k++) {
+            const MagStaMag *sm = &ev->sm[type][k];
+            if (!isfinite(sm->mag)) continue;
+            fprintf(stdout,
+                    "%s{\"kind\":%d,\"type\":\"%s\",\"sta\":\"%s\",\"net\":\"%s\","
+                    "\"chan\":\"%s\",\"loc\":\"%s\",\"amp\":%.4f,\"mag\":%.3f}",
+                    first_sta ? "" : ",",
+                    type, kNames[type], sm->sta, sm->net, sm->chan, sm->loc,
+                    isfinite(sm->amp) ? sm->amp : 0.0, sm->mag);
+            first_sta = 0;
+        }
+    }
+    fprintf(stdout, "],\"done\":true}\n");
+    fflush(stdout);
+
+    ev->active = 0;
+    wave_close(&c->wave);
+    free(tbuf);
+    return 0;
+}
+
 /* ------------------------------ ring ------------------------------ */
 
 static void lookup(MagCtx *c)
@@ -1328,6 +1465,46 @@ int main(int argc, char **argv)
         free(buf);
         wave_close(&c.wave);
         return 0;
+    }
+
+    if (argc >= 3 && strcmp(argv[2], "--pipe") == 0) {
+        int ai;
+        memset(&c, 0, sizeof(c));
+        if (mag_config_load(argv[1], &c.cfg) != 0) {
+            fprintf(stderr, "csnmags: error leyendo %s\n", argv[1]);
+            return 1;
+        }
+        for (ai = 3; ai < argc; ai++) {
+            if (strcmp(argv[ai], "--gate") == 0 && ai + 3 < argc) {
+                int kind = atoi(argv[++ai]);
+                double lo = atof(argv[++ai]);
+                double hi = atof(argv[++ai]);
+                if (kind == MT_ML) {
+                    c.cfg.ml.min_delta = lo;
+                    c.cfg.ml.max_delta = hi;
+                    if (hi > 0.0) c.cfg.ml_max_dist = hi * 111.195;
+                } else if (kind == MT_MWP) {
+                    c.cfg.mwp.min_delta = lo;
+                    c.cfg.mwp.max_delta = hi;
+                } else if (kind == MT_MB) {
+                    c.cfg.mb.min_delta = lo;
+                    c.cfg.mb.max_delta = hi;
+                } else if (kind == MT_MS) {
+                    c.cfg.ms.min_delta = lo;
+                    c.cfg.ms.max_delta = hi;
+                }
+            } else {
+                fprintf(stderr, "csnmags --pipe: opcion desconocida <%s>\n", argv[ai]);
+                return 1;
+            }
+        }
+        if (mag_sta_load(c.cfg.sta_file, &c.stas) < 0)
+            fprintf(stderr, "csnmags: advertencia - no cargue %s\n", c.cfg.sta_file);
+        mag_sta_apply_corr(&c.stas, c.cfg.sta_corr_file);
+        mag_calib_load(&c.cfg, &c.calib);
+        c.offline = 1;
+        c.off = stdout;
+        return pipe_run(&c);
     }
 
     if (argc != 2 && argc < 4) {

@@ -1,47 +1,120 @@
 /*
- * bpq_manual.c - Overlay de picadas manuales del picking.
+ * bpq_manual.c - Overlay en memoria de picadas manuales del picking, por evento.
  *
- * El nucleo puro (csnhypodbp_manual.c) ya guarda las picadas en una lista
- * global; aqui se agrega lo que la GUI necesita y el nucleo no tiene:
- *
- *   - `set` semantico: colocar el pick de (estacion, fase) REEMPLAZA el
- *     anterior de esa fase y deja intacta la de la otra (asi mover un pick es
- *     volver a hacer clic, sin acumular duplicados);
- *   - persistencia en texto, para que un re-pick no se pierda al reiniciar.
- *
- * Igual que en la GTK, nada de esto toca el anillo: las picadas se publican a
- * PICK_RING recien al Confirmar (ver confirmCandidate en la ventana).
+ * Sin archivos de texto en disco: las picadas en borrador viven solo en RAM
+ * asociadas a la clave del evento (`<qid>:<otime>`) durante la sesion del
+ * analista. Cambiar de Origin dentro del mismo evento o alternar entre eventos
+ * conserva cada borrador aislado en memoria. Al pulsar `Confirm`, las picadas
+ * definitivas se escriben directamente en PostgreSQL (`pick`) y se emiten a
+ * PICK_RING, descartando el borrador en RAM.
  */
 #include "bpq_capi.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/types.h>
 
-#define BPQ_MANUAL_MAX CSNHYPODBP_MANUAL_MAX
+#define BPQ_MANUAL_MAX        CSNHYPODBP_MANUAL_MAX
+#define BPQ_MANUAL_MAX_EVENTS 64
 
-/* Crea los directorios padre de `path` (mkdir -p). El runtime de la GUI puede no
- * existir todavia: `startstop` no se lo crea a los binarios que no son modulos,
- * y sin esto el overlay se perdia en silencio. */
-static void mkdir_parents(const char *path)
+typedef struct {
+    int                  used;
+    unsigned long        seq;
+    char                 key[160];
+    int                  npicks;
+    CsnhypodbpManualPick picks[BPQ_MANUAL_MAX];
+} BpqManualSlot;
+
+static BpqManualSlot g_slots[BPQ_MANUAL_MAX_EVENTS];
+static char          g_active_key[160];
+static unsigned long g_seq;
+
+/* qid de una clave; -1 si no empieza por un entero seguido de ':' o fin. */
+static long long key_qid(const char *key)
 {
-    char tmp[512];
-    char *p;
+    char *end = NULL;
+    long long q;
 
-    if (!path || strlen(path) >= sizeof(tmp)) return;
-    snprintf(tmp, sizeof(tmp), "%s", path);
-    for (p = tmp + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = '\0';
-        (void)mkdir(tmp, 0755);
-        *p = '/';
-    }
+    if (!key || !key[0]) return -1;
+    q = strtoll(key, &end, 10);
+    if (end == key || (*end != ':' && *end != '\0')) return -1;
+    return (q > 0) ? q : -1;
 }
 
-/* Version del formato del archivo (primera linea). */
-static const char *kHeader = "# csnhypodbpQT manual picks v2";
+int bpq_manual_key_matches(const char *slot_key, const char *event_key)
+{
+    if (!slot_key || !slot_key[0]) return 1;
+    if (!event_key || !event_key[0]) return 0;
+    if (strcmp(slot_key, event_key) == 0) return 1;
+    /* Compatibilidad con formato `<qid>:<mod>:<version>`: coincide por qid si
+     * ninguno de los dos lleva un segundo qid distinto. */
+    {
+        const long long a = key_qid(slot_key), b = key_qid(event_key);
+        if (a > 0 && a == b) {
+            /* Si ambos son `<qid>:<otime>` (un solo ':') con otime distinto,
+             * NO fusionar dos sismos de sesiones distintas con el mismo qid. */
+            const char *ca = strchr(slot_key, ':');
+            const char *cb = strchr(event_key, ':');
+            const int two_a = ca && strchr(ca + 1, ':') != NULL;
+            const int two_b = cb && strchr(cb + 1, ':') != NULL;
+            if (two_a || two_b)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static BpqManualSlot *find_slot(const char *event_key)
+{
+    int i;
+
+    if (!event_key || !event_key[0]) return NULL;
+    for (i = 0; i < BPQ_MANUAL_MAX_EVENTS; i++) {
+        if (g_slots[i].used && strcmp(g_slots[i].key, event_key) == 0)
+            return &g_slots[i];
+    }
+    for (i = 0; i < BPQ_MANUAL_MAX_EVENTS; i++) {
+        if (g_slots[i].used && bpq_manual_key_matches(g_slots[i].key, event_key))
+            return &g_slots[i];
+    }
+    return NULL;
+}
+
+static void sync_active_slot(void)
+{
+    CsnhypodbpManualPick all[BPQ_MANUAL_MAX];
+    BpqManualSlot *s;
+    int n, i;
+
+    if (!g_active_key[0]) return;
+    n = csnhypodbp_manual_list(all, BPQ_MANUAL_MAX);
+    s = find_slot(g_active_key);
+    if (n <= 0) {
+        if (s) s->used = 0;
+        return;
+    }
+    if (!s) {
+        for (i = 0; i < BPQ_MANUAL_MAX_EVENTS; i++) {
+            if (!g_slots[i].used) {
+                s = &g_slots[i];
+                break;
+            }
+        }
+        if (!s) {
+            s = &g_slots[0];
+            for (i = 1; i < BPQ_MANUAL_MAX_EVENTS; i++) {
+                if (g_slots[i].seq < s->seq)
+                    s = &g_slots[i];
+            }
+        }
+        memset(s, 0, sizeof(*s));
+        snprintf(s->key, sizeof(s->key), "%s", g_active_key);
+    }
+    s->used = 1;
+    s->seq = ++g_seq;
+    s->npicks = (n <= BPQ_MANUAL_MAX) ? n : BPQ_MANUAL_MAX;
+    memcpy(s->picks, all, (size_t)s->npicks * sizeof(s->picks[0]));
+}
 
 int bpq_manual_set(const char *sta, const char *chan, char phase, double t)
 {
@@ -67,6 +140,7 @@ int bpq_manual_set(const char *sta, const char *chan, char phase, double t)
     csnhypodbp_manual_clear();
     for (i = 0; i < k; i++) csnhypodbp_manual_add(&keep[i]);
     csnhypodbp_manual_add(&p);
+    sync_active_slot();
     return 0;
 }
 
@@ -88,12 +162,14 @@ int bpq_manual_remove(const char *sta, char phase)
     if (!had) return 0;
     csnhypodbp_manual_clear();
     for (i = 0; i < k; i++) csnhypodbp_manual_add(&keep[i]);
+    sync_active_slot();
     return 1;
 }
 
 void bpq_manual_clear(void)
 {
     csnhypodbp_manual_clear();
+    sync_active_slot();
 }
 
 int bpq_manual_count(void)
@@ -106,158 +182,48 @@ int bpq_manual_list(CsnhypodbpManualPick *out, int max)
     return csnhypodbp_manual_list(out, max);
 }
 
-/* qid de una clave; -1 si no empieza por un entero seguido de ':' o fin. */
-static long long key_qid(const char *key)
+int bpq_manual_select_event(const char *event_key)
 {
-    char *end = NULL;
-    long long q;
+    BpqManualSlot *s;
+    int i;
 
-    if (!key || !key[0]) return -1;
-    q = strtoll(key, &end, 10);
-    if (end == key || (*end != ':' && *end != '\0')) return -1;
-    return (q > 0) ? q : -1;
-}
-
-int bpq_manual_key_matches(const char *file_key, const char *event_key)
-{
-    /* v1 sin clave: se acepta siempre (migracion). */
-    if (!file_key || !file_key[0]) return 1;
-    if (!event_key || !event_key[0]) return 0;
-    if (strcmp(file_key, event_key) == 0) return 1;
-    /* Formato viejo `<qid>:<mod>:<version>`: mismo evento si coincide el qid. */
-    {
-        const long long a = key_qid(file_key), b = key_qid(event_key);
-
-        if (a > 0 && a == b) return 1;
-    }
-    return 0;
-}
-
-int bpq_manual_path_for_event(const char *base, const char *event_key,
-                              char *out, size_t n)
-{
-    char safe[160];
-    size_t i, k, bl;
-
-    if (!base || !base[0] || !event_key || !event_key[0] || !out || n == 0)
-        return -1;
-    for (i = 0, k = 0; event_key[i] && k + 1 < sizeof(safe); i++) {
-        const char c = event_key[i];
-
-        if (c == ':' || c == '/' || c == ' ' || c == '\\') safe[k++] = '_';
-        else safe[k++] = c;
-    }
-    safe[k] = '\0';
-    bl = strlen(base);
-    if (bl > 6 && strcmp(base + bl - 6, ".picks") == 0)
-        snprintf(out, n, "%s.%s", base, safe);
-    else
-        snprintf(out, n, "%s.%s.picks", base, safe);
-    return 0;
-}
-
-int bpq_manual_save(const char *path, const char *event_key)
-{
-    CsnhypodbpManualPick all[BPQ_MANUAL_MAX];
-    FILE *f;
-    int n, i;
-
-    /* Sin evento no se guarda: escribir la lista actual bajo una clave vacia
-     * (o la de otro evento) borraria las picadas de ese evento. */
     if (!event_key || !event_key[0]) return -2;
-    if (!path || !path[0]) return -1;
-    mkdir_parents(path);
-    f = fopen(path, "w");
-    if (!f) return -1;
-    n = csnhypodbp_manual_list(all, BPQ_MANUAL_MAX);
-    fprintf(f, "%s %s\n", kHeader, event_key);
-    for (i = 0; i < n && i < BPQ_MANUAL_MAX; i++) {
-        /* `t` con 6 decimales: microsegundo, sobra para una picada.
-         * Si chan esta vacio se escribe "-" para conservar los 4 tokens. */
-        fprintf(f, "%s %s %c %.6f\n", all[i].sta,
-                all[i].chan[0] ? all[i].chan : "-", all[i].phase, all[i].t);
-    }
-    fclose(f);
-    return 0;
-}
+    if (g_active_key[0] && strcmp(g_active_key, event_key) == 0)
+        return (csnhypodbp_manual_count() > 0) ? 1 : 0;
 
-static int manual_load_impl(const char *path, const char *event_key,
-                            int allow_v1)
-{
-    CsnhypodbpManualPick tmp[BPQ_MANUAL_MAX];
-    char line[256];
-    int match = 0;                 /* 1 = la clave del archivo es la pedida */
-    int ntmp = 0;
-    FILE *f;
+    sync_active_slot();
+    snprintf(g_active_key, sizeof(g_active_key), "%s", event_key);
 
-    if (!path || !path[0] || !event_key || !event_key[0]) return -2;
-    f = fopen(path, "r");
-    if (!f) return 0;              /* sin archivo = overlay vacio, no es error */
-
-    /* Primera linea: "# ... v2 <clave>"; un encabezado v1 no lleva clave y se
-     * acepta solo cuando allow_v1 != 0 (archivo propio del evento, no el
-     * fallback legado compartido que contaminaria eventos ajenos). Un archivo
-     * del evento VACIO (0 bytes) es un overlay limpiado a proposito. */
-    if (!fgets(line, sizeof(line), f)) {
-        match = allow_v1 ? 1 : 0;
-    } else if (line[0] == '#') {
-        const char *v2 = strstr(line, " v2 ");
-
-        if (v2) {
-            char key[128] = "";
-            size_t k;
-
-            snprintf(key, sizeof(key), "%s", v2 + 4);
-            k = strlen(key);
-            while (k > 0 && (key[k - 1] == '\n' || key[k - 1] == '\r'))
-                key[--k] = '\0';
-            match = bpq_manual_key_matches(key, event_key);
-        } else {
-            match = allow_v1 ? 1 : 0;
-        }
-    } else {
-        /* Formato v1 sin encabezado: la primera linea ya es una picada. */
-        match = allow_v1 ? 1 : 0;
-        rewind(f);
-    }
-    if (!match) {
-        fclose(f);
-        return -1;                 /* de otro evento: la lista queda intacta */
-    }
-
-    while (fgets(line, sizeof(line), f)) {
-        CsnhypodbpManualPick p;
-        char sta[32] = "", chan[32] = "", phase = 0;
-        double t = 0.0;
-
-        if (line[0] == '#' || line[0] == '\n') continue;
-        if (ntmp >= BPQ_MANUAL_MAX) continue;
-        if (sscanf(line, "%31s %31s %c %lf", sta, chan, &phase, &t) != 4)
-            continue;
-        if (phase != 'P' && phase != 'S') continue;
-        memset(&p, 0, sizeof(p));
-        snprintf(p.sta, sizeof(p.sta), "%s", sta);
-        if (strcmp(chan, "-") != 0)
-            snprintf(p.chan, sizeof(p.chan), "%s", chan);
-        p.phase = phase;
-        p.t = t;
-        tmp[ntmp++] = p;
-    }
-    fclose(f);
-
-    /* Solo ahora se reemplaza la lista: un archivo de otro evento no deja el
-     * overlay a medias. */
     csnhypodbp_manual_clear();
-    for (int i = 0; i < ntmp; i++) csnhypodbp_manual_add(&tmp[i]);
+    s = find_slot(event_key);
+    if (!s || s->npicks <= 0) return 0;
+
+    s->seq = ++g_seq;
+    snprintf(s->key, sizeof(s->key), "%s", event_key);
+    for (i = 0; i < s->npicks; i++)
+        csnhypodbp_manual_add(&s->picks[i]);
     return 1;
 }
 
-int bpq_manual_load(const char *path, const char *event_key)
+void bpq_manual_drop_event(const char *event_key)
 {
-    return manual_load_impl(path, event_key, 1);
+    BpqManualSlot *s;
+
+    if (event_key && event_key[0]) {
+        while ((s = find_slot(event_key)) != NULL)
+            s->used = 0;
+        if (g_active_key[0] && bpq_manual_key_matches(g_active_key, event_key))
+            csnhypodbp_manual_clear();
+    } else {
+        csnhypodbp_manual_clear();
+        sync_active_slot();
+    }
 }
 
-int bpq_manual_load_legacy(const char *path, const char *event_key)
+void bpq_manual_reset_all(void)
 {
-    return manual_load_impl(path, event_key, 0);
+    memset(g_slots, 0, sizeof(g_slots));
+    g_active_key[0] = '\0';
+    g_seq = 0;
+    csnhypodbp_manual_clear();
 }

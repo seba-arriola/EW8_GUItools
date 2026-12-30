@@ -40,7 +40,7 @@
 char MyModName[MAX_STR];
 char RingName[MAX_STR];
 char QuakeFile[MAX_STR];
-char DbEnvFile[MAX_STR];
+char DbEnvFile[MAX_STR] = "hypodb.d";
 int  g_db_hours = 24;                /* ventana de historial de la BD (horas) */
 char MapImageFile[MAX_STR];
 int HeartBeatInt;

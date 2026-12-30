@@ -169,6 +169,56 @@ int main(void)
         assert(ssol.manual == 0);
     }
 
+    /* Politica IngestLocalSolutions 0 (estacion de trabajo) vs 1 (servidor):
+     * con 0, `hypodb_feed_arc` y `hypodb_feed_mag` no ingresan soluciones
+     * automaticas locales, mientras `hypodb_feed_confirmed` si persiste. */
+    {
+        HypodbConfig wcfg;
+        HypodbState *wst;
+        char arc_ws[1024];
+        MAG_INFO wm;
+        char wmbuf[512];
+
+        memset(&wcfg, 0, sizeof wcfg);
+        wcfg.group_pick_tol_sec = 0.1;
+        wcfg.group_min_match_picks = 2;
+        wcfg.event_max_dt_sec = 300.0;
+        wcfg.ingest_local_configured = 1;
+        wcfg.ingest_local_solutions = 0;
+
+        wst = hypodb_state_new(&wcfg);
+        assert(wst);
+        assert(hypodb_state_ingest_local(wst) == 0);
+
+        memset(arc_ws, ' ', 197);
+        memcpy(arc_ws, "2026101012000000", 16);
+        memcpy(arc_ws + 16, "33S4500070W660001250   4180 10  35", 34);
+        memcpy(arc_ws + 136, "0000888111", 10);
+        memcpy(arc_ws + 178, "0001", 4);
+        arc_ws[174] = 'M';
+        arc_ws[197] = '\n';
+        arc_ws[198] = '\0';
+
+        assert(hypodb_feed_arc(wst, arc_ws, strlen(arc_ws), 162, 0) == 0);
+        memset(&wm, 0, sizeof wm);
+        snprintf(wm.qid, sizeof wm.qid, "888111");
+        wm.origin_version = 162;
+        snprintf(wm.szmagtype, sizeof wm.szmagtype, "ML");
+        wm.mag = 4.2;
+        wm.nstations = 5;
+        snprintf(wm.algorithm, sizeof wm.algorithm, "CSNNet");
+        assert(wr_mag_scnl(&wm, wmbuf, sizeof wmbuf) == 0);
+        assert(hypodb_feed_mag(wst, wmbuf, strlen(wmbuf)) == 0);
+
+        /* La confirmada manual si es aceptada en modo estacion de trabajo. */
+        assert(hypodb_feed_confirmed(wst, arc_ws, strlen(arc_ws), 163) == 0);
+
+        hypodb_state_set_ingest_local(wst, 1);
+        assert(hypodb_state_ingest_local(wst) == 1);
+        assert(hypodb_feed_arc(wst, arc_ws, strlen(arc_ws), 162, 0) == 0);
+        hypodb_state_free(wst);
+    }
+
     hypodb_state_free(st);
     printf("ALL HYPODB GROUP EVENTS TESTS PASSED\n");
     return 0;

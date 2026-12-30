@@ -155,10 +155,25 @@ int main(void)
         assert(arcp && strncmp(arcp, "202610291700 6", 14) == 0);
     }
 
-    /* --- mag_parse --- */
-    assert(csnhypodbp_mag_parse("{\"event\":\"x\",\"ML\":5.20,\"nML\":10,\"Mwp\":null,\"nMwp\":0,}", &mag) == 0);
+    /* --- mag_parse (incluyendo lecturas por estacion de csnmags --pipe) --- */
+    assert(csnhypodbp_mag_parse(
+        "{\"event\":\"x\",\"ML\":5.20,\"nML\":10,\"Mwp\":null,\"nMwp\":0,"
+        "\"stations\":["
+        "{\"kind\":0,\"sta\":\"GO01\",\"net\":\"C1\",\"chan\":\"HHN\",\"loc\":\"--\",\"amp\":12.5,\"mag\":5.15},"
+        "{\"kind\":0,\"sta\":\"GO02\",\"net\":\"C1\",\"chan\":\"HHE\",\"loc\":\"00\",\"amp\":14.0,\"mag\":5.25}"
+        "]}",
+        &mag) == 0);
     assert(strcmp(mag.ml, "5.2-10") == 0);
     assert(mag.mwp[0] == '\0');
+    assert(mag.nsta_readings == 2);
+    assert(mag.sta_readings[0].kind == 0);
+    assert(strcmp(mag.sta_readings[0].sta, "GO01") == 0);
+    assert(strcmp(mag.sta_readings[0].net, "C1") == 0);
+    assert(strcmp(mag.sta_readings[0].chan, "HHN") == 0);
+    assert(fabs(mag.sta_readings[0].amp - 12.5) < 1e-6);
+    assert(fabs(mag.sta_readings[0].mag - 5.15) < 1e-6);
+    assert(strcmp(mag.sta_readings[1].sta, "GO02") == 0);
+    assert(fabs(mag.sta_readings[1].mag - 5.25) < 1e-6);
 
     /* --- manual_state round-trip --- */
     memset(&sol, 0, sizeof(sol));

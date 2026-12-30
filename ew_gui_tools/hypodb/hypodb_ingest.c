@@ -91,6 +91,7 @@ typedef struct {
 struct HypodbState {
     HypodbConfig      cfg;
     EwGuiDb          *db;
+    int               ingest_local;
     HypodbGroup       groups[HYPODB_MAX_GROUPS];
     int               ngroups;
     HypodbPendingMag  pmag[HYPODB_MAX_PENDING_MAGS];
@@ -221,7 +222,21 @@ HypodbState *hypodb_state_new(const HypodbConfig *cfg)
     if (!st)
         return NULL;
     st->cfg = *cfg;
+    st->ingest_local = cfg->ingest_local_configured
+                           ? (cfg->ingest_local_solutions != 0)
+                           : 1;
     return st;
+}
+
+void hypodb_state_set_ingest_local(HypodbState *st, int enable)
+{
+    if (st)
+        st->ingest_local = enable ? 1 : 0;
+}
+
+int hypodb_state_ingest_local(const HypodbState *st)
+{
+    return st ? st->ingest_local : 0;
 }
 
 void hypodb_state_free(HypodbState *st)
@@ -1085,6 +1100,8 @@ int hypodb_feed_arc(HypodbState *st, const char *msg, size_t len, int mod,
 
     if (!st || !msg)
         return -1;
+    if (!st->ingest_local)
+        return 0;
     if (csnhypodbp_parse_solution(msg, len, mod, &sol) != 0) {
         if (st->cfg.debug)
             logit("et", "hypodb_ingest: ARC ilegible, descartado (len=%zu, mod=%d)\n",
@@ -1122,6 +1139,7 @@ int hypodb_feed_arc(HypodbState *st, const char *msg, size_t len, int mod,
         flush_pending_mags(st, g, mod);
         if (sol.pref_mag) g->pref_mag = sol.pref_mag;
         update_preferred(st, g);
+        (void)ewguidb_notify_event(st->db, g->event_id);
     } else if (!history) {
         char origin_id[64];
         if (hypodb_origin_id(origin_id, sizeof origin_id, g->event_id, mod) == 0)
@@ -1181,7 +1199,10 @@ int hypodb_feed_confirmed(HypodbState *st, const char *msg, size_t len, int mod)
     }
     logit("t", "hypodb_ingest: confirmacion %s:%d:%u guardada (qid=%d, %d picks)\n",
           eid, mod, sol.version, sol.qid, sol.npicks);
-    return update_preferred(st, g);
+    if (update_preferred(st, g) != 0)
+        return -1;
+    (void)ewguidb_notify_event(st->db, g->event_id);
+    return 0;
 }
 
 int hypodb_feed_mag(HypodbState *st, const char *msg, size_t len)
@@ -1193,6 +1214,8 @@ int hypodb_feed_mag(HypodbState *st, const char *msg, size_t len)
 
     if (!st || !msg || len == 0)
         return -1;
+    if (!st->ingest_local)
+        return 0;
 
     setlocale(LC_NUMERIC, "C");
     memset(&mag, 0, sizeof mag);
@@ -1222,8 +1245,10 @@ int hypodb_feed_mag(HypodbState *st, const char *msg, size_t len)
             logit("e", "hypodb_ingest: magnitud no aplicada (qid=%d mod=%d tipo=%s): %s\n",
                   qid, mod, type, (err && err[0]) ? err : "sin detalle");
         }
-        if (st->db)
+        if (st->db) {
             update_preferred(st, g);
+            (void)ewguidb_notify_event(st->db, g->event_id);
+        }
     } else {
         store_pending_mag(st, qid, mod, type, mag.mag, mag.error,
                           mag.nstations, mag.algorithm, msg, len);

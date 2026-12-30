@@ -216,10 +216,12 @@ int bpq_rings_drain(BpqRings *r, BpqArcFn arc, BpqMagFn mag, BpqPickFn pick,
     }
     if (err && errn) err[0] = '\0';
 
-    n += drain_one(r, &r->in, r->cfg.in_ring, arc, mag, pick, ud, err, errn);
-    if (r->have_raw)
-        n += drain_one(r, &r->in_raw, r->cfg.in_ring_raw, arc, mag, pick, ud, err, errn);
-    if (r->have_pick)
+    if (arc || mag) {
+        n += drain_one(r, &r->in, r->cfg.in_ring, arc, mag, pick, ud, err, errn);
+        if (r->have_raw)
+            n += drain_one(r, &r->in_raw, r->cfg.in_ring_raw, arc, mag, pick, ud, err, errn);
+    }
+    if (r->have_pick && pick)
         n += drain_one(r, &r->in_pick, r->cfg.in_ring_pick, arc, mag, pick, ud, err, errn);
     return n;
 }

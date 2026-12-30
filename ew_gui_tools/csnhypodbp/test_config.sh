@@ -165,11 +165,16 @@ rc=$?
 [ "$rc" -ne 0 ] && echo "ok  : datos ausentes -> rc != 0" || { echo "FAIL: datos ausentes rc=$rc"; fails=$((fails+1)); }
 ck  "check-profiles: slab FALLA"    'slab FALLA'                          "$TMP/cpn.txt"
 
-# Falta una clave obligatoria (StateFile).
-grep -v '^StateFile' "$TMP/ok.d" > "$TMP/nomiss.d"
+# Falta una clave obligatoria (StaFile). StateFile ya es opcional/retirado.
+grep -v '^StaFile' "$TMP/ok.d" > "$TMP/nomiss.d"
 "$BIN" --print-config "$TMP/nomiss.d" > "$TMP/nom.txt" 2>&1
 rc=$?
 [ "$rc" -ne 0 ] && echo "ok  : falta clave obligatoria -> rc != 0" || { echo "FAIL: falta clave rc=$rc"; fails=$((fails+1)); }
+
+grep -v '^StateFile' "$TMP/ok.d" > "$TMP/nostate.d"
+"$BIN" --print-config "$TMP/nostate.d" > "$TMP/nostate.txt" 2>&1
+rc=$?
+[ "$rc" -eq 0 ] && echo "ok  : sin StateFile funciona (persistencia en BD)" || { echo "FAIL: exigio StateFile rc=$rc"; fails=$((fails+1)); }
 
 # ProfileCols invalido: se ignora y quedan los defaults.
 sed 's/^ProfileCols     3 7/ProfileCols     0 -1/' "$TMP/ok.d" > "$TMP/badcols.d"

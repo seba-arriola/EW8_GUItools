@@ -206,7 +206,7 @@ fi
 # Cambiar de Origin no puede borrar las picadas; guardar exige la misma clave.
 if grep -q 'm_selEventKey != m_manKey' "$ui" &&
    ! grep -q 'm_selKey != m_manKey' "$ui" &&
-   grep -q 'm_manKey != m_selEventKey' "$ui"; then
+   grep -q 'bpq_manual_select_event' "$ui"; then
     ok "overlay manual por evento (no por solucion)"
 else
     bad "el overlay manual sigue atado a la solucion"

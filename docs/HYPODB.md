@@ -1,9 +1,24 @@
 # HYPODB — base de datos hipocentral
 
-Almacén **PostgreSQL** de la información hipocentral del sistema, importado tal cual del
-proyecto `test_db` (simplificación QuakeML para el CSN). Sustituye el flujo hipocentral por
-archivos (`csnhypodbp_hist.txt`, el CSV de `csnstaevdisp`): los **anillos siguen siendo el
-transporte en vivo** y la BD es el **store persistente** que consultan los visores.
+Almacén **PostgreSQL** central de la información hipocentral del sistema (`db/schema.sql`,
+simplificación QuakeML para el CSN). Todo el intercambio y persistencia de soluciones, picadas
+asociadas y magnitudes del sistema opera **exclusivamente a través de los ring buffers de
+EarthWorm y PostgreSQL** (sin archivos de estado ni intercambio en texto):
+
+- **Anillos de EarthWorm**: transporte en tiempo real del pipeline sísmico (`SLINK_RING` →
+  `PICK_RING` → `HYPO_RING` / `HYPO_RING_REF` → `hypodb_ingest`).
+- **PostgreSQL (`hypodb.d`)**: fuente única de verdad y sincronización en vivo (`LISTEN/NOTIFY` en
+  el canal `ew_hypodb_events` + resumen MD5 de respaldo) para todas las interfaces gráficas
+  (`csnhypodbpQT`, `csnrvQT`, `csnstaevdispQT`), tanto locales como en estaciones de trabajo
+  remotas por red TCP.
+- **Modelo Servidor Principal + Estaciones de Trabajo (`IngestLocalSolutions`)**:
+  - **Servidor principal (`IngestLocalSolutions 1` en `hypodb.d`)**: ejecuta el pipeline completo y
+    persiste en PostgreSQL todas las soluciones y magnitudes automáticas determinadas localmente.
+  - **Estaciones de trabajo de analistas (`IngestLocalSolutions 0` en `hypodb.d`)**: se conectan
+    por red a la misma base PostgreSQL y al sistema de ondas, **no** envían soluciones automáticas
+    locales a PostgreSQL, leen todos los eventos desde la BD en vivo y escriben directamente en
+    PostgreSQL únicamente las soluciones procesadas y confirmadas manualmente con el botón
+    **`Confirm`** en `csnhypodbpQT`.
 
 ## Esquema
 
@@ -36,14 +51,23 @@ El nombre del proyecto, el del contenedor, el puerto y el `restart` se interpola
 (`${COMPOSE_PROJECT_NAME:-ew8_hypodb}`, `${DB_PORT:-5435}`, `${DB_RESTART:-unless-stopped}`), que es
 lo que permite tener **una instancia por worktree** (ver "Instancias" abajo).
 
-Credenciales en **`run_working_v8/params/db.env`** (no versionado; versionado `db.env.example`):
+Configuración centralizada de conexión y política de escritura en **`run_working_v8/params/hypodb.d`**
+(compartida automáticamente por `hypodb_ingest`, `csnhypodbpQT`, `csnrvQT`, `csnstaevdispQT` y
+`pickml_fetch` mediante `ewguidb_config_load` en `common`):
 
 ```
-DB_HOST / DB_PORT / DB_NAME / DB_USER / DB_PASSWORD          # conexión de los módulos (libpq)
-POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB              # inicialización del contenedor
+DbHost               127.0.0.1    # IP o hostname del servidor PostgreSQL (local o remoto)
+DbPort               5435         # puerto TCP
+DbName               csn_hypo
+DbUser               csn
+DbPassword           csn_dev_only
+IngestLocalSolutions 1            # 1 = servidor principal; 0 = estacion de trabajo (solo lectura + Confirm)
 ```
 
-Las variables de entorno tienen precedencia sobre el archivo al conectar desde los módulos.
+Para la gestión del contenedor Docker local (`ew8_db.sh` y aislamiento de puertos por worktree),
+sigue soportándose `run_working_v8/params/db.env` (`DB_HOST`/`DB_PORT`/... y `POSTGRES_*`), y las
+variables de entorno homónimas (`DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`,
+`INGEST_LOCAL_SOLUTIONS`) tienen precedencia sobre `hypodb.d`.
 
 ## Ciclo de vida
 

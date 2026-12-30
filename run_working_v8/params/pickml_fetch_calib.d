@@ -8,9 +8,8 @@
 # `stations.sta` trae los canales EXACTOS del evento: usarlo como StaFile evita
 # el desajuste histórico de HHZ/BHZ.
 
-# Credenciales de la BD. db.env apunta a la instancia dev (5438); para calibrar
-# contra el dump con picadas manuales hay que apuntarlo a 5435.
-DbEnvFile    db.env
+# Credenciales de la BD centralizadas en `hypodb.d` (con override opcional
+# por variables de entorno DB_HOST/DB_PORT/...).
 
 # Fuente de ondas: primero el store local (rápido), SDS como respaldo. Con
 # eventos de los últimos 7 días (RetentionDays) el SDS no se toca.

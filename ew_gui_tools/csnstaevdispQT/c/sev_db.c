@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "ewgui/db.h"
 
@@ -18,7 +19,13 @@
 #include "sev_internal.h"
 
 struct SevDb {
-    EwGuiDb *db;    /* NULL si no hay conexion */
+    EwGuiDb *db;
+    int      listening;
+    char     watermark[64];
+    time_t   last_wm_check;
+    int      loaded_once;
+    SevEvent cached[SEV_MAX_EVENTS];
+    size_t   cached_n;
 };
 
 size_t sev_events_from_rows(const void *rows_, int n,
@@ -81,6 +88,8 @@ SevDb *sev_db_open(const SevConfig *cfg, char *err, size_t errlen)
         return NULL;
     }
     d->db = db;
+    if (ewguidb_listen_events(d->db) == 0)
+        d->listening = 1;
     return d;
 }
 
@@ -96,18 +105,77 @@ int sev_db_refresh(SevDb *d, int hours,
                    SevEvent *out, size_t max, size_t *n)
 {
     EwGuiMapEvent *evs = NULL;
-    int cnt = 0;
+    int cnt = 0, need_query = 0, nrc;
+    time_t now = time(NULL);
 
     if (n)
         *n = 0;
     if (!d || !d->db || !out || max == 0)
         return -1;
+    if (hours <= 0)
+        hours = 24;
 
-    if (ewguidb_query_map_events(d->db, hours, &evs, &cnt) < 0)
+    if (!d->listening && ewguidb_listen_events(d->db) == 0)
+        d->listening = 1;
+
+    if (!d->loaded_once) {
+        need_query = 1;
+    } else {
+        nrc = ewguidb_poll_notifications(d->db);
+        if (nrc > 0) {
+            need_query = 1;
+        } else if (nrc < 0) {
+            if (ewguidb_ping_or_reset(d->db) == 0) {
+                d->listening = 1;
+                need_query = 1;
+            } else {
+                d->loaded_once = 0;
+                d->cached_n = 0;
+                return -1;
+            }
+        } else if (d->last_wm_check <= 0 || (now - d->last_wm_check) >= 2) {
+            char wm[64] = "";
+            d->last_wm_check = now;
+            if (ewguidb_query_watermark(d->db, hours, wm, sizeof(wm)) == 0 &&
+                wm[0]) {
+                if (strcmp(wm, d->watermark) != 0) {
+                    snprintf(d->watermark, sizeof(d->watermark), "%s", wm);
+                    need_query = 1;
+                }
+            } else {
+                need_query = 1;
+            }
+        }
+    }
+
+    if (!need_query) {
+        size_t copy_n = (d->cached_n < max) ? d->cached_n : max;
+        if (copy_n > 0)
+            memcpy(out, d->cached, copy_n * sizeof(out[0]));
+        if (n)
+            *n = copy_n;
+        return 0;
+    }
+
+    if (ewguidb_query_map_events(d->db, hours, &evs, &cnt) < 0) {
+        d->loaded_once = 0;
+        d->cached_n = 0;
         return -1;   /* paridad: la lista queda vacia */
+    }
 
-    if (n)
-        *n = sev_events_from_rows(evs, cnt, out, max);
+    d->cached_n = sev_events_from_rows(evs, cnt, d->cached, SEV_MAX_EVENTS);
     ewguidb_rows_free(evs);
+    d->loaded_once = 1;
+    d->last_wm_check = now;
+    (void)ewguidb_query_watermark(d->db, hours, d->watermark,
+                                  sizeof(d->watermark));
+
+    {
+        size_t copy_n = (d->cached_n < max) ? d->cached_n : max;
+        if (copy_n > 0)
+            memcpy(out, d->cached, copy_n * sizeof(out[0]));
+        if (n)
+            *n = copy_n;
+    }
     return 0;
 }

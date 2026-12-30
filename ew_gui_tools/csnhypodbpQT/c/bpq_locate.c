@@ -162,10 +162,12 @@ int bpq_locate_run_gates(const BpqConfig *cfg, const BpqStations *st,
                          char *err, size_t errn)
 {
     CsnhypodbpSolution sol;
-    const char *ewp, *ewh, *ewv, *sel, *use_ewp;
-    char ov_dir[256] = "";
+    const char *ewp, *ewh, *ewv, *sel;
+    int gate_on[4] = { 0, 0, 0, 0 };
+    double gate_min[4] = { 0.0, 0.0, 0.0, 0.0 };
+    double gate_max[4] = { 0.0, 0.0, 0.0, 0.0 };
     double fix;
-    int rc, np, made_ov = 0;
+    int rc, np, k;
 
     if (!out) return 0;
     memset(out, 0, sizeof(*out));
@@ -228,19 +230,28 @@ int bpq_locate_run_gates(const BpqConfig *cfg, const BpqStations *st,
 
     csnhypodbp_locate_keep_tmp(cfg->locate_keep_tmp);
     /* `fix_depth_km` < 0 = usa el `Fix`/`FixedDepthKm` del .d; >= 0 = override de
-     * la barra (el refinador copia la cfg con `FixedDepthKm`). */
+     * la barra (se pasa por CLI/pipes al localizador, sin copiar .d a /tmp). */
     fix = (fix_depth_km >= 0.0)
               ? fix_depth_km
               : (cfg->fix_depth_on ? cfg->fix_depth_km : -1.0);
-    made_ov = bpq_mag_prepare_params(cfg, gates, ewp, ov_dir, sizeof(ov_dir));
-    use_ewp = made_ov ? ov_dir : ewp;
-    rc = csnhypodbp_locate_run(cfg->locators, cfg->n_locators, sel,
-                               use_ewp, ewh, ewv, NULL,
-                               &sol, NULL, 0, trace, ntr, ovr, novr, kind_mask,
-                               fix,
-                               cfg->locator_timeout_s, NULL, NULL, cancel,
-                               &out->sol, &out->mag, err, errn);
-    if (made_ov) bpq_mag_cleanup_params(ov_dir);
+    if (gates) {
+        for (k = 0; k < 4; k++) {
+            gate_on[k] = gates[k].on ? 1 : 0;
+            gate_min[k] = gates[k].min_deg;
+            gate_max[k] = gates[k].max_deg;
+        }
+    }
+    rc = csnhypodbp_locate_run_ex(cfg->locators, cfg->n_locators, sel,
+                                  ewp, ewh, ewv,
+                                  cfg->mag_config_file[0] ? cfg->mag_config_file
+                                                          : NULL,
+                                  gates ? gate_on : NULL,
+                                  gates ? gate_min : NULL,
+                                  gates ? gate_max : NULL,
+                                  &sol, NULL, 0, trace, ntr, ovr, novr,
+                                  kind_mask, fix,
+                                  cfg->locator_timeout_s, NULL, NULL, cancel,
+                                  &out->sol, &out->mag, err, errn);
     if (rc != 0) {
         /* `err` ya trae el motivo real del nucleo (timeout / ref.err / ARC). */
         if (err && errn && !err[0])

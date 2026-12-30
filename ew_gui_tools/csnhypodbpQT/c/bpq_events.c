@@ -637,6 +637,52 @@ void bpq_events_swap(BpqEvents *dst, BpqEvents *src)
         if (src->groups[i]) src->groups[i]->owner = src;
 }
 
+const char *bpq_events_event_id(const BpqEvents *e, const BpqEvent *ev)
+{
+    int gi;
+
+    if (!e || !ev) return "";
+    for (gi = 0; gi < e->ngroups; gi++) {
+        if ((const BpqEvent *)e->groups[gi] == ev)
+            return e->event_ids[gi];
+    }
+    return "";
+}
+
+void bpq_events_preserve_picks(BpqEvents *dst, const BpqEvents *old)
+{
+    int i, j, oi, oj;
+
+    if (!dst || !old) return;
+    for (i = 0; i < dst->ngroups; i++) {
+        BpqGroup *dg = dst->groups[i];
+        const BpqGroup *og = NULL;
+
+        if (!dg) continue;
+        if (dst->event_ids[i][0]) {
+            oi = find_event_group(old, dst->event_ids[i]);
+            if (oi >= 0) og = old->groups[oi];
+        }
+        if (!og) continue;
+        for (j = 0; j < dg->nsols; j++) {
+            CsnhypodbpSolution *ds = &dg->sols[j];
+
+            if (ds->npicks > 0 || !ds->origin_id[0]) continue;
+            for (oj = 0; oj < og->nsols; oj++) {
+                const CsnhypodbpSolution *os = &og->sols[oj];
+
+                if (os->npicks > 0 && os->origin_id[0] &&
+                    strcmp(ds->origin_id, os->origin_id) == 0) {
+                    memcpy(ds->picks, os->picks,
+                           (size_t)os->npicks * sizeof(os->picks[0]));
+                    ds->npicks = os->npicks;
+                    break;
+                }
+            }
+        }
+    }
+}
+
 int bpq_events_set_sol_picks(BpqEvents *e, const BpqEvent *ev, int j,
                              const CsnhypodbpPick *picks, int npicks)
 {

@@ -72,8 +72,11 @@ int BpqRingWorker::drainNow()
     if (!m_rings || !m_events) return 0;
     before = m_narc;
 
-    n = bpq_rings_drain(m_rings, bpq_worker_arc_cb, bpq_worker_mag_cb,
-                        bpq_worker_pick_cb, this, err, sizeof(err));
+    /* Los eventos y magnitudes se sincronizan exclusivamente desde PostgreSQL;
+     * el anillo solo drena InRingPick (PICK_RING) para mostrar picadas sueltas
+     * en la ventana de captura de las trazas. */
+    n = bpq_rings_drain(m_rings, nullptr, nullptr, bpq_worker_pick_cb,
+                        this, err, sizeof(err));
     if (n < 0) {
         if (!m_warned_error) {
             m_warned_error = true;

@@ -18,6 +18,8 @@ Q_DECLARE_OPAQUE_POINTER(BpqEvents *)
 Q_DECLARE_METATYPE(BpqEvents *)
 Q_DECLARE_METATYPE(BpqSearchParams)
 
+class QTimer;
+
 class BpqDbWorker : public QObject
 {
     Q_OBJECT
@@ -28,16 +30,26 @@ public:
 public slots:
     void runSearch(quint64 job, const BpqSearchParams &params);
     void runRecent(quint64 job, int hours);
+    void startLiveSync(int hours);
+    void setLivePaused(bool paused);
+    void triggerSyncNow();
 
 signals:
     void searchFinished(quint64 job, BpqEvents *store, const QString &err);
     void recentFinished(quint64 job, BpqEvents *store, const QString &err);
+    void liveSyncFinished(BpqEvents *store);
+
+private slots:
+    void onPollTick();
 
 private:
     bool ensureOpen(QString *err);
 
     const BpqConfig *m_cfg = nullptr;
     BpqDb           *m_db = nullptr;
+    QTimer          *m_pollTimer = nullptr;
+    int              m_hours = 24;
+    bool             m_livePaused = false;
 };
 
 #endif /* BPQ_DB_WORKER_H */

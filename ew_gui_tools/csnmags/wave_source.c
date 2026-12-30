@@ -74,6 +74,47 @@ static int trace_index(WaveSource *w)
     return 0;
 }
 
+static int trace_index_mem(WaveSource *w)
+{
+    TRACE2_HEADER head;
+    size_t pos = 0;
+    int cap = 256;
+
+    w->idx = (MagTraceIndex *)malloc((size_t)cap * sizeof(MagTraceIndex));
+    w->nidx = 0;
+    if (!w->idx) return -1;
+
+    while (pos + sizeof(TRACE2_HEADER) <= w->mem_len) {
+        size_t sbytes;
+        memcpy(&head, w->mem_buf + pos, sizeof(TRACE2_HEADER));
+        if (head.nsamp <= 0 || head.nsamp > MAG_MAX_TRACE) break;
+        pos += sizeof(TRACE2_HEADER);
+        sbytes = (size_t)head.nsamp * sizeof(int32_t);
+        if (pos + sbytes > w->mem_len) break;
+
+        if (w->nidx >= cap) {
+            MagTraceIndex *ni;
+            cap *= 2;
+            ni = (MagTraceIndex *)realloc(w->idx, (size_t)cap * sizeof(MagTraceIndex));
+            if (!ni) return -1;
+            w->idx = ni;
+        }
+        {
+            MagTraceIndex *e = &w->idx[w->nidx++];
+            scnl_copy(e->sta, sizeof(e->sta), head.sta);
+            scnl_copy(e->net, sizeof(e->net), head.net);
+            scnl_copy(e->chan, sizeof(e->chan), head.chan);
+            scnl_copy(e->loc, sizeof(e->loc), head.loc);
+            e->starttime = head.starttime;
+            e->nsamp     = head.nsamp;
+            e->offset    = (long)pos;
+            e->samprate  = head.samprate;
+        }
+        pos += sbytes;
+    }
+    return 0;
+}
+
 static int scnl_match(const char *a, const char *b)
 {
     /* vacío en el filtro => comodín */
@@ -147,8 +188,16 @@ static int trace_get(WaveSource *w, const char *sta, const char *net,
         if (fabs(e->samprate - rate) > 1e-6) continue;
         endt = e->starttime + (double)(e->nsamp - 1) / e->samprate;
         if (endt < t0 || e->starttime > t1) continue;
-        if (fseek(w->trace, e->offset, SEEK_SET) != 0) break;
-        if (fread(buf, sizeof(int32_t), (size_t)e->nsamp, w->trace) != (size_t)e->nsamp) break;
+        if (w->mode == WSRC_MEM) {
+            size_t sbytes = (size_t)e->nsamp * sizeof(int32_t);
+            if (!w->mem_buf || e->offset < 0 ||
+                (size_t)e->offset + sbytes > w->mem_len)
+                break;
+            memcpy(buf, w->mem_buf + (size_t)e->offset, sbytes);
+        } else {
+            if (fseek(w->trace, e->offset, SEEK_SET) != 0) break;
+            if (fread(buf, sizeof(int32_t), (size_t)e->nsamp, w->trace) != (size_t)e->nsamp) break;
+        }
         off = lround((e->starttime - req_start) * rate);
         for (j = 0; j < e->nsamp; j++) {
             long k = off + j;
@@ -352,6 +401,16 @@ int wave_open(WaveSource *w, const MagConfig *cfg, const char *traces_or_null)
     return -1;
 }
 
+int wave_open_mem(WaveSource *w, const MagConfig *cfg, const void *buf, size_t len)
+{
+    if (!w || !cfg || (!buf && len > 0)) return -1;
+    memset(w, 0, sizeof(*w));
+    w->mode = WSRC_MEM;
+    w->mem_buf = (const uint8_t *)buf;
+    w->mem_len = len;
+    return trace_index_mem(w);
+}
+
 void wave_close(WaveSource *w)
 {
     if (!w) return;
@@ -368,7 +427,8 @@ int wave_get(WaveSource *w, const char *sta, const char *net, const char *chan,
              const char *loc, double t0, double t1, MagTrace *out)
 {
     if (!w) return -1;
-    if (w->mode == WSRC_TRACES) return trace_get(w, sta, net, chan, loc, t0, t1, out);
+    if (w->mode == WSRC_TRACES || w->mode == WSRC_MEM)
+        return trace_get(w, sta, net, chan, loc, t0, t1, out);
     if (w->mode == WSRC_STORE) {
         /* Politica de fuentes (toda por .d): lo reciente del store y lo mas
          * antiguo que SdsFallbackHours del archivo SDS. */

@@ -51,7 +51,7 @@
 char MyModName[MAX_STR] = "MOD_STAEVDISP";   /* Earthworm module name */
 char RingName[MAX_STR] = "HYPO_RING";        /* hypo solutions ring */
 char StaFile[MAX_STR] = "";                  /* station list file (con lat/lon/elev) */
-char DbEnvFile[MAX_STR] = "";                /* credenciales PostgreSQL (historial) */
+char DbEnvFile[MAX_STR] = "hypodb.d";        /* credenciales PostgreSQL (hypodb.d) */
 int  g_db_hours = 24;                        /* ventana de historial (horas) */
 char MapImageFile[MAX_STR] = "";             /* base map image file */
 int  HeartBeatInt = 30;                      /* heartbeat interval (seconds) */
@@ -135,8 +135,8 @@ static GApplication *g_app = NULL;   /* para salir desde el timer de Earthworm *
 
 int ReadConfig(char *configfile) {
     /* Parametros obligatorios: MyModuleId, RingName, HeartBeatInt, LogFile,
-       DbEnvFile, MapImageFile, StaFile, StationSize. */
-    int ncommand = 8, nmiss = 0, i;
+       MapImageFile, StaFile, StationSize (DbEnvFile es opcional -> hypodb.d). */
+    int ncommand = 7, nmiss = 0, i;
     char init[10] = {0};
     char *com, *str;
 
@@ -153,12 +153,12 @@ int ReadConfig(char *configfile) {
         else if (k_its("RingName")) { str = k_str(); if (str) strcpy(RingName, str); init[1] = 1; } 
         else if (k_its("HeartBeatInt")) { HeartBeatInt = k_int(); init[2] = 1; } 
         else if (k_its("LogFile")) { LogFile = k_int(); init[3] = 1; } 
-        else if (k_its("DbEnvFile")) { str = k_str(); if (str) strcpy(DbEnvFile, str); init[4] = 1; } 
+        else if (k_its("DbEnvFile")) { str = k_str(); if (str) strcpy(DbEnvFile, str); } 
         else if (k_its("DbHistoryHours")) { g_db_hours = k_int(); }
-        else if (k_its("MapImageFile")) { str = k_str(); if (str) strcpy(MapImageFile, str); init[5] = 1; } 
-        else if (k_its("StaFile")) { str = k_str(); if (str) strcpy(StaFile, str); init[6] = 1; }
+        else if (k_its("MapImageFile")) { str = k_str(); if (str) strcpy(MapImageFile, str); init[4] = 1; } 
+        else if (k_its("StaFile")) { str = k_str(); if (str) strcpy(StaFile, str); init[5] = 1; }
         /* Now it is MANDATORY to ensure Earthworm does not ignore it */
-        else if (k_its("StationSize")) { g_station_size = k_val(); init[7] = 1; }
+        else if (k_its("StationSize")) { g_station_size = k_val(); init[6] = 1; }
         else if (k_its("OverlayFile")) {
             str = k_str();
             if (str && g_overlay_nfiles < EWGUI_OVERLAY_MAX_FILES)

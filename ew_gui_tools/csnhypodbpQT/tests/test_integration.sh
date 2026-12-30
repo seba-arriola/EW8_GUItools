@@ -63,10 +63,10 @@ if [ -f "$cfg" ]; then
     else
         bad "csnhypodbpqt.d no usa MyModuleId MOD_CSNHYPODBPQT"
     fi
-    if grep -qE '^ManualStateFile[[:space:]]+\.\./csnhypodbpqt/' "$cfg"; then
-        ok "ManualStateFile va al runtime propio (../csnhypodbpqt/)"
+    if grep -qE '^[[:space:]]*(ManualStateFile|StateFile|DbEnvFile)[[:space:]]' "$cfg"; then
+        bad "csnhypodbpqt.d aun declara claves de estado/credenciales en archivo (ManualStateFile/StateFile/DbEnvFile)"
     else
-        bad "ManualStateFile no apunta a ../csnhypodbpqt/"
+        ok "csnhypodbpqt.d sin archivos de estado ni DbEnvFile (todo via PostgreSQL + hypodb.d)"
     fi
     if grep -qE '^MwwWorkDir[[:space:]]+\.\./csnhypodbpqt/mww([[:space:]]|$)' "$cfg"; then
         ok "MwwWorkDir va al runtime propio (../csnhypodbpqt/mww)"
@@ -75,11 +75,10 @@ if [ -f "$cfg" ]; then
     fi
 fi
 
-# Diff filtrado: sin comentarios y sin las 3 claves que difieren a proposito.
+# Diff filtrado: sin comentarios y sin las claves que difieren a proposito.
 filter_cfg() {
     sed -e 's/#.*$//' -e '/^[[:space:]]*$/d' \
         -e '/^[[:space:]]*MyModuleId[[:space:]]/d' \
-        -e '/^[[:space:]]*ManualStateFile[[:space:]]/d' \
         -e '/^[[:space:]]*MwwWorkDir[[:space:]]/d' \
         -e '/^[[:space:]]*locator[[:space:]]/d' "$1" |
         sed -e 's/[[:space:]][[:space:]]*/ /g' -e 's/^ //' -e 's/ $//'
@@ -92,9 +91,9 @@ if [ -f "$cfg" ] && [ -f "$cfg_gtk" ]; then
     filter_cfg "$cfg_gtk" > "$a"
     filter_cfg "$cfg" > "$b"
     if d=$(diff -u "$a" "$b"); then
-        ok "csnhypodbpqt.d solo difiere en MyModuleId/ManualStateFile/MwwWorkDir"
+        ok "csnhypodbpqt.d solo difiere en MyModuleId/MwwWorkDir/locator"
     else
-        bad "csnhypodbpqt.d difiere del GTK en algo mas que las 3 claves"
+        bad "csnhypodbpqt.d difiere del GTK en algo mas que MyModuleId/MwwWorkDir/locator"
         printf '%s\n' "$d" | sed 's/^/       /'
     fi
     rm -f "$a" "$b"

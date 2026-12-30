@@ -22,7 +22,7 @@
 #include "sev_capi.h"
 #include "sev_internal.h"
 
-#define N_REQUIRED 8
+#define N_REQUIRED 7
 
 SevConfig *sev_config_load(const char *path, char *err, size_t errlen)
 {
@@ -50,6 +50,7 @@ SevConfig *sev_config_load(const char *path, char *err, size_t errlen)
     }
     snprintf(cfg->my_module, sizeof(cfg->my_module), "MOD_STAEVDISP");
     snprintf(cfg->ring, sizeof(cfg->ring), "HYPO_RING");
+    snprintf(cfg->db_env_file, sizeof(cfg->db_env_file), "hypodb.d");
     cfg->heart_beat_int = 30;
     cfg->log_file = 1;
     cfg->db_hours = 24;
@@ -87,22 +88,21 @@ SevConfig *sev_config_load(const char *path, char *err, size_t errlen)
             str = k_str();
             if (str)
                 snprintf(cfg->db_env_file, sizeof(cfg->db_env_file), "%s", str);
-            init[4] = 1;
         } else if (k_its("DbHistoryHours")) {
             cfg->db_hours = k_int();
         } else if (k_its("MapImageFile")) {
             str = k_str();
             if (str)
                 snprintf(cfg->map_image, sizeof(cfg->map_image), "%s", str);
-            init[5] = 1;
+            init[4] = 1;
         } else if (k_its("StaFile")) {
             str = k_str();
             if (str)
                 snprintf(cfg->sta_file, sizeof(cfg->sta_file), "%s", str);
-            init[6] = 1;
+            init[5] = 1;
         } else if (k_its("StationSize")) {
             cfg->station_size = k_val();
-            init[7] = 1;
+            init[6] = 1;
         } else if (k_its("OverlayFile")) {
             str = k_str();
             if (str && cfg->n_overlay_files < SEV_MAX_OVERLAYS)

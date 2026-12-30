@@ -210,21 +210,23 @@ typedef struct {
 
 /* ============================ Fuente de onda ============================ */
 
-typedef enum { WSRC_TRACES, WSRC_STORE } WaveSourceMode;
+typedef enum { WSRC_TRACES, WSRC_STORE, WSRC_MEM } WaveSourceMode;
 
 typedef struct {
     char   sta[8], net[8], chan[8], loc[8];
     double starttime;
     long   nsamp;
-    long   offset;       /* offset del int32[0] en el fichero trace */
+    long   offset;       /* offset del int32[0] en el fichero/buffer trace */
     double samprate;
 } MagTraceIndex;
 
 typedef struct {
     WaveSourceMode mode;
-    FILE *trace;                    /* modo offline */
+    FILE *trace;                    /* modo offline fichero */
     char  trace_path[MAG_STR];
-    MagTraceIndex *idx;             /* índice del trace (offline) */
+    const uint8_t *mem_buf;         /* modo pipe en memoria (sin disco) */
+    size_t         mem_len;
+    MagTraceIndex *idx;             /* índice del trace (offline / mem) */
     int   nidx;
     void *store;                   /* WStore* (modo store) */
     /* Fuente SDS (archivo SeisComP): copia de la config en wave_open. */
@@ -308,6 +310,7 @@ void mag_calib_free(MagCalib *c);
 /* ============================ Fuente de onda ============================ */
 
 int  wave_open(WaveSource *w, const MagConfig *cfg, const char *traces_or_null);
+int  wave_open_mem(WaveSource *w, const MagConfig *cfg, const void *buf, size_t len);
 void wave_close(WaveSource *w);
 /* Extrae la ventana [t0,t1] de un SCNL. Devuelve 0 si OK, -1 si no hay datos. */
 int  wave_get(WaveSource *w, const char *sta, const char *net, const char *chan,
@@ -329,6 +332,7 @@ typedef struct {
 
 int mag_hypos_open(const char *path);
 int mag_hypos_next(MagHypo *out);   /* 1 = hay, 0 = fin, -1 = error */
+int mag_hypos_parse_line(const char *line, MagHypo *out);
 void mag_hypos_close(void);
 
 /* Emite una línea JSON por evento (magnitudes + n_sta + motivo "n/d"). */

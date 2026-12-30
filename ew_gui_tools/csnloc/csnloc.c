@@ -334,6 +334,12 @@ static void emit_hypo(CSLocCtx *ctx, const HypoCandidate *h,
                     p->t_epoch, piso, h->residual[i], p->weight);
         }
         fprintf(ctx->OfflineOut, "]}\n");
+        if (ctx->OfflineEmitArc && arc && arc[0]) {
+            fprintf(ctx->OfflineOut,
+                    "csnloc: --- HYP2000ARC evento %lu-%u ---\n%s"
+                    "csnloc: --- fin HYP2000ARC evento %lu-%u ---\n",
+                    h->id, version, arc, h->id, version);
+        }
         fflush(ctx->OfflineOut);
         return;
     }
@@ -746,10 +752,6 @@ static void process_window(CSLocCtx *ctx, double now_epoch)
             logit("t", "%s\n", buf);
         }
     }
-
-    /* Persistir el estado (solo modo anillo; offline es determinista). */
-    if (!ctx->Offline && ctx->state_path[0])
-        State_Save(ctx->state_path, &ctx->events);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -765,13 +767,14 @@ static int pick_time_cmp(const void *a, const void *b)
 static int run_offline(CSLocCtx *ctx, const char *picksfile)
 {
     FILE  *fp;
+    int    is_stdin = (picksfile && strcmp(picksfile, "-") == 0);
     char   line[1024];
     double now = 0.0, timeLastCheck = 0.0;
     double cadence = (double)((int)(ctx->cfg.AssocWindowSec / 2.0) + 1);
     Pick  *arr = NULL;
     int    npick = 0, cap = 0, nbad = 0, i;
 
-    fp = fopen(picksfile, "r");
+    fp = is_stdin ? stdin : fopen(picksfile, "r");
     if (!fp) {
         logit("et", "csnloc: no se pudo abrir picks <%s>\n", picksfile);
         return -1;
@@ -802,7 +805,7 @@ static int run_offline(CSLocCtx *ctx, const char *picksfile)
             if (!tmp) {
                 logit("et", "csnloc: sin memoria para %d picks\n", ncap);
                 free(arr);
-                fclose(fp);
+                if (!is_stdin) fclose(fp);
                 return -1;
             }
             arr = tmp;
@@ -810,7 +813,7 @@ static int run_offline(CSLocCtx *ctx, const char *picksfile)
         }
         arr[npick++] = p;
     }
-    fclose(fp);
+    if (!is_stdin) fclose(fp);
 
     if (npick > 1)
         qsort(arr, (size_t)npick, sizeof(Pick), pick_time_cmp);
@@ -859,10 +862,10 @@ int main(int argc, char **argv)
     time_t       timeNow, timeLastBeat = 0, timeLastCheck = 0;
     int          res, i;
 
-    if (argc != 2 && argc != 3) {
-        fprintf(stderr, "Uso: csnloc <archivo.d> [archivo_picks]\n"
+    if (argc < 2) {
+        fprintf(stderr, "Uso: csnloc <archivo.d> [archivo_picks|- [--no-log] [--emit-arc] [--fixed-depth <km>]]\n"
                         "     Sin archivo_picks: modo anillo (produccion).\n"
-                        "     Con archivo_picks: modo offline, reloj virtual,\n"
+                        "     Con archivo_picks (o '-'): modo offline, reloj virtual,\n"
                         "     emite un JSON por evento a stdout.\n");
         return 1;
     }
@@ -884,8 +887,23 @@ int main(int argc, char **argv)
         }
     }
 
-    ctx.Offline    = (argc == 3);
+    ctx.Offline    = (argc >= 3);
     ctx.OfflineOut = stdout;
+    if (ctx.Offline) {
+        for (i = 3; i < argc; i++) {
+            if (strcmp(argv[i], "--no-log") == 0) {
+                ctx.cfg.LogFile = 0;
+            } else if (strcmp(argv[i], "--emit-arc") == 0) {
+                ctx.OfflineEmitArc = 1;
+            } else if (strcmp(argv[i], "--fixed-depth") == 0 && i + 1 < argc) {
+                ctx.cfg.FixedDepthKm = atof(argv[++i]);
+                ctx.cfg.FixedDepthOn = (ctx.cfg.FixedDepthKm >= 0.0) ? 1 : 0;
+            } else {
+                fprintf(stderr, "csnloc: opcion offline desconocida <%s>\n", argv[i]);
+                return 1;
+            }
+        }
+    }
 
     lookup(&ctx);
     /* Buffer amplio: DumpHypo puede volcar el HYP2000ARC completo (~KB). */
@@ -952,13 +970,6 @@ int main(int argc, char **argv)
     logit("t", "csnloc: id_base=%lu (epoch=%ld offline=%d)\n",
           ctx.id_base, (long)time(NULL), ctx.Offline);
 
-    /* Archivo de estado (recuperacion): mismo directorio que el LogFile. */
-    {
-        const char *logdir = getenv("EW_LOG");
-        snprintf(ctx.state_path, sizeof(ctx.state_path), "%s/csnloc.events",
-                 (logdir && logdir[0]) ? logdir : ".");
-    }
-
     if (ctx.Offline) {
         int rc = run_offline(&ctx, argv[2]);
 
@@ -966,17 +977,6 @@ int main(int argc, char **argv)
         GridSet_Free(&ctx.grids);
         TTModel_Free(&ctx.tt);
         return rc == 0 ? 0 : 1;
-    }
-
-    /* Recuperacion: cargar eventos activos de la sesion anterior. */
-    if (State_Load(ctx.state_path, &ctx.events) == 0 && ctx.events.n > 0) {
-        unsigned long maxid = 0;
-        for (i = 0; i < ctx.events.n; i++)
-            if (ctx.events.ev[i].id > maxid) maxid = ctx.events.ev[i].id;
-        /* Continuar la secuencia por encima del mayor ID recuperado. */
-        if (maxid >= ctx.id_base) ctx.id_base = maxid + 1;
-        logit("t", "csnloc: recuperados %d eventos activos de %s\n",
-              ctx.events.n, ctx.state_path);
     }
 
     /* --- anillos (solo modo produccion) --- */
@@ -1037,9 +1037,6 @@ int main(int argc, char **argv)
                 process_window(&ctx, (double)timeNow);
         }
     }
-
-    if (ctx.state_path[0])
-        State_Save(ctx.state_path, &ctx.events);
 
     logit("t", "csnloc: terminando (insertados=%lu reemplazados=%lu)\n",
           ctx.picks.n_inserted, ctx.picks.n_replaced);

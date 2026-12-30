@@ -227,44 +227,12 @@ int crv_core_tick(CrvCore *c, time_t now)
     if (!c)
         return 0;
 
+    /* Eventos y magnitudes provienen exclusivamente de PostgreSQL. */
+    flags |= crv_db_poll_and_sync(&c->db, c->cfg ? c->cfg->db_hours : 24,
+                                  now, &c->snap);
+
+    /* El anillo solo se usa para latir (TYPE_HEARTBEAT) y atender TERMINATE. */
     if (c->ring_ok) {
-        MSG_LOGO logos[2];
-        MSG_LOGO reclogo;
-        long recsize;
-        char msg[65536];
-        int res;
-
-        int n = 0;
-        enum { MAX_MSGS_PER_TICK = 512 };
-
-        logos[0] = c->logo_arc;
-        logos[1] = c->logo_mag;
-
-        while (n < MAX_MSGS_PER_TICK) {
-            res = ewgui_ring_drain(&c->ring, logos, 2, &reclogo, &recsize,
-                                   msg, sizeof(msg) - 1);
-            if (res == GET_NONE)
-                break;
-            if (res == GET_TOOBIG) {
-                n++;
-                continue;   /* no hubo copia: recsize es el tamano real */
-            }
-            if (res != GET_OK && res != GET_MISS && res != GET_NOTRACK) {
-                crv_logf("error leyendo anillo (res=%d); abortando drenaje del tick\n",
-                         res);
-                break;
-            }
-            n++;
-            if (recsize <= 0 || recsize > (long)sizeof(msg) - 1)
-                continue;
-            msg[recsize] = '\0';
-
-            if (reclogo.type == c->type_mag)
-                flags |= crv_core_ingest_mag(c, msg, (size_t)recsize);
-            else if (reclogo.type == c->type_arc)
-                flags |= crv_core_ingest_arc(c, msg, (size_t)recsize);
-        }
-
         if (ewgui_heartbeat_due(&c->hb, (double)now, c->cfg->heart_beat_int))
             put_heartbeat(c);
 

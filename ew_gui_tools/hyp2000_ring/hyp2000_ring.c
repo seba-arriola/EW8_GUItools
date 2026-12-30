@@ -772,12 +772,28 @@ int main(int argc, char **argv)
     unsigned char msg[MAX_MSG];
     pid_t        MyPid = getpid();
 
-    if (argc < 2 || argc > 3) {
-        fprintf(stderr, "Uso: hyp2000_ring <config.d> [arcfile]\n");
+    if (argc < 2) {
+        fprintf(stderr, "Uso: hyp2000_ring <config.d> [arcfile|- [--workdir <dir>] [--fixed-depth <km>] [--no-log]]\n");
         return 1;
     }
     if (read_config(argv[1]) != 0) return 1;
     load_live_config();
+
+    if (argc >= 3) {
+        int ai;
+        for (ai = 3; ai < argc; ai++) {
+            if (strcmp(argv[ai], "--workdir") == 0 && ai + 1 < argc) {
+                snprintf(WorkDir, sizeof(WorkDir), "%s", argv[++ai]);
+            } else if (strcmp(argv[ai], "--fixed-depth") == 0 && ai + 1 < argc) {
+                FixedDepthKm = atof(argv[++ai]);
+            } else if (strcmp(argv[ai], "--no-log") == 0) {
+                LogFile = 0;
+            } else {
+                fprintf(stderr, "hyp2000_ring: opcion offline desconocida <%s>\n", argv[ai]);
+                return 1;
+            }
+        }
+    }
 
     if (CommandFile[0] == '\0') {
         fprintf(stderr, "hyp2000_ring: falta CommandFile\n"); return 1;
@@ -800,16 +816,21 @@ int main(int argc, char **argv)
     /* Log. */
     logit_init(argv[1], 0, 256, LogFile);
 
-    /* Modo offline: hyp2000_ring <config.d> <arcfile> -> ARC refinado a stdout.
+    /* Modo offline: hyp2000_ring <config.d> <arcfile|-> -> ARC refinado a stdout.
        Usa arcIn/arcOut con sufijo PID para no colisionar con el demonio vivo. */
-    if (argc == 3) {
+    if (argc >= 3) {
         static char in[MAX_ARC], out[MAX_ARC];
         char  why[256] = "";
-        FILE *fp = fopen(argv[2], "r");
-        int   n, on = 0, rc_exit = 2;
+        int   is_stdin = (strcmp(argv[2], "-") == 0);
+        FILE *fp = is_stdin ? stdin : fopen(argv[2], "r");
+        int   n = 0, on = 0, rc_exit = 2;
         if (!fp) { fprintf(stderr, "hyp2000_ring: no se pudo abrir %s\n", argv[2]); return 1; }
-        n = (int)fread(in, 1, sizeof(in) - 1, fp);
-        fclose(fp);
+        while (n < (int)sizeof(in) - 1) {
+            size_t r = fread(in + n, 1, sizeof(in) - 1 - (size_t)n, fp);
+            if (r == 0) break;
+            n += (int)r;
+        }
+        if (!is_stdin) fclose(fp);
         in[n] = '\0';
         snprintf(ArcInFile,  sizeof(ArcInFile),  "arcIn.%d",  (int)MyPid);
         snprintf(ArcOutFile, sizeof(ArcOutFile), "arcOut.%d", (int)MyPid);

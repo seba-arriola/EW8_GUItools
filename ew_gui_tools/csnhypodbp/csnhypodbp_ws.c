@@ -1799,7 +1799,6 @@ int csnhypodbp_confirm_manual(const CsnhypodbpSolution *sol, const CsnhypodbpMag
         logit("e", "csnhypodbp: confirmacion sin version valida (qid=%d version=%u): no se guardara en la BD\n",
               sol->qid, sol->version);
     }
-    csnhypodbp_manual_state_save(g_manual_state_file, &s, mag);
     logit("t", "csnhypodbp: solucion manual confirmada qid=%d nph=%d (%d picks, pref=%c)\n",
           s.qid, s.nph, s.npicks, pref);
     return 0;
@@ -1807,22 +1806,6 @@ int csnhypodbp_confirm_manual(const CsnhypodbpSolution *sol, const CsnhypodbpMag
 
 void csnhypodbp_load_manual_state(void)
 {
-    CsnhypodbpSolution sols[64];
-    CsnhypodbpMagOut mags[64];
-    int n = csnhypodbp_manual_state_load(g_manual_state_file, sols, mags, 64);
-    int i;
-    for (i = 0; i < n; i++) {
-        char arc[65536];
-        sols[i].manual = 1;
-        if (sols[i].version == 0) sols[i].version = (unsigned)time(NULL) + (unsigned)i;
-        if (csnhypodbp_arc_build(&sols[i], 1, arc, sizeof(arc)) != 0) continue;
-        procesar_mensaje_sismo(tree_global, arc, sols[i].mod);
-        if (mags[i].ml[0])  apply_mag_to_solutions(sols[i].qid, sols[i].mod, 0, mags[i].ml);
-        if (mags[i].mwp[0]) apply_mag_to_solutions(sols[i].qid, sols[i].mod, 1, mags[i].mwp);
-        if (mags[i].mb[0])  apply_mag_to_solutions(sols[i].qid, sols[i].mod, 2, mags[i].mb);
-        if (mags[i].ms[0])  apply_mag_to_solutions(sols[i].qid, sols[i].mod, 3, mags[i].ms);
-    }
-    if (n) logit("t", "csnhypodbp: %d soluciones manuales recuperadas de %s\n",
-                 n, g_manual_state_file);
+    /* Retirado: las soluciones confirmadas viven en PostgreSQL, no en archivos .events. */
 }
 

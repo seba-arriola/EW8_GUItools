@@ -55,7 +55,7 @@ ck  "residuales: al localizador sin residual" 'pk->residual = NAN'              
 ck  "residuales: el JSONL manda"              'El JSONL es el residual de ESTA corrida'     csnhypodbp_locate.c
 ck  "residuales: la BD los persiste"          'uncertainty\) VALUES'                        ../common/src/ewgui_db.c
 ck  "residuales: la BD los lee"               'arr\[i\]\.residual = get_dbl'                ../common/src/ewgui_db.c
-ck  "residuales: el ingester los escribe"     'rows\[nrows\]\.residual = pk->residual'      ../hypodb/hypodb_ingest.c
+ck  "residuales: el ingester los escribe"     'rows\[(nrows|dst)\]\.residual = pk->residual' ../hypodb/hypodb_ingest.c
 ck  "orden: las 3 tablas con sort model"      'g_sort_(events|detail|sta) = gtk_sort_list_model_new' csnhypodbp_main.c
 ck  "orden: sorter de la vista al sort model" 'ewgui_table_enable_sorting'                  csnhypodbp_main.c
 ck  "orden: columnas ordenables"              'ewgui_table_column_sortable'                 csnhypodbp_main.c
@@ -127,12 +127,12 @@ ck  "preview: tooltip del renglon de estado"  'set_tooltip_text\(g_preview_statu
 ck  "locate: workdir aislado del refinador"  'csnhypodbp_cfg_with_refiner_opts'             csnhypodbp_locate.c
 ck  "locate: timeout de la cadena"           'timeout_sec, cancel'                          csnhypodbp_locate.c
 ck  "locate: error con stdout y stderr"      'ARC invalido'                                 csnhypodbp_locate.c
-ck  "locate: magnitudes desde la base"      'csnhypodbp_hypos_write_mag\(hypos, out, base' csnhypodbp_locate.c
+ck  "locate: magnitudes desde la base"      'build_mag_pipe_payload\(base, trace'         csnhypodbp_locate.c
 ck  "locate: solo P para magnitudes"         'phase != .P.'                                 csnhypodbp_locate.c
-ck  "locate: mags sin timeout del refinador" 'run_capture\(cmd, NULL, 0, 0'                 csnhypodbp_locate.c
+ck  "locate: mags sin timeout del refinador" 'run_pipe\(ew_params, argv, payload, pay_len,' csnhypodbp_locate.c
 ck  "locate: ventanas desde la base"         'mag_ovr_rows_build_locate\(&job->base'        csnhypodbp_gui.c
 ck  "magmarks: overrides por ancla"          'csnhypodbp_mag_ovr_build_anchors'             csnhypodbp_magmarks.c
-ck  "locate: siembra el ARC con la base"     'arc_seed_base\(buf, base\)'                   csnhypodbp_locate.c
+ck  "locate: siembra el ARC con la base"     'format_picks_mem\('                           csnhypodbp_locate.c
 ck  "locate: conserva el qid de la base"     'out->qid = base->qid'                         csnhypodbp_locate.c
 ck  "nlloc: crea el OutRoot loc"             'snprintf\(locdir, sizeof\(locdir\), "%s/loc"' csnhypodbp_locate.c
 ck  "nlloc offline: rewrite comprobado"      'ARC no reescrito'                             ../nlloc_ring/nlloc_ring.c
@@ -262,8 +262,8 @@ nck "calculate: ya no compacta con Pango"    'pango_attr_scale_new'             
 ck  "calculate: no relocaliza"               'job->mags_only = mags_only;'                 csnhypodbp_gui.c
 ck  "calculate: corrida de magnitudes"       'csnhypodbp_mag_run\('                        csnhypodbp_gui.c
 ck  "calculate: mascara por magnitud"        'g_mag_calc_mask = 1u << g_mag_kind;'         csnhypodbp_gui.c
-ck  "calculate: ventanas ajustadas al motor" 'WindowOverridesFile %s'                      csnhypodbp_locate.c
-ck  "calculate: filas de ventanas"           'csnhypodbp_mag_ovr_write\('                  csnhypodbp_locate.c
+ck  "calculate: ventanas ajustadas al motor" '"--pipe"'                                    csnhypodbp_locate.c
+ck  "calculate: filas de ventanas"           'build_mag_pipe_payload\('                    csnhypodbp_locate.c
 ck  "calculate: solo filas usadas"           'g_mag_rows\[i\].used'                        csnhypodbp_gui.c
 ck  "traza: etiqueta sin distancia"          'szChannel, 0\.0\);'                          csnhypodbp_gui.c
 nck "picking: sin titulo historico"          'Historical Data'                            csnhypodbp_gui.c
@@ -278,10 +278,10 @@ ck  "calculate: casillas used al envio"      'csnhypodbp_pick_on_from_used'     
 ck  "calculate: mapa de filas mag->ondas"    'g_mag_sta_idx'                               csnhypodbp_gui.c
 ck  "calculate: guard de 0 picadas"          'sin picadas para el calculo'                 csnhypodbp_locate.c
 ck  "calculate: corrida vacia = fallo"       'csnhypodbp_mag_result_ok'                    csnhypodbp_locate.c
-ck  "calculate: motivo de csnmags en el msg" 'first_line\(erp'                             csnhypodbp_locate.c
+ck  "calculate: motivo de csnmags en el msg" 'first_line_str\(err_buf'                     csnhypodbp_locate.c
 ck  "calculate: fallo distinguible del locate" '"calculate" : "locate", job->locator'     csnhypodbp_gui.c
-ck  "locate: ventanas ajustadas al motor"    'mag_cfg_with_overrides'                      csnhypodbp_locate.c
-ck  "locate: filas de ventana en locate_run" 'ovr && novr > 0'                             csnhypodbp_locate.c
+ck  "locate: ventanas ajustadas al motor"    'csnhypodbp_mag_run_ex\('                     csnhypodbp_locate.c
+ck  "locate: filas de ventana en locate_run" 'ovr, novr, kind_mask'                        csnhypodbp_locate.c
 ck  "locate: helper de ventanas reutilizado" 'mag_ovr_filtered'                             csnhypodbp_locate.c
 ck  "locate: la GUI pasa las ventanas"       'job->ovr, job->novr, job->kind_mask'         csnhypodbp_gui.c
 ck  "preferida: radios en el cuadro"         'g_preview_radio\[k\] = gtk_check_button_new' csnhypodbp_main.c

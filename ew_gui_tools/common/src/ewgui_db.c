@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include <libpq-fe.h>
 
@@ -18,6 +19,7 @@ struct EwGuiDb {
     PGconn *conn;
     char    err[512];
     int     in_tx;
+    int     listening;
 };
 
 /* --- Configuración -------------------------------------------------------- */
@@ -34,57 +36,144 @@ static char *trim(char *s)
     return s;
 }
 
-/* Busca `key` en un archivo tipo .env. 0 si la encuentra, -1 si no. */
-static int file_lookup(const char *path, const char *key,
-                       char *out, size_t outsz)
+/* Extrae el valor después de la clave en formato `.d` (`Clave valor # coment`)
+ * o `.env` (`CLAVE = "valor" # coment`). Devuelve 0 si extrajo valor. */
+static int extract_cfg_value(char *rest, char *out, size_t outsz)
 {
-    FILE *f = fopen(path, "r");
+    char *p = rest;
+
+    while (*p && isspace((unsigned char)*p))
+        p++;
+    if (*p == '=') {
+        p++;
+        while (*p && isspace((unsigned char)*p))
+            p++;
+    } else if (p == rest) {
+        /* La clave era solo prefijo de otro identificador (ej. DbHostExtra). */
+        return -1;
+    }
+
+    if (*p == '"' || *p == '\'') {
+        char q = *p++;
+        char *end = strchr(p, q);
+        if (!end)
+            return -1;
+        *end = '\0';
+        snprintf(out, outsz, "%s", p);
+        return 0;
+    }
+
+    /* Sin comillas: `#` inicia comentario de fin de línea. */
+    for (char *c = p; *c; c++) {
+        if (*c == '#') {
+            *c = '\0';
+            break;
+        }
+    }
+    p = trim(p);
+    snprintf(out, outsz, "%s", p);
+    return 0;
+}
+
+/* Busca `key_d` (formato .d) o `key_env` (formato .env) en `path`. */
+static int file_lookup_pair(const char *path, const char *key_d,
+                            const char *key_env, char *out, size_t outsz)
+{
+    FILE *f;
+    char line[1024];
+    size_t ld = key_d ? strlen(key_d) : 0;
+    size_t le = key_env ? strlen(key_env) : 0;
+    int found = -1;
+
+    if (!path || !*path)
+        return -1;
+    f = fopen(path, "r");
     if (!f)
         return -1;
-
-    char line[1024];
-    size_t klen = strlen(key);
-    int found = -1;
 
     while (fgets(line, sizeof(line), f)) {
         char *s = trim(line);
         if (*s == '\0' || *s == '#')
             continue;
-        if (strncmp(s, key, klen) != 0)
-            continue;
-
-        char *p = s + klen;
-        while (*p && isspace((unsigned char)*p))
-            p++;
-        if (*p != '=')
-            continue;
-        p = trim(p + 1);
-
-        size_t n = strlen(p);
-        if (n >= 2 && ((p[0] == '"' && p[n - 1] == '"') ||
-                       (p[0] == '\'' && p[n - 1] == '\''))) {
-            p[n - 1] = '\0';
-            p++;
+        if (ld > 0 && strncmp(s, key_d, ld) == 0 &&
+            extract_cfg_value(s + ld, out, outsz) == 0) {
+            found = 0;
+            break;
         }
-        snprintf(out, outsz, "%s", p);
-        found = 0;
-        break;
+        if (le > 0 && strncmp(s, key_env, le) == 0 &&
+            extract_cfg_value(s + le, out, outsz) == 0) {
+            found = 0;
+            break;
+        }
     }
 
     fclose(f);
     return found;
 }
 
-/* Variable de entorno con el mismo nombre tiene precedencia sobre el archivo. */
-static int resolve(const char *envfile, const char *key,
-                   char *out, size_t outsz)
+static void resolve_cfg_path(const char *in_path, char *resolved, size_t rsz)
 {
-    const char *env = getenv(key);
+    const char *ewp = getenv("EW_PARAMS");
+
+    if (!in_path || !*in_path || strcmp(in_path, "1") == 0) {
+        if (ewp && *ewp)
+            snprintf(resolved, rsz, "%s/hypodb.d", ewp);
+        else
+            snprintf(resolved, rsz, "hypodb.d");
+        return;
+    }
+
+    snprintf(resolved, rsz, "%s", in_path);
+    if (!strchr(in_path, '/') && ewp && *ewp) {
+        FILE *f = fopen(resolved, "r");
+        if (f) {
+            fclose(f);
+        } else {
+            snprintf(resolved, rsz, "%s/%s", ewp, in_path);
+        }
+    }
+}
+
+/* Si `path` es un hypodb.d legado que solo declara `DbEnvFile <ruta>`, sigue
+ * esa ruta relativa a la carpeta de `path`. */
+static void maybe_follow_legacy_envfile(char *resolved, size_t rsz)
+{
+    char tmp[64] = "";
+    char sub[512] = "";
+
+    if (file_lookup_pair(resolved, "DbHost", "DB_HOST", tmp, sizeof(tmp)) == 0)
+        return;
+    if (file_lookup_pair(resolved, "DbEnvFile", NULL, sub, sizeof(sub)) != 0 ||
+        !sub[0])
+        return;
+    if (sub[0] == '/') {
+        snprintf(resolved, rsz, "%s", sub);
+    } else {
+        const char *slash = strrchr(resolved, '/');
+        if (slash) {
+            char dir[512];
+            size_t dlen = (size_t)(slash - resolved);
+            if (dlen >= sizeof(dir))
+                dlen = sizeof(dir) - 1;
+            memcpy(dir, resolved, dlen);
+            dir[dlen] = '\0';
+            snprintf(resolved, rsz, "%s/%s", dir, sub);
+        } else {
+            resolve_cfg_path(sub, resolved, rsz);
+        }
+    }
+}
+
+/* Variable de entorno tiene precedencia sobre el archivo. */
+static int resolve_key(const char *cfgpath, const char *key_d,
+                       const char *key_env, char *out, size_t outsz)
+{
+    const char *env = key_env ? getenv(key_env) : NULL;
     if (env && *env) {
         snprintf(out, outsz, "%s", env);
         return 0;
     }
-    return file_lookup(envfile, key, out, outsz);
+    return file_lookup_pair(cfgpath, key_d, key_env, out, outsz);
 }
 
 static int is_all_digits(const char *s)
@@ -97,29 +186,69 @@ static int is_all_digits(const char *s)
     return 1;
 }
 
-int ewguidb_config_load(const char *envfile, EwGuiDbConfig *out)
+static int parse_bool_flag(const char *s, int *out)
 {
-    if (!envfile || !out)
+    if (!s || !*s || !out)
+        return -1;
+    if (strcmp(s, "1") == 0 || strcasecmp(s, "true") == 0 ||
+        strcasecmp(s, "yes") == 0 || strcasecmp(s, "on") == 0) {
+        *out = 1;
+        return 0;
+    }
+    if (strcmp(s, "0") == 0 || strcasecmp(s, "false") == 0 ||
+        strcasecmp(s, "no") == 0 || strcasecmp(s, "off") == 0) {
+        *out = 0;
+        return 0;
+    }
+    return -1;
+}
+
+int ewguidb_config_load(const char *cfgfile, EwGuiDbConfig *out)
+{
+    char path[1024];
+    char bval[32] = "";
+
+    if (!out)
         return -1;
 
     memset(out, 0, sizeof(*out));
+    out->ingest_local_solutions = 1;
 
-    if (resolve(envfile, "DB_HOST", out->host, sizeof(out->host)) != 0)
+    resolve_cfg_path(cfgfile, path, sizeof(path));
+    maybe_follow_legacy_envfile(path, sizeof(path));
+
+    if (resolve_key(path, "DbHost", "DB_HOST",
+                    out->host, sizeof(out->host)) != 0 || !out->host[0])
         return -1;
-    if (resolve(envfile, "DB_PORT", out->port, sizeof(out->port)) != 0)
+    if (resolve_key(path, "DbPort", "DB_PORT",
+                    out->port, sizeof(out->port)) != 0 || !out->port[0])
         return -1;
-    if (resolve(envfile, "DB_NAME", out->name, sizeof(out->name)) != 0)
+    if (resolve_key(path, "DbName", "DB_NAME",
+                    out->name, sizeof(out->name)) != 0 || !out->name[0])
         return -1;
-    if (resolve(envfile, "DB_USER", out->user, sizeof(out->user)) != 0)
+    if (resolve_key(path, "DbUser", "DB_USER",
+                    out->user, sizeof(out->user)) != 0 || !out->user[0])
         return -1;
-    if (resolve(envfile, "DB_PASSWORD", out->password,
-                sizeof(out->password)) != 0)
+    if (resolve_key(path, "DbPassword", "DB_PASSWORD",
+                    out->password, sizeof(out->password)) != 0 ||
+        !out->password[0])
         return -1;
 
     if (!is_all_digits(out->port))
         return -1;
 
+    if (resolve_key(path, "IngestLocalSolutions", "INGEST_LOCAL_SOLUTIONS",
+                    bval, sizeof(bval)) == 0) {
+        if (parse_bool_flag(bval, &out->ingest_local_solutions) != 0)
+            return -1;
+    }
+
     return 0;
+}
+
+int ewguidb_config_load_default(EwGuiDbConfig *out)
+{
+    return ewguidb_config_load(NULL, out);
 }
 
 /* --- Conexión ------------------------------------------------------------- */
@@ -204,6 +333,15 @@ int ewguidb_ping_or_reset(EwGuiDb *db)
         return -1;
     }
     PQclear(tz);
+    if (db->listening) {
+        PGresult *lr = PQexec(db->conn, "LISTEN " EWGUIDB_NOTIFY_CHANNEL);
+        if (PQresultStatus(lr) != PGRES_COMMAND_OK) {
+            snprintf(db->err, sizeof(db->err), "%s", PQerrorMessage(db->conn));
+            PQclear(lr);
+            return -1;
+        }
+        PQclear(lr);
+    }
     db->err[0] = '\0';
     return 0;
 }
@@ -269,6 +407,102 @@ int ewguidb_exec(EwGuiDb *db, const char *sql)
     if (!db || !db->conn || !sql)
         return -1;
     return run_params(db, sql, 0, NULL);
+}
+
+int ewguidb_notify_event(EwGuiDb *db, const char *event_id)
+{
+    const char *v[1] = { event_id ? event_id : "" };
+
+    if (!db || !db->conn)
+        return -1;
+    return run_params(db,
+                      "SELECT pg_notify('" EWGUIDB_NOTIFY_CHANNEL "', $1)",
+                      1, v);
+}
+
+int ewguidb_listen_events(EwGuiDb *db)
+{
+    if (!db || !db->conn)
+        return -1;
+    if (run_params(db, "LISTEN " EWGUIDB_NOTIFY_CHANNEL, 0, NULL) != 0)
+        return -1;
+    db->listening = 1;
+    return 0;
+}
+
+int ewguidb_poll_notifications(EwGuiDb *db)
+{
+    PGnotify *n;
+    int count = 0;
+
+    if (!db || !db->conn)
+        return -1;
+    if (PQstatus(db->conn) != CONNECTION_OK) {
+        if (ewguidb_ping_or_reset(db) != 0)
+            return -1;
+        return 1; /* reconectado: forzar refresco para no perder cambios */
+    }
+    if (!PQconsumeInput(db->conn)) {
+        if (ewguidb_ping_or_reset(db) != 0)
+            return -1;
+        return 1;
+    }
+    while ((n = PQnotifies(db->conn)) != NULL) {
+        count++;
+        PQfreemem(n);
+    }
+    return count;
+}
+
+int ewguidb_query_watermark(EwGuiDb *db, int hours,
+                            char *token_out, size_t token_sz)
+{
+    char hbuf[16];
+    const char *v[1];
+    PGresult *res;
+
+    if (!db || !db->conn || !token_out || token_sz == 0)
+        return -1;
+    token_out[0] = '\0';
+
+    snprintf(hbuf, sizeof hbuf, "%d", hours < 0 ? 0 : hours);
+    v[0] = hbuf;
+
+    res = exec_params_retry(db,
+        "WITH recent AS ("
+        "  SELECT event_id, preferred_origin_id, preferred_magnitude_id "
+        "  FROM event "
+        "  WHERE creation_time >= now() - ($1::int * interval '1 hour')"
+        ") "
+        "SELECT md5("
+        "  (SELECT count(*)::text FROM recent) || '|' || "
+        "  COALESCE((SELECT string_agg(event_id || '=' || "
+        "    COALESCE(preferred_origin_id,'') || '/' || "
+        "    COALESCE(preferred_magnitude_id,''), ',' ORDER BY event_id) "
+        "    FROM recent), '') || '|' || "
+        "  (SELECT count(*)::text || ':' || "
+        "    COALESCE(max(o.creation_time)::text, '') || ':' || "
+        "    COALESCE(round(sum(o.latitude + o.longitude + o.depth)::numeric, 4)::text, '') "
+        "    FROM origin o JOIN recent r ON r.event_id = o.event_id) || '|' || "
+        "  (SELECT count(*)::text || ':' || "
+        "    COALESCE(round(sum(m.magnitude_value)::numeric, 4)::text, '') "
+        "    FROM magnitude m JOIN origin o ON o.origin_id = m.origin_id "
+        "    JOIN recent r ON r.event_id = o.event_id) || '|' || "
+        "  (SELECT count(*)::text FROM tensor t "
+        "    JOIN origin o ON o.origin_id = t.origin_id "
+        "    JOIN recent r ON r.event_id = o.event_id)"
+        ")", 1, v);
+    if (!res || PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) < 1) {
+        if (res) {
+            snprintf(db->err, sizeof(db->err), "%s", PQerrorMessage(db->conn));
+            PQclear(res);
+        }
+        return -1;
+    }
+    snprintf(token_out, token_sz, "%s",
+             PQgetisnull(res, 0, 0) ? "" : PQgetvalue(res, 0, 0));
+    PQclear(res);
+    return 0;
 }
 
 /* NULL para cadena vacía. */

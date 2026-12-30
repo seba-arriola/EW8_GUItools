@@ -229,24 +229,31 @@ int main(int argc, char **argv)
     maybe_heartbeat(&r[0], inst_id, my_mod_id, t_hb, mypid, &last_hb,
                     cfg.heartbeat_int);
 
-    if (ewguidb_config_load(cfg.db_env_file, &dbcfg) == 0) {
+    const char *db_src = cfg.db_env_file[0] ? cfg.db_env_file : argv[1];
+
+    if (ewguidb_config_load(db_src, &dbcfg) == 0) {
+        hypodb_state_set_ingest_local(st, dbcfg.ingest_local_solutions);
         if (ewguidb_open(&dbcfg, &db) == 0) {
             hypodb_state_set_db(st, db);
-            hypodb_load_from_db(st);
+            if (hypodb_state_ingest_local(st))
+                hypodb_load_from_db(st);
         } else {
-            logit("e", "hypodb_ingest: no conecta a la BD: %s\n",
-                  ewguidb_last_error(db));
+            logit("e", "hypodb_ingest: no conecta a la BD (%s:%s/%s): %s\n",
+                  dbcfg.host, dbcfg.port, dbcfg.name, ewguidb_last_error(db));
             ewguidb_close(db);
             db = NULL;
         }
     } else {
-        logit("e", "hypodb_ingest: no se pudo leer %s\n", cfg.db_env_file);
+        logit("e", "hypodb_ingest: no se pudo leer config de BD en %s\n", db_src);
     }
 
-    logit("et", "hypodb_ingest: %s + %s%s%s + %s -> BD\n",
+    logit("et", "hypodb_ingest: %s + %s%s%s + %s -> BD (%s)\n",
           cfg.in_ring, cfg.in_ring_ref,
           nring > 2 ? " + " : "", nring > 2 ? cfg.in_ring_conf : "",
-          cfg.in_pick_ring);
+          cfg.in_pick_ring,
+          hypodb_state_ingest_local(st)
+              ? "IngestLocalSolutions=1: modo servidor"
+              : "IngestLocalSolutions=0: modo estacion, sin ingesta automatica local");
 
     last_retry = time(NULL);
     while (!terminate_requested(&r[0], mypid)) {
@@ -318,10 +325,12 @@ int main(int argc, char **argv)
         }
         if (!db && time(NULL) - last_retry >= 10) {
             last_retry = time(NULL);
-            if (ewguidb_config_load(cfg.db_env_file, &dbcfg) == 0 &&
+            if (ewguidb_config_load(db_src, &dbcfg) == 0 &&
                 ewguidb_open(&dbcfg, &db) == 0) {
+                hypodb_state_set_ingest_local(st, dbcfg.ingest_local_solutions);
                 hypodb_state_set_db(st, db);
-                hypodb_load_from_db(st);
+                if (hypodb_state_ingest_local(st))
+                    hypodb_load_from_db(st);
                 logit("et", "hypodb_ingest: BD conectada\n");
             } else {
                 ewguidb_close(db);

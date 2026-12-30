@@ -54,6 +54,7 @@ CrvConfig *crv_config_load(const char *path, char *err, size_t errlen)
     }
     cfg->initial_zoom = ZOOM_DEFAULT;
     cfg->db_hours = 24;
+    snprintf(cfg->db_env_file, sizeof(cfg->db_env_file), "hypodb.d");
 
     if (!k_open(pathbuf)) {
         if (err)

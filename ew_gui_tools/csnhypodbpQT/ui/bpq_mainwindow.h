@@ -126,6 +126,7 @@ private:
     void clearSearch(bool preserveStatus = false); /* vuelve a vivo + historial */
     void onDbSearchFinished(quint64 job, BpqEvents *store, const QString &err);
     void onDbRecentFinished(quint64 job, BpqEvents *store, const QString &err);
+    void onDbLiveSync(BpqEvents *store);
     void updateSearchBanner(int count);
     void openOverlayLayers();
     void pickColour(const QString &title, int isS, int origin);
@@ -159,10 +160,9 @@ private:
     void rebuildStaTable(const CsnhypodbpSolution *sol);  /* sin refetch de ondas */
     /* --- preview + Confirm/Discard (fase 5) --- */
     void renderPreview();                    /* UNICO camino de pintado */
-    void confirmCandidate();                 /* ARC -> ConfRing + store local */
+    void confirmCandidate();                 /* persiste en PostgreSQL + store */
     void discardCandidate();                 /* vuelve a mostrar la elegida */
     double fixDepthKm() const;               /* Fix de la barra; < 0 = libre */
-    void saveManualPicks();                  /* overlay -> ManualStateFile.picks */
     void syncTraceRows();                    /* fila nueva de la tabla -> traza */
     /* --- magnitudes (fase 6.1) --- */
     void renderMagnitudes();                 /* filas + canvas (UNICO camino) */
@@ -329,9 +329,7 @@ private:
     bool               m_prefMagUser = false;
     QCheckBox         *m_chkFix = nullptr;  /* Fix: profundidad fija del refinador */
     QLineEdit         *m_editFix = nullptr;
-    QString            m_manualBase;        /* archivo legado del overlay */
-    QString            m_manualPath;        /* overlay del evento actual */
-    QString            m_manKey;            /* EVENTO al que pertenece el overlay */
+    QString            m_manKey;            /* EVENTO al que pertenece el overlay en RAM */
     int                m_lastPubPicks = 0;  /* picadas publicadas en el ultimo Confirm */
 
     QTabWidget      *m_tabs = nullptr;      /* Eventos | Procesar */
